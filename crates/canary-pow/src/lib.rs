@@ -5,26 +5,28 @@
 //! that vector is in the lattice, shorter than `f` times the Gaussian
 //! heuristic, sign-normalised, and the block hash is below the lottery target.
 //!
-//! Verification is exact integer arithmetic. The floating-point LLL inside
-//! [`find_vector`] is a miner heuristic and is not part of consensus.
+//! Membership and the norm bound are exact integer checks. The accepted
+//! vector is whichever one [`find_vector`] returns, so verification re-runs
+//! that search. The search uses floating-point LLL. See the note below.
 //!
-//! v0.1 uses modulus q = 257 for every dimension. That is a devnet family:
-//! the proof-of-concept's huge-q lattices are not what this miner solves, and
-//! the difficulty numbers from that study do not carry over. Ring lattices are
-//! not used (a rotation would be a free second ticket).
+//! The modulus is the prime `1_000_003` at every dimension this miner runs.
+//! Ring lattices are not used. A block carries one vector, and verification
+//! re-runs [`find_vector`] and accepts that vector only. A second short
+//! vector of the same lattice is not a second ticket.
 //!
-//! Multiple short vectors of one lattice are still extra lottery tickets if a
-//! miner enumerates them. This miner submits only the shortest vector it
-//! found. Full canonical-vector enforcement would make verification as hard
-//! as mining, so it is not done. Keep `f` tight enough that a short vector is
-//! uncommon. See docs/SECURITY.md.
+//! [`find_vector`] is IEEE-754 floating-point LLL plus an integer BKZ-2
+//! cleanup. It is deterministic on one machine. Two libm implementations can
+//! still round a Gram-Schmidt coefficient differently. That risk is recorded
+//! in docs/SECURITY.md. fplll is not used.
 
 use canary_primitives::Hash;
 use sha3::digest::{ExtendableOutput, Update, XofReader};
 use sha3::Shake256;
 
-/// Consensus modulus. Changing it changes every proof.
-pub const Q: u32 = 257;
+/// Consensus modulus. A prime near 10^6, large enough that a trivial
+/// q-vector is far outside the Gaussian bound at the launch dimensions.
+/// Changing it changes every proof.
+pub const Q: u32 = 1_000_003;
 
 /// `2πe` rounded down and scaled by 10^12. The consensus inequality uses this
 /// rational exactly; it is not recomputed from floating-point libm.
@@ -219,6 +221,12 @@ pub fn verify(
     if !within_bound(vector, dimension, lat.q, f_millis) {
         return Err(PowError::NotShort);
     }
+    // One ticket: only the vector this search returns is valid. A second
+    // short vector of the same lattice fails here.
+    match find_vector(seed, dimension, f_millis) {
+        Some(canonical) if canonical == vector => {}
+        _ => return Err(PowError::NotMember),
+    }
     if !block_hash.below_target(lottery_target) {
         return Err(PowError::Lottery);
     }
@@ -387,10 +395,45 @@ fn lll_candidates(lat: &Lattice, f_millis: u32, best: &mut Option<(u128, Vec<i64
     if snapped.is_empty() {
         return;
     }
+    bkz2(lat, f_millis, &snapped, best);
     let wide = snapped.len().min(3);
     let narrow = snapped.len().min(5);
     combine(lat, f_millis, &snapped[..wide], &[-2, -1, 0, 1, 2], best);
     combine(lat, f_millis, &snapped[..narrow], &[-1, 0, 1], best);
+}
+
+/// Integer block-size-2 cleanup. For each pair of reduced vectors, keep a
+/// shorter combination with coefficients in `-4..=4`. This is not fplll BKZ.
+fn bkz2(lat: &Lattice, f_millis: u32, rows: &[Vec<i64>], best: &mut Option<(u128, Vec<i64>)>) {
+    if rows.len() < 2 {
+        return;
+    }
+    let n = rows[0].len();
+    for i in 0..rows.len() {
+        for j in (i + 1)..rows.len() {
+            for a in -4i64..=4 {
+                for b in -4i64..=4 {
+                    if a == 0 && b == 0 {
+                        continue;
+                    }
+                    let mut v = vec![0i64; n];
+                    let mut ok = true;
+                    for k in 0..n {
+                        let term = a
+                            .saturating_mul(rows[i][k])
+                            .saturating_add(b.saturating_mul(rows[j][k]));
+                        v[k] = term;
+                        if term == i64::MAX || term == i64::MIN {
+                            ok = false;
+                        }
+                    }
+                    if ok && in_lattice(lat, &v) {
+                        consider(best, lat, v, f_millis);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn combine(
@@ -515,6 +558,22 @@ mod tests {
             }
         }
         assert!(hits >= 8, "only {hits}/12 seeds produced a short vector");
+    }
+
+    #[test]
+    fn one_ticket_rejects_a_different_vector() {
+        let seed = Hash::sha3(b"one-ticket", &[b"a"]).0;
+        let v = find_vector(&seed, 8, 1_600).expect("vector");
+        let hash = Hash::sha3(
+            b"h",
+            &[&v.iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<_>>()],
+        );
+        let easy = Hash([0xff; 32]);
+        assert!(verify(&seed, 8, 1_600, &v, &hash, &easy).is_ok());
+        let mut other = v.clone();
+        other[0] = other[0].saturating_add(1);
+        assert!(verify(&seed, 8, 1_600, &other, &hash, &easy).is_err());
+        assert_eq!(find_vector(&seed, 8, 1_600).as_ref(), Some(&v));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 Canary is a quantum-secure proof-of-work cryptocurrency. The ticker is **CANARY**. The base unit is a **feather**: 1 CANARY = 100,000,000 feathers. Amounts are stored as `u64` feathers. A balance is shown as `12.5 CANARY`. A fee is shown in feathers.
 
-This repository is a private v0.1 devnet. It is not a public network, it has no premine that anyone can spend, and mainnet will not start.
+This repository is a private draft. It is not a public network. Mainnet will not start while the genesis headline is still the placeholder. See [LAUNCH.md](LAUNCH.md).
 
 ## What v0.1 runs
 
@@ -30,7 +30,14 @@ The test starts three nodes, mines a coinbase, pays `1 CANARY` from one wallet t
 cargo run -p canary-cli -- node --datadir .canary --rpc-port 18421
 ```
 
-RPC is `http://127.0.0.1:18421`. There is no authentication. Do not expose it.
+RPC is `http://127.0.0.1:18421` on devnet and binds to localhost only. The node writes `datadir/rpc.cookie`. Send HTTP Basic auth as user `__cookie__` with that secret, or user `canary` with `--rpc-password`. Do not publish the port.
+
+```bash
+canary node --network testnet --datadir .canary-testnet --listen-public --seed-file seeds.txt
+canary genesis --network mainnet --headline "YYYY-MM-DD The headline"
+```
+
+The genesis command prints a hash. It does not start a network. Addresses are `dcanary1…` on devnet, `tcanary1…` on testnet, and `canary1…` on mainnet.
 
 In another shell, the UI:
 
@@ -62,4 +69,4 @@ cargo test --workspace --exclude canary-desktop
 
 ## Honesty
 
-Read [docs/SECURITY.md](docs/SECURITY.md) before treating any of this as secure, and [docs/WHITEPAPER-NOTES.md](docs/WHITEPAPER-NOTES.md) for the consensus notes. v0.1 proof-of-work uses a toy modulus. It is not the calibrated lattice from the design report, and it is not safe to point at the public internet.
+Read [docs/SECURITY.md](docs/SECURITY.md) before treating any of this as secure, and [docs/WHITEPAPER-NOTES.md](docs/WHITEPAPER-NOTES.md) for the consensus notes. The launch lottery is one machine's measurement. It is not safe to point this at the public internet. [LAUNCH.md](LAUNCH.md) lists what is still required.

@@ -21,6 +21,10 @@ const MAX_OUTPUTS: usize = 4_096;
 const MAX_TXS: usize = 50_000;
 const MAX_WITNESS: usize = 16_384;
 const MAX_VECTOR: usize = 128;
+/// One signature check per non-empty witness.
+pub const MAX_SIGOPS: usize = 4_096;
+pub const MAX_TX_BYTES: usize = 100_000;
+pub const MAX_NOTE_BYTES: usize = 80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TreasuryKind {
@@ -53,6 +57,9 @@ pub enum Script {
         kind: TreasuryKind,
     },
     Null,
+    /// Unspendable bytes. The genesis coinbase uses this for the launch headline.
+    /// Other transactions must not create one.
+    Note(Vec<u8>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,6 +136,9 @@ impl Tx {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() > MAX_TX_BYTES {
+            return Err(Error::Codec);
+        }
         let mut input = bytes;
         let tx = decode_tx(&mut input)?;
         if !input.is_empty() {
@@ -152,6 +162,10 @@ pub struct Header {
     pub nonce: u64,
     /// Reserved. Must be all zeros until a STARK aggregate is defined.
     pub aux: Hash,
+    /// SHA3-256 of every witness, in order. Included in the block hash.
+    /// A pruned body may carry empty witnesses; the stored header still has
+    /// the commitment from when the block was mined.
+    pub witness_root: Hash,
     pub vector: Vec<i64>,
 }
 
@@ -210,7 +224,22 @@ impl Block {
         buf
     }
 
-    /// Drops witnesses. The txid does not change. Used after deep confirmation.
+    pub fn encode_header(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        encode_header(&self.header, true, &mut buf);
+        buf
+    }
+
+    pub fn decode_header(bytes: &[u8]) -> Result<Header, Error> {
+        let mut input = bytes;
+        let header = decode_header(&mut input)?;
+        if !input.is_empty() {
+            return Err(Error::Codec);
+        }
+        Ok(header)
+    }
+
+    /// Drops witnesses. The txid and the header's witness root do not change.
     pub fn strip_witnesses(&mut self) {
         for tx in &mut self.txs {
             for input in &mut tx.inputs {
@@ -281,6 +310,27 @@ pub fn sighash(
     Hash::sha3(b"canary-sighash-v1", &[&genesis.0, &body, &tail])
 }
 
+/// Commitment to every witness in block order. Empty witnesses still contribute
+/// their tag, so stripping them changes this hash. The header keeps the value
+/// from mining time.
+pub fn witness_commitment(txs: &[Tx]) -> Hash {
+    let mut buf = Vec::new();
+    for tx in txs {
+        for input in &tx.inputs {
+            encode_witness(&input.witness, &mut buf);
+        }
+    }
+    Hash::sha3(b"canary-witness-v1", &[&buf])
+}
+
+/// Non-empty witnesses. Consensus rejects a block with more than [`MAX_SIGOPS`].
+pub fn sigop_count(txs: &[Tx]) -> usize {
+    txs.iter()
+        .flat_map(|tx| tx.inputs.iter())
+        .filter(|input| !matches!(input.witness, Witness::Empty))
+        .count()
+}
+
 fn encode_script(script: &Script, out: &mut Vec<u8>) {
     match script {
         Script::PayToKey {
@@ -302,6 +352,11 @@ fn encode_script(script: &Script, out: &mut Vec<u8>) {
             put_u8(out, *kind as u8);
         }
         Script::Null => put_u8(out, 3),
+        Script::Note(bytes) => {
+            put_u8(out, 4);
+            put_u8(out, bytes.len() as u8);
+            out.extend_from_slice(bytes);
+        }
     }
 }
 
@@ -327,6 +382,15 @@ fn decode_script(input: &mut &[u8]) -> Result<Script, Error> {
             Ok(Script::Treasury { kind })
         }
         3 => Ok(Script::Null),
+        4 => {
+            let n = take_u8(input).map_err(|_| Error::Codec)? as usize;
+            if n > MAX_NOTE_BYTES || input.len() < n {
+                return Err(Error::Codec);
+            }
+            let bytes = input[..n].to_vec();
+            *input = &input[n..];
+            Ok(Script::Note(bytes))
+        }
         _ => Err(Error::Codec),
     }
 }
@@ -393,6 +457,7 @@ fn encode_tx(tx: &Tx, witness: bool, out: &mut Vec<u8>) {
 }
 
 fn decode_tx(input: &mut &[u8]) -> Result<Tx, Error> {
+    let start = input.len();
     let version = take_u32(input).map_err(|_| Error::Codec)?;
     let n_in = take_u32(input).map_err(|_| Error::Codec)? as usize;
     if n_in > MAX_INPUTS {
@@ -425,6 +490,9 @@ fn decode_tx(input: &mut &[u8]) -> Result<Tx, Error> {
     }
     let lock_time = take_u32(input).map_err(|_| Error::Codec)?;
     let extra = take_u64(input).map_err(|_| Error::Codec)?;
+    if start - input.len() > MAX_TX_BYTES {
+        return Err(Error::Codec);
+    }
     Ok(Tx {
         version,
         inputs,
@@ -446,6 +514,7 @@ fn encode_header(h: &Header, with_vector: bool, out: &mut Vec<u8>) {
     put_hash(out, &h.lottery_target);
     put_u64(out, h.nonce);
     put_hash(out, &h.aux);
+    put_hash(out, &h.witness_root);
     if with_vector {
         put_u32(out, h.vector.len() as u32);
         for c in &h.vector {
@@ -467,6 +536,7 @@ fn decode_header(input: &mut &[u8]) -> Result<Header, Error> {
         lottery_target: take_hash(input).map_err(|_| Error::Codec)?,
         nonce: take_u64(input).map_err(|_| Error::Codec)?,
         aux: take_hash(input).map_err(|_| Error::Codec)?,
+        witness_root: take_hash(input).map_err(|_| Error::Codec)?,
         vector: Vec::new(),
     };
     let n = take_u32(input).map_err(|_| Error::Codec)? as usize;
@@ -478,4 +548,33 @@ fn decode_header(input: &mut &[u8]) -> Result<Header, Error> {
         vector.push(take_i64(input).map_err(|_| Error::Codec)?);
     }
     Ok(Header { vector, ..header })
+}
+
+#[cfg(test)]
+mod fuzz {
+    use super::*;
+
+    #[test]
+    fn random_bytes_do_not_panic_the_decoders() {
+        let mut state = 0xC0FFEE_u64;
+        for n in 0..400 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let len = (state % 240) as usize;
+            let mut bytes = vec![0u8; len];
+            for byte in &mut bytes {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                *byte = (state >> 33) as u8;
+            }
+            if n % 5 == 0 {
+                bytes.splice(0..0, [1, 0, 0, 0].iter().copied());
+            }
+            let _ = Tx::decode(&bytes);
+            let _ = Block::decode(&bytes);
+            let _ = Block::decode_header(&bytes);
+        }
+    }
 }

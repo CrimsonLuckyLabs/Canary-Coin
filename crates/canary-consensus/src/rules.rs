@@ -30,8 +30,58 @@ pub const TAIL_SUBSIDY: u64 = 3 * FEATHERS_PER_CANARY / 10;
 pub const MAIN_SUPPLY_FEATHERS: u128 = 2_099_999_986_350_000;
 /// Devnet magic. ASCII `CNDV`. The display ticker is CANARY.
 pub const DEVNET_ID: u32 = 0x434E_4456;
+/// Testnet magic. ASCII `CNTS`.
+pub const TESTNET_ID: u32 = 0x434E_5453;
 /// Mainnet magic. ASCII `CANY`. The display ticker is CANARY, which does not fit in four bytes.
 pub const MAINNET_ID: u32 = 0x4341_4E59;
+
+pub const DEVNET_P2P_PORT: u16 = 18_420;
+pub const DEVNET_RPC_PORT: u16 = 18_421;
+pub const TESTNET_P2P_PORT: u16 = 18_520;
+pub const TESTNET_RPC_PORT: u16 = 18_521;
+pub const MAINNET_P2P_PORT: u16 = 18_620;
+pub const MAINNET_RPC_PORT: u16 = 18_621;
+
+pub const DEVNET_HRP: &str = "dcanary";
+pub const TESTNET_HRP: &str = "tcanary";
+pub const MAINNET_HRP: &str = "canary";
+
+pub const DEVNET_HEADLINE: &str = "canary-devnet-1";
+pub const TESTNET_HEADLINE: &str = "canary-testnet-1";
+/// Replace this before launch. The genesis hash changes with the string.
+/// `canary genesis --network mainnet --headline "..."` prints the new hash.
+pub const MAINNET_HEADLINE: &str = "CANARY-GENESIS-HEADLINE-PLACEHOLDER";
+
+/// Lottery odds for the dimension-16 launch point.
+///
+/// Measured on this repository's release build, one thread, Linux x86_64,
+/// 2026-12-15: `find_vector` at dimension 16, q = 1_000_003, f = 1600 hit
+/// 8 of 8 seeds in 756.9 ms (94.6 ms per ticket). 1_270 tickets is about
+/// 120 seconds on that CPU. A different machine will not match this number.
+/// The per-block retarget walks the lottery toward the 2-minute spacing,
+/// clamped at 4× per block. Dimension 32 was also solved (2 of 2) but each
+/// ticket took about 7.6 seconds, which is too slow for a 2-minute target
+/// with a single CPU miner, so the launch dimension is 16.
+pub const LAUNCH_LOTTERY_ODDS: u64 = 1_270;
+
+/// Amber when solved/scheme_dim >= 180/512.
+/// Red when solved/scheme_dim >= 210/512.
+///
+/// 210 is the highest dimension on the TU Darmstadt SVP Challenge hall of
+/// fame as of 2026-12-15: Euclidean norm 3808, seed 0, Jintai Ding and Ziyu
+/// Zhao, sieving, submitted 2026-01-01.
+/// <https://www.latticechallenge.org/svp-challenge/halloffame.php>
+/// Dimension 180 is a warning band under that record. Also listed there:
+/// dimension 200 (Zhao and Ding, 2025-03-04), 192 (Shi Bai and others,
+/// 2026-09-17), 190 (Yao Sun and Shuai Chang, 2024-07-21).
+///
+/// Those are random integer challenge lattices. They are not Falcon keys and
+/// they are not Canary's q-ary proof-of-work lattices. Crossing the ratio
+/// opens the migration window. It is not a claim that Falcon-512 is broken.
+pub const SVP_AMBER_NUM: u32 = 180;
+pub const SVP_AMBER_DEN: u32 = 512;
+pub const SVP_RED_NUM: u32 = 210;
+pub const SVP_RED_DEN: u32 = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CanaryStatus {
@@ -108,6 +158,17 @@ pub struct NetworkParams {
     /// a transaction whose fee is below this rate. Unit is feathers per byte
     /// of the canonical transaction encoding.
     pub relay_fee_feathers_per_byte: u64,
+    /// Bech32m human-readable part. Distinct per network.
+    pub hrp: &'static str,
+    pub p2p_port: u16,
+    pub rpc_port: u16,
+    /// UTF-8 bytes committed in the genesis coinbase. At most 80 bytes.
+    pub headline: String,
+    /// When true, the miner stamps wall-clock time. Devnet stamps
+    /// `parent + target_spacing` so tests do not wait on the clock.
+    pub wall_clock: bool,
+    /// Height and expected header hash. Empty until a public chain exists.
+    pub checkpoints: Vec<(u64, Hash)>,
 }
 
 impl NetworkParams {
@@ -118,26 +179,57 @@ impl NetworkParams {
         p.dim_min = 8;
         p.dim_max = 8;
         p.initial_dimension = 8;
-        // Start at the easy end of f. q = 257 is a toy modulus; the lattice
-        // bound is not the PoC's calibrated family. The lottery carries
-        // difficulty. Dimension is pinned so a saturated f cannot step into
-        // a dimension this miner does not reliably solve.
+        // Easy lottery and an 8-second header grid. The lattice modulus is
+        // the same prime as mainnet. Dimension stays 8 so the three-node
+        // test does not spend a tenth of a second on every ticket.
         p.initial_f_millis = 1_600;
         p.migration_window = 30;
         p.initial_target = p.target_max;
+        p.hrp = DEVNET_HRP;
+        p.p2p_port = DEVNET_P2P_PORT;
+        p.rpc_port = DEVNET_RPC_PORT;
+        p.headline = DEVNET_HEADLINE.to_string();
+        p.wall_clock = false;
+        p
+    }
+
+    pub fn testnet() -> Self {
+        let mut p = Self::launch_family(TESTNET_ID, "testnet", TESTNET_HRP, TESTNET_HEADLINE);
+        p.p2p_port = TESTNET_P2P_PORT;
+        p.rpc_port = TESTNET_RPC_PORT;
+        p.launchable = true;
         p
     }
 
     pub fn mainnet_draft() -> Self {
-        let mut p = Self::draft(MAINNET_ID, "mainnet", false);
+        let mut p = Self::launch_family(MAINNET_ID, "mainnet", MAINNET_HRP, MAINNET_HEADLINE);
+        p.p2p_port = MAINNET_P2P_PORT;
+        p.rpc_port = MAINNET_RPC_PORT;
+        p.launchable = !MAINNET_HEADLINE.contains("PLACEHOLDER");
+        p
+    }
+
+    /// Dimension 16, f = 1600, lottery at [`LAUNCH_LOTTERY_ODDS`].
+    fn launch_family(
+        network_id: u32,
+        name: &'static str,
+        hrp: &'static str,
+        headline: &'static str,
+    ) -> Self {
+        let mut p = Self::draft(network_id, name, false);
         p.target_spacing_ms = 120_000;
         p.coinbase_maturity = 100;
-        p.initial_dimension = 8;
-        p.dim_min = 8;
-        p.dim_max = 32;
-        p.initial_f_millis = 1_500;
+        p.initial_dimension = 16;
+        p.dim_min = 16;
+        p.dim_max = 16;
+        p.initial_f_millis = 1_600;
+        p.f_min = 1_600;
+        p.f_max = 1_600;
         p.migration_window = 10_080;
-        p.initial_target = p.target_max;
+        p.initial_target = target_one_in(LAUNCH_LOTTERY_ODDS);
+        p.hrp = hrp;
+        p.headline = headline.to_string();
+        p.wall_clock = true;
         p
     }
 
@@ -168,14 +260,20 @@ impl NetworkParams {
             retarget_window: 6,
             max_future_ms: 2 * 60 * 60 * 1000,
             genesis_time: 1_735_689_600_000,
-            red_num: 1,
-            red_den: 2,
-            amber_num: 1,
-            amber_den: 4,
+            red_num: SVP_RED_NUM,
+            red_den: SVP_RED_DEN,
+            amber_num: SVP_AMBER_NUM,
+            amber_den: SVP_AMBER_DEN,
             migration_window: 10_080,
             param_dim: dims,
             prune_witness_depth: 144,
             relay_fee_feathers_per_byte: canary_primitives::DEFAULT_FEE_FEATHERS_PER_BYTE,
+            hrp: DEVNET_HRP,
+            p2p_port: DEVNET_P2P_PORT,
+            rpc_port: DEVNET_RPC_PORT,
+            headline: DEVNET_HEADLINE.to_string(),
+            wall_clock: false,
+            checkpoints: Vec::new(),
         }
     }
 
@@ -184,17 +282,26 @@ impl NetworkParams {
     }
 
     pub fn genesis_block(&self) -> Block {
+        let note = self.headline.as_bytes();
+        let note = if note.len() > 80 { &note[..80] } else { note };
         let tx = Tx {
             version: 1,
             inputs: vec![TxIn::coinbase()],
-            outputs: vec![TxOut {
-                value: self.subsidy(0),
-                script: Script::Null,
-            }],
+            outputs: vec![
+                TxOut {
+                    value: self.subsidy(0),
+                    script: Script::Null,
+                },
+                TxOut {
+                    value: 0,
+                    script: Script::Note(note.to_vec()),
+                },
+            ],
             lock_time: 0,
             extra: 0,
         };
         let merkle = crate::types::merkle_root(&[tx.txid()]);
+        let witness_root = crate::types::witness_commitment(std::slice::from_ref(&tx));
         Block {
             header: Header {
                 version: 1,
@@ -208,11 +315,22 @@ impl NetworkParams {
                 lottery_target: self.initial_target,
                 nonce: 0,
                 aux: Hash::zero(),
+                witness_root,
                 vector: Vec::new(),
             },
             txs: vec![tx],
         }
     }
+}
+
+/// A target that accepts about one hash in `odds`.
+pub fn target_one_in(odds: u64) -> Hash {
+    let two = BigUint::from(1u8) << 256;
+    let mut scaled = two / BigUint::from(odds.max(1));
+    if scaled == BigUint::from(0u32) {
+        scaled = BigUint::from(1u32);
+    }
+    int_hash(&scaled)
 }
 
 /// Main subsidy only. Zero once the right shift has cleared every bit.

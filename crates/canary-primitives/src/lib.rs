@@ -208,6 +208,7 @@ pub fn fee_feathers(size_bytes: u64, feathers_per_byte: u64) -> Option<u64> {
 
 pub fn parse_coin(s: &str) -> Result<u64, ()> {
     let s = s.trim();
+    let s = s.strip_suffix(TICKER).unwrap_or(s).trim();
     if s.is_empty() || s.starts_with('-') || s.starts_with('+') {
         return Err(());
     }

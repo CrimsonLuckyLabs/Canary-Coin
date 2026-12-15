@@ -1,9 +1,29 @@
 export const RPC = "http://127.0.0.1:18421";
 
+const SECRET_KEY = "canary.rpc";
+
+export function hasRpcSecret(): boolean {
+  return sessionStorage.getItem(SECRET_KEY) !== null;
+}
+
+/** `user:password`. The cookie user is `__cookie__`. */
+export function setRpcSecret(user: string, password: string) {
+  sessionStorage.setItem(SECRET_KEY, `${user}:${password}`);
+}
+
+export function clearRpcSecret() {
+  sessionStorage.removeItem(SECRET_KEY);
+}
+
 export async function rpc<T>(method: string, params: unknown[] = []): Promise<T> {
+  const secret = sessionStorage.getItem(SECRET_KEY);
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (secret) {
+    headers.authorization = `Basic ${btoa(secret)}`;
+  }
   const response = await fetch(RPC, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers,
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
   });
   const body = (await response.json()) as { result?: T; error?: { message: string } };

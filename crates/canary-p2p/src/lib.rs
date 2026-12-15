@@ -1,23 +1,32 @@
 #![allow(unreachable_code)]
-//! Compact sync for a handful of peers.
+//! Peer sync.
 //!
-//! Frames carry a BLAKE3 checksum so a torn buffer is dropped before it is
-//! decoded. Consensus does not use BLAKE3: the node re-checks the block with
-//! SHA3-256, the Merkle root, and the lattice proof. Gossipsub fanout is not
-//! built; every connected peer is a direct request. That is enough for the
-//! three-node devnet and is the wrong shape for a public network.
+//! Block and transaction announcements go out on gossipsub topics
+//! `canary-blocks` and `canary-txs`. The announcement is a short header
+//! (`b'B'` or `b'T'` plus a hash). The body is still pulled, or pushed to
+//! peers that are already connected, over `/canary/sync/1.0.0`. Gossipsub
+//! here is anonymous: messages are not signed, so the score below is this
+//! crate's own counter, not libp2p's signed peer score.
+//!
+//! A peer more than one block ahead is asked for headers before bodies.
+//! Consensus still checks every block. BLAKE3 is only a frame checksum.
 
 use canary_primitives::blake3_32;
 use futures::StreamExt;
+use libp2p::gossipsub::{self, IdentTopic, MessageAuthenticity};
 use libp2p::request_response::{self, ProtocolSupport};
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
 use libp2p::{noise, ping, tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+const MAX_PEERS: usize = 16;
+const MAX_PER_SEC: u32 = 40;
+const BAN_AT: i32 = -100;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum Req {
@@ -25,6 +34,7 @@ enum Req {
     Block { checksum: [u8; 32], body: Vec<u8> },
     Tx { checksum: [u8; 32], body: Vec<u8> },
     GetBlock { height: u64 },
+    GetHeaders { from: u64, count: u16 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -41,15 +51,17 @@ enum Resp {
         checksum: [u8; 32],
         body: Vec<u8>,
     },
+    Headers {
+        items: Vec<Vec<u8>>,
+    },
 }
 
-// The swarm derive emits an unreachable branch for a behaviour event this
-// build does not produce. The three-node devnet still exchanges blocks.
 #[allow(unreachable_code)]
 #[derive(NetworkBehaviour)]
 struct NetBehaviour {
     ping: ping::Behaviour,
     proto: request_response::cbor::Behaviour<Req, Resp>,
+    gossip: gossipsub::Behaviour,
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +77,10 @@ pub struct Hooks {
     pub on_tx: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
     pub tip: Arc<dyn Fn() -> Tip + Send + Sync>,
     pub block_at: Arc<dyn Fn(u64) -> Option<Vec<u8>> + Send + Sync>,
+    /// Encoded headers from `from`, at most `count`.
+    pub headers_at: Arc<dyn Fn(u64, u16) -> Vec<Vec<u8>> + Send + Sync>,
+    /// False means the header batch does not link. The peer is banned.
+    pub check_headers: Arc<dyn Fn(&[Vec<u8>]) -> bool + Send + Sync>,
     pub stop: Arc<AtomicBool>,
 }
 
@@ -78,12 +94,20 @@ pub struct Net {
     pub cmd: mpsc::UnboundedSender<Cmd>,
     pub listen: String,
     pub peers: Arc<Mutex<Vec<String>>>,
+    pub banned: Arc<AtomicU64>,
 }
 
-pub fn spawn(hooks: Hooks, peers: Arc<Mutex<Vec<String>>>) -> Result<Net, String> {
+pub fn spawn(
+    hooks: Hooks,
+    peers: Arc<Mutex<Vec<String>>>,
+    banned: Arc<AtomicU64>,
+    listen_on: &str,
+) -> Result<Net, String> {
+    let listen_on = listen_on.to_string();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let peers_thread = peers.clone();
+    let banned_thread = banned.clone();
     let ready_err = ready_tx.clone();
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
@@ -96,18 +120,59 @@ pub fn spawn(hooks: Hooks, peers: Arc<Mutex<Vec<String>>>) -> Result<Net, String
                 return;
             }
         };
-        if let Err(err) = rt.block_on(run(hooks, cmd_rx, peers_thread, ready_tx)) {
+        if let Err(err) = rt.block_on(run(
+            hooks,
+            cmd_rx,
+            peers_thread,
+            banned_thread,
+            ready_tx,
+            &listen_on,
+        )) {
             let _ = ready_err.send(Err(err));
         }
     });
-    match ready_rx.recv_timeout(Duration::from_secs(15)) {
+    match ready_rx.recv_timeout(Duration::from_secs(20)) {
         Ok(Ok(listen)) => Ok(Net {
             cmd: cmd_tx,
             listen,
             peers,
+            banned,
         }),
         Ok(Err(err)) => Err(err),
         Err(_) => Err("p2p listen timed out".into()),
+    }
+}
+
+struct PeerBook {
+    heights: HashMap<PeerId, u64>,
+    score: HashMap<PeerId, i32>,
+    banned: HashSet<PeerId>,
+    rate: HashMap<PeerId, (Instant, u32)>,
+    banned_count: Arc<AtomicU64>,
+}
+
+impl PeerBook {
+    fn note(&mut self, peer: PeerId) -> bool {
+        if self.banned.contains(&peer) {
+            return false;
+        }
+        let now = Instant::now();
+        let entry = self.rate.entry(peer).or_insert((now, 0));
+        if now.duration_since(entry.0) >= Duration::from_secs(1) {
+            *entry = (now, 1);
+            return true;
+        }
+        entry.1 += 1;
+        entry.1 <= MAX_PER_SEC
+    }
+
+    fn punish(&mut self, peer: PeerId, by: i32) {
+        let score = self.score.entry(peer).or_insert(0);
+        *score -= by;
+        if *score <= BAN_AT {
+            self.banned.insert(peer);
+            self.banned_count.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -115,11 +180,13 @@ async fn run(
     hooks: Hooks,
     mut cmd_rx: mpsc::UnboundedReceiver<Cmd>,
     peers: Arc<Mutex<Vec<String>>>,
+    banned_count: Arc<AtomicU64>,
     ready: std::sync::mpsc::Sender<Result<String, String>>,
+    listen_on: &str,
 ) -> Result<(), String> {
     let codec = request_response::cbor::codec::Codec::<Req, Resp>::default()
-        .set_request_size_maximum(8 * 1024 * 1024)
-        .set_response_size_maximum(8 * 1024 * 1024);
+        .set_request_size_maximum(4 * 1024 * 1024)
+        .set_response_size_maximum(4 * 1024 * 1024);
     let proto = request_response::Behaviour::with_codec(
         codec,
         [(
@@ -128,6 +195,18 @@ async fn run(
         )],
         request_response::Config::default().with_request_timeout(Duration::from_secs(30)),
     );
+    let gossip_config = gossipsub::ConfigBuilder::default()
+        .max_transmit_size(64 * 1024)
+        .validation_mode(gossipsub::ValidationMode::Permissive)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut gossip = gossipsub::Behaviour::new(MessageAuthenticity::Anonymous, gossip_config)
+        .map_err(|e| e.to_string())?;
+    let blocks_topic = IdentTopic::new("canary-blocks");
+    let txs_topic = IdentTopic::new("canary-txs");
+    gossip.subscribe(&blocks_topic).map_err(|e| e.to_string())?;
+    gossip.subscribe(&txs_topic).map_err(|e| e.to_string())?;
+
     let mut swarm = SwarmBuilder::with_new_identity()
         .with_tokio()
         .with_tcp(
@@ -139,20 +218,24 @@ async fn run(
         .with_behaviour(|_| NetBehaviour {
             ping: ping::Behaviour::new(ping::Config::new()),
             proto,
+            gossip,
         })
         .unwrap()
         .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(60 * 60)))
         .build();
-    swarm
-        .listen_on(
-            "/ip4/127.0.0.1/tcp/0"
-                .parse()
-                .map_err(|e: libp2p::multiaddr::Error| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
+    let addr: Multiaddr = listen_on
+        .parse()
+        .map_err(|e: libp2p::multiaddr::Error| e.to_string())?;
+    swarm.listen_on(addr).map_err(|e| e.to_string())?;
 
+    let mut book = PeerBook {
+        heights: HashMap::new(),
+        score: HashMap::new(),
+        banned: HashSet::new(),
+        rate: HashMap::new(),
+        banned_count,
+    };
     let mut announced = false;
-    let mut heights: HashMap<PeerId, u64> = HashMap::new();
     loop {
         tokio::select! {
             event = swarm.select_next_some() => {
@@ -166,23 +249,41 @@ async fn run(
                         }
                     }
                     SwarmEvent::ConnectionEstablished { peer_id, .. } => {
-                        remember(&peers, peer_id, true);
-                        swarm.behaviour_mut().proto.send_request(&peer_id, Req::Status);
+                        if book.banned.contains(&peer_id) || swarm.connected_peers().count() > MAX_PEERS {
+                            let _ = swarm.disconnect_peer_id(peer_id);
+                        } else {
+                            remember(&peers, peer_id, true);
+                            swarm.behaviour_mut().proto.send_request(&peer_id, Req::Status);
+                        }
                     }
                     SwarmEvent::ConnectionClosed { peer_id, .. } => {
                         remember(&peers, peer_id, false);
-                        heights.remove(&peer_id);
+                        book.heights.remove(&peer_id);
                     }
                     SwarmEvent::Behaviour(NetBehaviourEvent::Proto(request_response::Event::Message { peer, message, .. })) => {
+                        if !book.note(peer) {
+                            book.punish(peer, 20);
+                            let _ = swarm.disconnect_peer_id(peer);
+                            continue;
+                        }
                         match message {
                             request_response::Message::Request { request, channel, .. } => {
                                 let resp = answer(&hooks, request);
                                 let _ = swarm.behaviour_mut().proto.send_response(channel, resp);
                             }
                             request_response::Message::Response { response, .. } => {
-                                handle_response(&hooks, &mut swarm, &mut heights, peer, response);
+                                if !handle_response(&hooks, &mut swarm, &mut book, peer, response) {
+                                    let _ = swarm.disconnect_peer_id(peer);
+                                }
                             }
                         }
+                    }
+                    SwarmEvent::Behaviour(NetBehaviourEvent::Gossip(gossipsub::Event::Message { message, propagation_source, .. })) => {
+                        if !book.note(propagation_source) {
+                            book.punish(propagation_source, 20);
+                            continue;
+                        }
+                        on_gossip(&hooks, &mut swarm, &message.data);
                     }
                     _ => {}
                 }
@@ -191,12 +292,28 @@ async fn run(
                 let Some(cmd) = cmd else { break };
                 match cmd {
                     Cmd::Dial(text) => {
+                        if swarm.connected_peers().count() >= MAX_PEERS {
+                            continue;
+                        }
                         if let Ok(addr) = text.parse::<Multiaddr>() {
                             let _ = swarm.dial(addr);
                         }
                     }
-                    Cmd::AnnounceBlock(body) => push_all(&mut swarm, true, body),
-                    Cmd::AnnounceTx(body) => push_all(&mut swarm, false, body),
+                    Cmd::AnnounceBlock(body) => {
+                        if let Some(hash) = announce_id(&body) {
+                            let mut data = vec![b'B'];
+                            data.extend_from_slice(&hash);
+                            let _ = swarm.behaviour_mut().gossip.publish(blocks_topic.clone(), data);
+                        }
+                        push_all(&mut swarm, true, body);
+                    }
+                    Cmd::AnnounceTx(body) => {
+                        let hash = blake3_32(&body);
+                        let mut data = vec![b'T'];
+                        data.extend_from_slice(&hash);
+                        let _ = swarm.behaviour_mut().gossip.publish(txs_topic.clone(), data);
+                        push_all(&mut swarm, false, body);
+                    }
                 }
             }
             _ = tokio::time::sleep(Duration::from_millis(400)) => {
@@ -206,8 +323,17 @@ async fn run(
                 let local = (hooks.tip)();
                 let peers_now: Vec<PeerId> = swarm.connected_peers().copied().collect();
                 for peer in peers_now {
-                    let remote = heights.get(&peer).copied().unwrap_or(0);
-                    if remote > local.height {
+                    if book.banned.contains(&peer) {
+                        let _ = swarm.disconnect_peer_id(peer);
+                        continue;
+                    }
+                    let remote = book.heights.get(&peer).copied().unwrap_or(0);
+                    if remote > local.height.saturating_add(1) {
+                        swarm.behaviour_mut().proto.send_request(&peer, Req::GetHeaders {
+                            from: local.height + 1,
+                            count: 32,
+                        });
+                    } else if remote > local.height {
                         swarm.behaviour_mut().proto.send_request(&peer, Req::GetBlock { height: local.height + 1 });
                     } else {
                         swarm.behaviour_mut().proto.send_request(&peer, Req::Status);
@@ -217,6 +343,32 @@ async fn run(
         }
     }
     Ok(())
+}
+
+fn announce_id(body: &[u8]) -> Option<[u8; 32]> {
+    if body.len() < 32 {
+        None
+    } else {
+        Some(blake3_32(body))
+    }
+}
+
+fn on_gossip(hooks: &Hooks, swarm: &mut libp2p::Swarm<NetBehaviour>, data: &[u8]) {
+    if data.len() != 33 {
+        return;
+    }
+    let local = (hooks.tip)();
+    if data[0] == b'B' {
+        let peers: Vec<PeerId> = swarm.connected_peers().copied().collect();
+        for peer in peers {
+            swarm.behaviour_mut().proto.send_request(
+                &peer,
+                Req::GetBlock {
+                    height: local.height + 1,
+                },
+            );
+        }
+    }
 }
 
 fn remember(peers: &Mutex<Vec<String>>, peer: PeerId, add: bool) {
@@ -249,14 +401,20 @@ fn answer(hooks: &Hooks, request: Req) -> Resp {
             },
             None => Resp::Missing,
         },
+        Req::GetHeaders { from, count } => {
+            let count = count.min(32);
+            Resp::Headers {
+                items: (hooks.headers_at)(from, count),
+            }
+        }
         Req::Block { checksum, body } => {
-            if blake3_32(&body) == checksum {
+            if body.len() <= 4 * 1024 * 1024 && blake3_32(&body) == checksum {
                 (hooks.on_block)(body);
             }
             Resp::Ack
         }
         Req::Tx { checksum, body } => {
-            if blake3_32(&body) == checksum {
+            if body.len() <= 100_000 && blake3_32(&body) == checksum {
                 (hooks.on_tx)(body);
             }
             Resp::Ack
@@ -267,10 +425,10 @@ fn answer(hooks: &Hooks, request: Req) -> Resp {
 fn handle_response(
     hooks: &Hooks,
     swarm: &mut libp2p::Swarm<NetBehaviour>,
-    heights: &mut HashMap<PeerId, u64>,
+    book: &mut PeerBook,
     peer: PeerId,
     response: Resp,
-) {
+) -> bool {
     let local = (hooks.tip)();
     match response {
         Resp::Status {
@@ -280,11 +438,19 @@ fn handle_response(
             ..
         } => {
             if network != local.network || genesis != local.genesis {
-                let _ = swarm.disconnect_peer_id(peer);
-                return;
+                book.punish(peer, 100);
+                return false;
             }
-            heights.insert(peer, height);
-            if height > local.height {
+            book.heights.insert(peer, height);
+            if height > local.height.saturating_add(1) {
+                swarm.behaviour_mut().proto.send_request(
+                    &peer,
+                    Req::GetHeaders {
+                        from: local.height + 1,
+                        count: 32,
+                    },
+                );
+            } else if height > local.height {
                 swarm.behaviour_mut().proto.send_request(
                     &peer,
                     Req::GetBlock {
@@ -292,13 +458,27 @@ fn handle_response(
                     },
                 );
             }
+            true
+        }
+        Resp::Headers { items } => {
+            if items.len() > 32 || !(hooks.check_headers)(&items) {
+                book.punish(peer, 100);
+                return false;
+            }
+            swarm.behaviour_mut().proto.send_request(
+                &peer,
+                Req::GetBlock {
+                    height: local.height + 1,
+                },
+            );
+            true
         }
         Resp::Block { checksum, body } => {
-            if blake3_32(&body) == checksum {
+            if body.len() <= 4 * 1024 * 1024 && blake3_32(&body) == checksum {
                 (hooks.on_block)(body);
             }
             let local = (hooks.tip)();
-            if heights.get(&peer).copied().unwrap_or(0) > local.height {
+            if book.heights.get(&peer).copied().unwrap_or(0) > local.height {
                 swarm.behaviour_mut().proto.send_request(
                     &peer,
                     Req::GetBlock {
@@ -306,12 +486,16 @@ fn handle_response(
                     },
                 );
             }
+            true
         }
-        Resp::Ack | Resp::Missing => {}
+        Resp::Ack | Resp::Missing => true,
     }
 }
 
 fn push_all(swarm: &mut libp2p::Swarm<NetBehaviour>, block: bool, body: Vec<u8>) {
+    if body.len() > 4 * 1024 * 1024 {
+        return;
+    }
     let checksum = blake3_32(&body);
     let peers: Vec<PeerId> = swarm.connected_peers().copied().collect();
     for peer in peers {

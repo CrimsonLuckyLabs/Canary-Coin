@@ -1,14 +1,8 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
-import { rpc } from "./rpc";
+import { clearRpcSecret, hasRpcSecret, rpc, setRpcSecret } from "./rpc";
 
-type Info = {
-  network: string;
-  blocks: number;
-  canary: string;
-  relay_fee: string;
-};
-
+type Info = { network: string; blocks: number; canary: string; relay_fee: string; genesis: string };
 type Balance = { feathers: number; amount: string };
 type Canary = {
   status: string;
@@ -17,75 +11,187 @@ type Canary = {
   migration_deadline: number | null;
   next_scheme: string | null;
 };
-type Row = { txid: string; height: number; amount: string; category: string };
+type Row = {
+  txid: string;
+  height: number | null;
+  time: number;
+  feathers: number;
+  amount: string;
+  fee_feathers: number | null;
+  fee: string | null;
+  category: string;
+  to_self?: boolean;
+  confirmations: number;
+  mempool: boolean;
+};
 type WalletStatus = { has_wallet: boolean; unlocked: boolean; autolock_seconds: number };
+type Preview = {
+  amount: string;
+  amount_feathers: number;
+  fee: string;
+  fee_feathers: number;
+  change: string;
+  change_feathers: number;
+  bytes: number;
+};
+type MineInfo = {
+  mining: boolean;
+  height: number;
+  threads: number;
+  attempts: number;
+  blocks_found: number;
+  tickets_per_second: number;
+  last_interval_seconds: number | null;
+  last_interval_ms: number | null;
+};
+type NetInfo = { network: string; peers: number; banned: number; height: number; sync: string; listen: string };
+type BookEntry = { label: string; address: string };
+type Screen =
+  | "boot"
+  | "offline"
+  | "rpc"
+  | "explain"
+  | "setup"
+  | "seed"
+  | "verify"
+  | "locked"
+  | "home"
+  | "receive"
+  | "send"
+  | "review"
+  | "activity"
+  | "detail"
+  | "mining"
+  | "network"
+  | "security"
+  | "settings"
+  | "book"
+  | "backup";
 
-type Phase = "boot" | "offline" | "setup" | "seed" | "locked" | "wallet";
+const BOOK_KEY = "canary.book.v1";
+const THEME_KEY = "canary.theme";
+const UNITS_KEY = "canary.units";
 
-const AUTOLOCK_MS = 10 * 60 * 1000;
+function loadBook(): BookEntry[] {
+  try {
+    const raw = localStorage.getItem(BOOK_KEY);
+    return raw ? (JSON.parse(raw) as BookEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function gaugeCopy(status: string, solved: number, scheme: string, deadline: number | null): string {
+  if (status === "red") {
+    return `Solved lattice dimension ${solved} has reached the published SVP-record band for ${scheme}. A migration window is open${
+      deadline === null ? "" : ` through height ${deadline}`
+    }. After that height the current key stops, and the backup key can spend. Move the coins before the window ends.`;
+  }
+  if (status === "amber") {
+    return `Solved lattice dimension ${solved} is in the warning band under the published record, compared with ${scheme}. You can move to the next key. Spending on the current key still works.`;
+  }
+  return `Solved lattice dimension ${solved} is still small next to ${scheme}. The gauge is green. Spending stays on the current key. The backup key cannot spend while the gauge is green.`;
+}
 
 export default function App() {
-  const [phase, setPhase] = useState<Phase>("boot");
+  const [screen, setScreen] = useState<Screen>("boot");
+  const screenRef = useRef<Screen>("boot");
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [stage, setStage] = useState("");
   const [password, setPassword] = useState("");
   const [bip39, setBip39] = useState("");
   const [phrase, setPhrase] = useState("");
   const [restore, setRestore] = useState(false);
+  const [checks, setChecks] = useState<number[]>([0, 1, 2]);
+  const [typed, setTyped] = useState(["", "", ""]);
   const [info, setInfo] = useState<Info | null>(null);
   const [balance, setBalance] = useState<Balance | null>(null);
   const [address, setAddress] = useState("");
   const [qr, setQr] = useState("");
+  const [copied, setCopied] = useState(false);
   const [canary, setCanary] = useState<Canary | null>(null);
-  const [mining, setMining] = useState(false);
   const [rows, setRows] = useState<Row[]>([]);
+  const [selected, setSelected] = useState<Row | null>(null);
   const [to, setTo] = useState("");
   const [amount, setAmount] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [stage, setStage] = useState("");
-  const [notice, setNotice] = useState("");
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [mine, setMine] = useState<MineInfo | null>(null);
+  const [net, setNet] = useState<NetInfo | null>(null);
+  const [book, setBook] = useState<BookEntry[]>(loadBook);
+  const [label, setLabel] = useState("");
   const [migrateStep, setMigrateStep] = useState(0);
-  const phaseRef = useRef<Phase>("boot");
+  const [backupWords, setBackupWords] = useState("");
+  const [backupPass, setBackupPass] = useState("");
+  const [backupOk, setBackupOk] = useState<boolean | null>(null);
+  const [theme, setTheme] = useState(localStorage.getItem(THEME_KEY) || "dark");
+  const [units, setUnits] = useState(localStorage.getItem(UNITS_KEY) === "feathers" ? "feathers" : "canary");
+  const [autolock, setAutolock] = useState(600);
+  const [rpcUser, setRpcUser] = useState("__cookie__");
+  const [rpcPass, setRpcPass] = useState("");
   const addressRef = useRef("");
+  const refreshing = useRef(false);
 
-  function go(next: Phase) {
-    phaseRef.current = next;
-    setPhase(next);
+  function go(next: Screen) {
+    screenRef.current = next;
+    setScreen(next);
+    setError("");
   }
 
-  function rememberAddress(next: string) {
-    addressRef.current = next;
-    setAddress(next);
+  function show(amountText: string, feathers: number) {
+    return units === "feathers" ? `${feathers.toLocaleString()} feathers` : amountText;
   }
 
   async function refresh() {
+    if (!hasRpcSecret()) {
+      go("rpc");
+      return;
+    }
     const chain = await rpc<Info>("getblockchaininfo");
     setInfo(chain);
     const status = await rpc<WalletStatus>("walletstatus");
+    setAutolock(status.autolock_seconds);
     if (!status.has_wallet) {
-      if (phaseRef.current !== "seed") go("setup");
+      if (screenRef.current === "seed" || screenRef.current === "verify" || screenRef.current === "setup") return;
+      go("explain");
+      return;
+    }
+    if (!status.unlocked) {
+      if (screenRef.current === "boot" || screenRef.current === "home" || screenRef.current === "locked") go("locked");
       return;
     }
     const bal = await rpc<Balance>("getbalance");
     setBalance(bal);
-    if (!status.unlocked) {
-      if (phaseRef.current === "wallet" || phaseRef.current === "boot") go("locked");
-      return;
-    }
-    if (phaseRef.current === "seed" || phaseRef.current === "setup") return;
     const tx = await rpc<Row[]>("listtransactions");
-    setRows(tx.slice(-4).reverse());
-    const mine = await rpc<{ mining: boolean }>("getmininginfo");
-    setMining(mine.mining);
+    setRows(tx);
     const gauge = await rpc<Canary>("getcanarystatus");
     setCanary(gauge);
+    if (screenRef.current === "mining") {
+      setMine(await rpc<MineInfo>("getmininginfo"));
+    }
+    if (screenRef.current === "network") {
+      setNet(await rpc<NetInfo>("getnetworkinfo"));
+    }
     if (!addressRef.current) {
       const existing = await rpc<string>("getreceivingaddress").catch(() => "");
-      if (existing) rememberAddress(existing);
+      if (existing) {
+        addressRef.current = existing;
+        setAddress(existing);
+      }
     }
-    if (phaseRef.current === "locked" || phaseRef.current === "boot") go("wallet");
+    if (screenRef.current === "boot" || screenRef.current === "locked" || screenRef.current === "explain") go("home");
   }
 
-  const refreshing = useRef(false);
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem(THEME_KEY, theme);
+  }, [theme]);
+
+  useEffect(() => {
+    localStorage.setItem(UNITS_KEY, units);
+  }, [units]);
+
   useEffect(() => {
     let stop = false;
     const tick = async () => {
@@ -93,9 +199,14 @@ export default function App() {
       refreshing.current = true;
       try {
         await refresh();
-        if (!stop && phaseRef.current === "offline") go("boot");
-      } catch {
-        if (!stop && phaseRef.current !== "seed") go("offline");
+        if (!stop && screenRef.current === "offline") go("boot");
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "";
+        if (message === "unauthorized") {
+          if (!stop) go("rpc");
+        } else if (!stop && screenRef.current !== "seed" && screenRef.current !== "verify") {
+          go("offline");
+        }
       } finally {
         refreshing.current = false;
       }
@@ -109,7 +220,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (phase !== "wallet") return;
+    if (screen !== "home" && screen !== "send" && screen !== "activity" && screen !== "mining" && screen !== "network") return;
     let timer = 0;
     let lastTouch = 0;
     const arm = () => {
@@ -121,7 +232,7 @@ export default function App() {
           setMigrateStep(0);
           go("locked");
         });
-      }, AUTOLOCK_MS);
+      }, autolock * 1000);
       const now = Date.now();
       if (now - lastTouch > 30_000) {
         lastTouch = now;
@@ -136,52 +247,79 @@ export default function App() {
       window.removeEventListener("pointerdown", arm);
       window.removeEventListener("keydown", arm);
     };
-  }, [phase]);
+  }, [screen, autolock]);
 
   useEffect(() => {
     if (!address) return;
-    void QRCode.toDataURL(address, { margin: 1, width: 220, color: { dark: "#102018", light: "#f6f3e8" } }).then(setQr);
-  }, [address]);
+    const dark = theme === "dark" ? "#12261c" : "#1b241c";
+    const light = theme === "dark" ? "#f6f3e8" : "#fffdf8";
+    void QRCode.toDataURL(address, { margin: 1, width: 220, color: { dark, light } }).then(setQr);
+  }, [address, theme]);
+
+  useEffect(() => {
+    if (screen !== "send") return;
+    const handle = window.setTimeout(() => {
+      const value = amount.trim();
+      if (!value) {
+        setPreview(null);
+        return;
+      }
+      void rpc<Preview>("previewsend", [value === "max" ? "max" : value])
+        .then(setPreview)
+        .catch(() => setPreview(null));
+    }, 300);
+    return () => window.clearTimeout(handle);
+  }, [amount, screen]);
+
+  useEffect(() => {
+    function onKey(event: KeyboardEvent) {
+      if (event.key !== "Escape") return;
+      const sub: Screen[] = ["receive", "send", "review", "activity", "detail", "mining", "network", "security", "settings", "book", "backup"];
+      if (sub.includes(screenRef.current)) go("home");
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   async function deriveAddress() {
     setStage("Deriving Falcon-512 and the SLH-DSA backup key…");
     const next = await rpc<string>("getreceivingaddress");
-    rememberAddress(next);
+    addressRef.current = next;
+    setAddress(next);
     setStage("");
   }
 
   async function onCreate() {
     setBusy(true);
     setError("");
-    setNotice("");
-    let draftOpen = false;
     try {
       if (restore) {
         const words = phrase.trim().split(/\s+/).filter(Boolean);
-        if (words.length !== 24) {
-          throw new Error("Enter all 24 words.");
-        }
+        if (words.length !== 24) throw new Error("Enter all 24 words.");
         setStage("Encrypting the seed with Argon2id…");
         await rpc("restore", [phrase.trim(), password, bip39]);
         await deriveAddress();
         setPhrase("");
         setBip39("");
-        go("wallet");
+        go("home");
         await refresh();
       } else {
         setStage("Drawing 256 bits from the operating system…");
         const drafted = await rpc<{ mnemonic: string }>("draftwallet");
-        draftOpen = true;
-        setPhrase(drafted.mnemonic);
-        go("seed");
         setStage("Encrypting the seed with Argon2id…");
         await rpc("sealwallet", [password, bip39]);
-        draftOpen = false;
+        const words = drafted.mnemonic.trim().split(/\s+/);
+        const picked = [2, 11, 20].map((n) => Math.min(n, words.length - 1));
+        setChecks(picked);
+        setTyped(["", "", ""]);
+        setPhrase(drafted.mnemonic);
         setBip39("");
+        go("seed");
         await deriveAddress();
+        setStage("");
       }
     } catch (err) {
-      if (draftOpen) {
+      if (!restore && screenRef.current !== "seed") {
         await rpc("canceldraft").catch(() => undefined);
         setPhrase("");
         go("setup");
@@ -193,6 +331,20 @@ export default function App() {
     }
   }
 
+  function onVerify(event: React.FormEvent) {
+    event.preventDefault();
+    const words = phrase.trim().split(/\s+/);
+    const ok = checks.every((index, i) => typed[i].trim() === words[index]);
+    if (!ok) {
+      setError("Those words do not match. Check the list and try again.");
+      return;
+    }
+    setPhrase("");
+    setTyped(["", "", ""]);
+    go("home");
+    void refresh();
+  }
+
   async function onUnlock() {
     setBusy(true);
     setError("");
@@ -202,7 +354,7 @@ export default function App() {
       setPassword("");
       setBip39("");
       setStage("");
-      go("wallet");
+      go("home");
       await refresh();
     } catch (err) {
       setStage("");
@@ -213,7 +365,6 @@ export default function App() {
   }
 
   async function onLock() {
-    setError("");
     await rpc("lock");
     setPassword("");
     setBip39("");
@@ -223,13 +374,15 @@ export default function App() {
   }
 
   async function onSend() {
+    if (!preview) return;
     setBusy(true);
-    setNotice("");
     setError("");
     try {
       const txid = await rpc<string>("sendtoaddress", [to.trim(), amount.trim()]);
-      setNotice(`Sent. ${txid.slice(0, 16)}…`);
+      setNotice(`Sent. ${txid.slice(0, 18)}…`);
       setAmount("");
+      setPreview(null);
+      go("activity");
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "send failed");
@@ -243,21 +396,31 @@ export default function App() {
     try {
       if (!addressRef.current) await deriveAddress();
       await rpc("setmining", [next]);
-      setMining(next);
+      const info = await rpc<MineInfo>("getmininginfo");
+      setMine(info);
     } catch (err) {
       setError(err instanceof Error ? err.message : "mining");
     }
   }
 
+  async function loadMine() {
+    setMine(await rpc<MineInfo>("getmininginfo"));
+  }
+
+  async function loadNet() {
+    setNet(await rpc<NetInfo>("getnetworkinfo"));
+  }
+
   async function onMigrate() {
     setBusy(true);
     setError("");
-    setNotice("");
     try {
       const moved = await rpc<{ txid: string; address: string }>("migrate");
-      rememberAddress(moved.address);
-      setNotice(`Migration broadcast. ${moved.txid.slice(0, 16)}…`);
+      addressRef.current = moved.address;
+      setAddress(moved.address);
+      setNotice(`Migration broadcast. ${moved.txid.slice(0, 18)}…`);
       setMigrateStep(0);
+      go("activity");
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "migration failed");
@@ -266,261 +429,511 @@ export default function App() {
     }
   }
 
-  const nextScheme = canary?.next_scheme;
+  async function copyAddress() {
+    await navigator.clipboard.writeText(address);
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 2000);
+  }
+
+  function saveBook(next: BookEntry[]) {
+    setBook(next);
+    localStorage.setItem(BOOK_KEY, JSON.stringify(next));
+  }
+
+  const words = phrase.trim().split(/\s+/).filter(Boolean);
+  const status = canary?.status ?? info?.canary ?? "green";
 
   return (
-    <main className="mx-auto flex min-h-screen w-full max-w-[420px] flex-col px-5 py-8 font-sans">
-      <header className="mb-8 flex items-center justify-between">
+    <main className="shell">
+      <header className="mb-6 flex items-start justify-between gap-3">
         <div>
-          <p className="text-xs uppercase tracking-[0.22em] text-gold">Canary</p>
-          <h1 className="font-display text-3xl text-mist">Wallet</h1>
+          <p className="kicker">Canary</p>
+          <h1 className="display">{titleFor(screen)}</h1>
         </div>
-        <div className="flex items-center gap-4">
-          {phase === "wallet" && (
-            <button className="text-xs uppercase tracking-[0.18em] text-mist/60" onClick={() => void onLock()} type="button">
+        <div className="flex items-center gap-3">
+          {screen === "home" && (
+            <button className="linkish" type="button" onClick={() => void onLock()}>
               Lock
             </button>
           )}
-          <Gauge status={canary?.status ?? info?.canary ?? "green"} />
+          <span className="pill" title="Canary gauge">
+            <span className={`dot ${status === "green" ? "" : status}`} />
+            {status}
+          </span>
         </div>
       </header>
 
-      {phase === "boot" && <p className="text-mist/70">Looking for the local node…</p>}
-      {phase === "offline" && (
-        <Panel>
-          <p>The wallet talks only to a node on this computer.</p>
-          <p className="mt-3 text-sm text-mist/70">Start one with <code>canary node</code>. RPC is 127.0.0.1:18421 and has no authentication.</p>
-        </Panel>
+      {screen === "boot" && <p className="muted">Looking for the local node…</p>}
+
+      {screen === "offline" && (
+        <section className="panel stack">
+          <p>The wallet talks only to a Canary node on this computer.</p>
+          <p className="muted">Start one with <code>canary node</code>. RPC stays on 127.0.0.1.</p>
+        </section>
       )}
 
-      {phase === "setup" && (
-        <Panel>
-          <p className="text-sm text-mist/70">{restore ? "Enter the 24 words, the password, and the BIP39 passphrase if you set one." : "Choose a password. The 24 words appear once, while the seed is encrypted."}</p>
-          <form
-            onSubmit={(event) => {
-              event.preventDefault();
-              void onCreate();
+      {screen === "rpc" && (
+        <form
+          className="panel stack"
+          onSubmit={(event) => {
+            event.preventDefault();
+            setRpcSecret(rpcUser.trim(), rpcPass);
+            go("boot");
+            void refresh();
+          }}
+        >
+          <p>This node checks a cookie file, or a password you set for the user <code>canary</code>.</p>
+          <label className="stack">
+            <span className="muted">User</span>
+            <input className="field" value={rpcUser} onChange={(event) => setRpcUser(event.target.value)} autoComplete="username" />
+          </label>
+          <label className="stack">
+            <span className="muted">Password or cookie</span>
+            <input className="field" type="password" value={rpcPass} onChange={(event) => setRpcPass(event.target.value)} autoComplete="current-password" />
+          </label>
+          <button className="btn btn-primary" type="submit" disabled={rpcPass.length < 4}>
+            Connect
+          </button>
+          <button
+            className="linkish"
+            type="button"
+            onClick={() => {
+              clearRpcSecret();
+              setRpcPass("");
             }}
           >
-            {restore && (
-              <textarea
-                className="mt-4 h-28 w-full rounded-2xl border border-line bg-ink px-3 py-2 text-sm"
-                value={phrase}
-                onChange={(event) => setPhrase(event.target.value)}
-                placeholder="24 words"
-              />
-            )}
-            <input
-              className="mt-3 w-full rounded-2xl border border-line bg-ink px-3 py-3"
-              type="password"
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-              placeholder="Password"
-              autoComplete="new-password"
-            />
-            <PassphraseField value={bip39} onChange={setBip39} />
-            <button className="mt-4 w-full rounded-full bg-gold py-3 font-medium text-ink disabled:opacity-40" disabled={busy || password.length < 4} type="submit">
-              {busy ? stage || "Working…" : restore ? "Restore" : "Create wallet"}
-            </button>
-          </form>
-          {busy && stage && <p className="mt-3 text-sm text-gold">{stage}</p>}
-          <button className="mt-3 w-full text-sm text-mist/70" onClick={() => setRestore((value) => !value)} type="button">
+            Clear saved secret
+          </button>
+        </form>
+      )}
+
+      {screen === "explain" && (
+        <section className="panel stack">
+          <p>Canary spends with Falcon-512, a signature meant to stay sound if a large quantum computer arrives.</p>
+          <p className="muted">You will write down 24 words. They are the wallet. The password only encrypts the copy on this computer.</p>
+          <button className="btn btn-primary" type="button" onClick={() => go("setup")}>
+            Continue
+          </button>
+        </section>
+      )}
+
+      {screen === "setup" && (
+        <form
+          className="panel stack"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void onCreate();
+          }}
+        >
+          <p className="muted">{restore ? "Enter the 24 words. Add the BIP39 passphrase only if you set one." : "Choose a password. The 24 words appear once."}</p>
+          {restore && (
+            <textarea className="field h-28" value={phrase} onChange={(event) => setPhrase(event.target.value)} placeholder="24 words" autoComplete="off" />
+          )}
+          <input className="field" type="password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Password" autoComplete="new-password" />
+          <details>
+            <summary className="muted">Optional BIP39 passphrase</summary>
+            <input className="field mt-2" type="password" value={bip39} onChange={(event) => setBip39(event.target.value)} placeholder="Leave empty if you did not set one" autoComplete="off" />
+          </details>
+          <button className="btn btn-primary" disabled={busy || password.length < 4} type="submit">
+            {busy ? stage || "Working…" : restore ? "Restore" : "Create wallet"}
+          </button>
+          {busy && stage && <p className="ok">{stage}</p>}
+          {error && <p className="error">{error}</p>}
+          <button className="linkish" type="button" onClick={() => setRestore((value) => !value)}>
             {restore ? "Create a new wallet" : "I already have words"}
           </button>
-        </Panel>
+        </form>
       )}
 
-      {phase === "seed" && (
-        <Panel>
-          <p className="text-sm text-gold">Write these words down. The node will not show them again.</p>
-          <p className="mt-4 font-display text-lg leading-relaxed">{phrase}</p>
-          {stage && <p className="mt-4 text-sm text-mist/70">{stage}</p>}
-          <button
-            className="mt-5 w-full rounded-full bg-gold py-3 font-medium text-ink disabled:opacity-40"
-            disabled={busy || Boolean(stage)}
-            onClick={() => {
-              setPhrase("");
-              go("wallet");
-              void refresh();
-            }}
-            type="button"
-          >
-            {stage ? "Still preparing the wallet…" : "I wrote them down"}
+      {screen === "seed" && (
+        <section className="panel stack">
+          <p>Write these 24 words down. They are shown only this once.</p>
+          <ol className="words">
+            {words.map((word, index) => (
+              <li key={`${index}-${word}`}>
+                <span className="muted">{index + 1}. </span>
+                {word}
+              </li>
+            ))}
+          </ol>
+          {stage && <p className="ok">{stage}</p>}
+          <button className="btn btn-primary" type="button" disabled={busy} onClick={() => go("verify")}>
+            I wrote them down
           </button>
-        </Panel>
+        </section>
       )}
 
-      {phase === "locked" && (
-        <Panel>
-          {balance && <p className="font-display text-3xl text-gold/80">{balance.amount}</p>}
-          <p className="mt-3 text-sm text-mist/70">The seed and keys are wiped from memory. Enter the password to spend again.</p>
-          <form
-            onSubmit={(event) => {
-              event.preventDefault();
-              void onUnlock();
+      {screen === "verify" && (
+        <form className="panel stack" onSubmit={onVerify}>
+          <p>Type three of the words to confirm the backup.</p>
+          {checks.map((index, i) => (
+            <label className="stack" key={index}>
+              <span className="muted">Word {index + 1}</span>
+              <input
+                className="field"
+                value={typed[i]}
+                autoComplete="off"
+                onChange={(event) => {
+                  const next = [...typed];
+                  next[i] = event.target.value;
+                  setTyped(next);
+                }}
+              />
+            </label>
+          ))}
+          {error && <p className="error">{error}</p>}
+          <button className="btn btn-primary" type="submit">
+            Confirm backup
+          </button>
+          <button className="linkish" type="button" onClick={() => go("seed")}>
+            Show the words again
+          </button>
+        </form>
+      )}
+
+      {screen === "locked" && (
+        <form
+          className="panel stack"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void onUnlock();
+          }}
+        >
+          <p className="muted">The seed is encrypted. Unlock to see the balance or send.</p>
+          <input className="field" type="password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Password" autoComplete="current-password" />
+          <details>
+            <summary className="muted">BIP39 passphrase, if this wallet has one</summary>
+            <input className="field mt-2" type="password" value={bip39} onChange={(event) => setBip39(event.target.value)} autoComplete="off" />
+          </details>
+          <button className="btn btn-primary" type="submit" disabled={busy || password.length < 1}>
+            {busy ? stage || "Unlocking…" : "Unlock"}
+          </button>
+          {error && <p className="error">{error}</p>}
+        </form>
+      )}
+
+      {screen === "home" && (
+        <section className="stack">
+          <div className="panel">
+            <p className="muted">{info?.network ?? "devnet"} · height {info?.blocks ?? 0}</p>
+            <p className="balance">{balance ? show(balance.amount, balance.feathers) : "…"}</p>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <button className="btn btn-primary" type="button" onClick={() => go("receive")}>Receive</button>
+            <button className="btn btn-quiet" type="button" onClick={() => go("send")}>Send</button>
+          </div>
+          <nav>
+            <Nav label="Activity" hint={rows[0] ? rows[0].category : "No payments yet"} onClick={() => go("activity")} />
+            <Nav label="Mining" hint="One thread" onClick={() => { go("mining"); void loadMine(); }} />
+            <Nav label="Network" hint="Peers and height" onClick={() => { go("network"); void loadNet(); }} />
+            <Nav label="Security" hint={gaugeCopy(status, canary?.max_solved_dimension ?? 0, canary?.active_scheme ?? "falcon-512", canary?.migration_deadline ?? null).slice(0, 42) + "…"} onClick={() => go("security")} />
+            <Nav label="Address book" hint={`${book.length} saved`} onClick={() => go("book")} />
+            <Nav label="Settings" hint="Lock, theme, units" onClick={() => go("settings")} />
+          </nav>
+          {error && <p className="error">{error}</p>}
+        </section>
+      )}
+
+      {screen === "receive" && (
+        <section className="panel stack">
+          {qr && <img src={qr} alt="" className="mx-auto w-52 rounded-xl" />}
+          <p className="break-all text-sm">{address || "Deriving an address…"}</p>
+          <button className="btn btn-primary" type="button" onClick={() => void copyAddress()} disabled={!address}>
+            {copied ? "Copied" : "Copy address"}
+          </button>
+          <button className="linkish" type="button" onClick={() => go("home")}>Back</button>
+        </section>
+      )}
+
+      {screen === "send" && (
+        <form
+          className="panel stack"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (preview) go("review");
+          }}
+        >
+          <label className="stack">
+            <span className="muted">To</span>
+            <input className="field" value={to} onChange={(event) => setTo(event.target.value)} autoComplete="off" spellCheck={false} />
+          </label>
+          {book.length > 0 && (
+            <label className="stack">
+              <span className="muted">Address book</span>
+              <select className="field" value="" onChange={(event) => setTo(event.target.value)}>
+                <option value="">Choose</option>
+                {book.map((entry) => (
+                  <option key={entry.address} value={entry.address}>{entry.label}</option>
+                ))}
+              </select>
+            </label>
+          )}
+          <label className="stack">
+            <span className="muted">Amount</span>
+            <input className="field" inputMode="decimal" value={amount} onChange={(event) => setAmount(event.target.value)} placeholder="0.00" />
+          </label>
+          <button className="linkish" type="button" onClick={() => setAmount("max")}>
+            Use the spendable balance
+          </button>
+          {preview && (
+            <p className="muted">
+              Fee {preview.fee_feathers.toLocaleString()} feathers ({preview.fee}). Change {preview.change}. About {preview.bytes} bytes.
+            </p>
+          )}
+          {amount && !preview && <p className="error">That amount does not fit the balance and fee.</p>}
+          {error && <p className="error">{error}</p>}
+          <button className="btn btn-primary" type="submit" disabled={!preview || !to.trim()}>
+            Review
+          </button>
+          <button className="linkish" type="button" onClick={() => go("home")}>Back</button>
+        </form>
+      )}
+
+      {screen === "review" && preview && (
+        <section className="panel stack">
+          <p>Send {preview.amount} to</p>
+          <p className="break-all text-sm">{to}</p>
+          <p className="muted">Fee {preview.fee_feathers.toLocaleString()} feathers ({preview.fee}). Change {show(preview.change, preview.change_feathers)}.</p>
+          <button className="btn btn-primary" type="button" disabled={busy} onClick={() => void onSend()}>
+            {busy ? "Sending…" : "Confirm send"}
+          </button>
+          {error && <p className="error">{error}</p>}
+          <button className="linkish" type="button" onClick={() => go("send")}>Back</button>
+        </section>
+      )}
+
+      {screen === "activity" && (
+        <section className="stack">
+          {notice && <p className="ok">{notice}</p>}
+          {rows.length === 0 && <p className="panel muted">No payments yet. Mining or a receive will show up here with confirmations.</p>}
+          {rows.map((row) => (
+            <button
+              className="nav-row"
+              type="button"
+              key={`${row.txid}-${row.category}-${row.height}`}
+              onClick={() => {
+                setSelected(row);
+                go("detail");
+              }}
+            >
+              <span>
+                <span className="block capitalize">{row.category}</span>
+                <span className="muted text-sm">{row.to_self ? "To this wallet · " : ""}{row.mempool ? "Unconfirmed" : `${row.confirmations} confirmation${row.confirmations === 1 ? "" : "s"}`}</span>
+              </span>
+              <span>{show(row.amount, row.feathers)}</span>
+            </button>
+          ))}
+          <button className="linkish" type="button" onClick={() => go("home")}>Back</button>
+        </section>
+      )}
+
+      {screen === "detail" && selected && (
+        <section className="panel stack">
+          <p className="capitalize">{selected.category}</p>
+          <p className="balance text-3xl">{show(selected.amount, selected.feathers)}</p>
+          <p className="muted">{selected.mempool ? "In the mempool, unconfirmed." : `${selected.confirmations} confirmation${selected.confirmations === 1 ? "" : "s"} at height ${selected.height}.`}</p>
+          {selected.to_self && <p className="muted">This payment came back to this wallet. The figure is the fee.</p>}
+          {selected.fee_feathers !== null && <p className="muted">Fee {selected.fee_feathers.toLocaleString()} feathers{selected.fee ? ` (${selected.fee})` : ""}.</p>}
+          <p className="break-all text-sm">{selected.txid}</p>
+          <button className="linkish" type="button" onClick={() => go("activity")}>Back</button>
+        </section>
+      )}
+
+      {screen === "mining" && (
+        <section className="panel stack">
+          <p>Threads: {mine?.threads ?? 1}. This build mines on one thread.</p>
+          <p>Tickets tried: {mine?.attempts ?? 0}</p>
+          <p>Tickets per second: {mine ? mine.tickets_per_second.toFixed(2) : "…"}</p>
+          <p>Blocks found this session: {mine?.blocks_found ?? 0}</p>
+          <p className="muted">
+            {mine?.last_interval_ms != null
+              ? mine.last_interval_ms < 1000
+                ? `Last block interval ${mine.last_interval_ms} ms.`
+                : `Last block interval ${(mine.last_interval_ms / 1000).toFixed(1)} seconds.`
+              : "No interval yet. An estimate appears after the second block of this session."}
+          </p>
+          <button className="btn btn-primary" type="button" onClick={() => void onMine(!(mine?.mining ?? false))}>
+            {mine?.mining ? "Stop mining" : "Start mining"}
+          </button>
+          {error && <p className="error">{error}</p>}
+          <button className="linkish" type="button" onClick={() => go("home")}>Back</button>
+        </section>
+      )}
+
+      {screen === "network" && (
+        <section className="panel stack">
+          <p>{net?.network ?? info?.network} · height {net?.height ?? info?.blocks ?? 0}</p>
+          <p>Peers: {net?.peers ?? 0}</p>
+          <p>Banned this session: {net?.banned ?? 0}</p>
+          <p className="muted">{net?.sync ?? "Peer height is known. A sync percent is not computed."}</p>
+          <p className="break-all text-sm muted">{net?.listen}</p>
+          <button className="linkish" type="button" onClick={() => go("home")}>Back</button>
+        </section>
+      )}
+
+      {screen === "security" && (
+        <section className="stack">
+          <div className="panel stack">
+            <p className="capitalize">{status}</p>
+            <p>{gaugeCopy(status, canary?.max_solved_dimension ?? 0, canary?.active_scheme ?? "falcon-512", canary?.migration_deadline ?? null)}</p>
+            {canary?.next_scheme && <p className="muted">Next key: {canary.next_scheme}.</p>}
+          </div>
+          {migrateStep === 0 && (
+            <button className="btn btn-quiet" type="button" onClick={() => setMigrateStep(1)}>Move coins to the next key</button>
+          )}
+          {migrateStep === 1 && (
+            <div className="panel stack">
+              <p>This spends every unlocked output on {canary?.active_scheme}. The destination is a fresh {canary?.next_scheme} address. It cannot be undone.</p>
+              <button className="btn btn-primary" type="button" onClick={() => setMigrateStep(2)}>I understand</button>
+              <button className="linkish" type="button" onClick={() => setMigrateStep(0)}>Cancel</button>
+            </div>
+          )}
+          {migrateStep === 2 && (
+            <div className="panel stack">
+              <button className="btn btn-primary" type="button" disabled={busy} onClick={() => void onMigrate()}>
+                {busy ? "Moving…" : "Confirm migration"}
+              </button>
+              <button className="linkish" type="button" onClick={() => setMigrateStep(0)}>Cancel</button>
+            </div>
+          )}
+          {error && <p className="error">{error}</p>}
+          {notice && <p className="ok">{notice}</p>}
+          <button className="btn btn-quiet" type="button" onClick={() => { setBackupOk(null); go("backup"); }}>Check the 24 words</button>
+          <button className="linkish" type="button" onClick={() => go("home")}>Back</button>
+        </section>
+      )}
+
+      {screen === "backup" && (
+        <form
+          className="panel stack"
+          onSubmit={(event) => {
+            event.preventDefault();
+            setBusy(true);
+            void rpc<boolean>("verifyphrase", [backupWords.trim(), backupPass])
+              .then((ok) => setBackupOk(ok))
+              .catch((err) => setError(err instanceof Error ? err.message : "check failed"))
+              .finally(() => setBusy(false));
+          }}
+        >
+          <p>Type the 24 words. This checks them and does not show the stored seed.</p>
+          <textarea className="field h-28" value={backupWords} onChange={(event) => setBackupWords(event.target.value)} autoComplete="off" />
+          <input className="field" type="password" value={backupPass} onChange={(event) => setBackupPass(event.target.value)} placeholder="BIP39 passphrase, if any" />
+          <button className="btn btn-primary" type="submit" disabled={busy}>Check</button>
+          {backupOk === true && <p className="ok">Those words match this wallet.</p>}
+          {backupOk === false && <p className="error">Those words do not match.</p>}
+          {error && <p className="error">{error}</p>}
+          <button className="linkish" type="button" onClick={() => go("security")}>Back</button>
+        </form>
+      )}
+
+      {screen === "book" && (
+        <section className="panel stack">
+          {book.length === 0 && <p className="muted">No saved addresses yet.</p>}
+          {book.map((entry) => (
+            <div key={entry.address} className="stack">
+              <p>{entry.label}</p>
+              <p className="break-all text-sm muted">{entry.address}</p>
+              <button className="linkish" type="button" onClick={() => saveBook(book.filter((item) => item.address !== entry.address))}>Remove</button>
+            </div>
+          ))}
+          <input className="field" value={label} onChange={(event) => setLabel(event.target.value)} placeholder="Label" />
+          <input className="field" value={to} onChange={(event) => setTo(event.target.value)} placeholder="Address" />
+          <button
+            className="btn btn-primary"
+            type="button"
+            onClick={() => {
+              if (!label.trim() || !to.trim()) return;
+              saveBook([...book.filter((item) => item.address !== to.trim()), { label: label.trim(), address: to.trim() }]);
+              setLabel("");
+              setTo("");
             }}
           >
-            <input
-              className="mt-4 w-full rounded-2xl border border-line bg-ink px-3 py-3"
-              type="password"
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-              placeholder="Password"
-              autoComplete="current-password"
-            />
-            <PassphraseField value={bip39} onChange={setBip39} compact />
-            <button className="mt-4 w-full rounded-full bg-gold py-3 font-medium text-ink disabled:opacity-40" disabled={busy || password.length < 4} type="submit">
-              {busy ? stage || "Unlocking…" : "Unlock"}
-            </button>
-          </form>
-        </Panel>
+            Save
+          </button>
+          <button className="linkish" type="button" onClick={() => go("home")}>Back</button>
+        </section>
       )}
 
-      {phase === "wallet" && info && balance && (
-        <>
-          <section className="rounded-3xl border border-line bg-panel/80 p-5">
-            <p className="text-xs uppercase tracking-[0.18em] text-mist/50">{info.network}</p>
-            <p className="mt-2 font-display text-4xl text-gold">{balance.amount}</p>
-            <p className="mt-1 text-sm text-mist/60">{balance.feathers.toLocaleString()} feathers · block {info.blocks}</p>
-            <div className="mt-4 flex items-center justify-between text-sm">
-              <span>{mining ? "Mining" : "Not mining"}</span>
-              <button className="rounded-full border border-gold px-4 py-1 text-gold" onClick={() => void onMine(!mining)} type="button">
-                {mining ? "Stop" : "Mine"}
-              </button>
-            </div>
-          </section>
-
-          <CanaryNote canary={canary} />
-
-          <section className="mt-4 rounded-3xl border border-line bg-panel/80 p-5">
-            <h2 className="text-sm uppercase tracking-[0.16em] text-mist/50">Receive</h2>
-            {address ? (
-              <>
-                {qr && <img alt="Receive QR" className="mx-auto mt-4 rounded-2xl" src={qr} />}
-                <p className="mt-3 break-all text-center text-xs leading-5 text-mist/80">{address}</p>
-                <button className="mt-3 w-full text-sm text-gold" onClick={() => void navigator.clipboard.writeText(address)} type="button">
-                  Copy address
-                </button>
-              </>
-            ) : (
-              <button className="mt-3 text-gold" onClick={() => void deriveAddress()} type="button">
-                {stage || "Show a receive address"}
-              </button>
-            )}
-          </section>
-
-          <section className="mt-4 rounded-3xl border border-line bg-panel/80 p-5">
-            <h2 className="text-sm uppercase tracking-[0.16em] text-mist/50">Send</h2>
-            <input className="mt-3 w-full rounded-2xl border border-line bg-ink px-3 py-3 text-sm" placeholder="canary1…" value={to} onChange={(event) => setTo(event.target.value)} />
-            <input className="mt-3 w-full rounded-2xl border border-line bg-ink px-3 py-3" placeholder="Amount in CANARY" value={amount} onChange={(event) => setAmount(event.target.value)} />
-            <p className="mt-2 text-xs text-mist/50">Relay fee is {info.relay_fee} per byte. The wallet adds it on top.</p>
-            <button className="mt-4 w-full rounded-full bg-gold py-3 font-medium text-ink disabled:opacity-40" disabled={busy || !to || !amount} onClick={() => void onSend()} type="button">
-              {busy ? "Signing…" : "Send"}
-            </button>
-          </section>
-
-          {nextScheme && (
-            <section className="mt-4 rounded-3xl border border-line bg-panel/80 p-5">
-              <h2 className="text-sm uppercase tracking-[0.16em] text-mist/50">Key migration</h2>
-              {migrateStep === 0 && (
-                <>
-                  <p className="mt-3 text-sm leading-6 text-mist/70">
-                    Move spendable {canary?.active_scheme} outputs to a new {nextScheme} address. The wallet signs with the current scheme and pays the relay fee in feathers.
-                  </p>
-                  <button className="mt-4 text-sm text-gold" onClick={() => setMigrateStep(1)} type="button">
-                    Review migration
-                  </button>
-                </>
-              )}
-              {migrateStep === 1 && (
-                <>
-                  <p className="mt-3 text-sm leading-6 text-mist/80">
-                    This spends every unlocked output on {canary?.active_scheme}. The destination is a fresh {nextScheme} address. It cannot be undone.
-                  </p>
-                  <button className="mt-4 w-full rounded-full border border-gold py-3 text-gold" onClick={() => setMigrateStep(2)} type="button">
-                    Continue
-                  </button>
-                  <button className="mt-2 w-full text-sm text-mist/50" onClick={() => setMigrateStep(0)} type="button">
-                    Cancel
-                  </button>
-                </>
-              )}
-              {migrateStep === 2 && (
-                <>
-                  <p className="mt-3 text-sm leading-6 text-gold">Confirm the broadcast. The node will sign and send the migration now.</p>
-                  <button className="mt-4 w-full rounded-full bg-gold py-3 font-medium text-ink disabled:opacity-40" disabled={busy} onClick={() => void onMigrate()} type="button">
-                    {busy ? "Signing the migration…" : "Migrate now"}
-                  </button>
-                  <button className="mt-2 w-full text-sm text-mist/50" onClick={() => setMigrateStep(0)} type="button">
-                    Cancel
-                  </button>
-                </>
-              )}
-            </section>
-          )}
-
-          {rows.length > 0 && (
-            <section className="mt-4 space-y-2">
-              {rows.map((row) => (
-                <div key={row.txid + row.height} className="flex items-center justify-between text-sm">
-                  <span className="text-mist/60">{row.category === "receive" ? "Received" : row.category}</span>
-                  <span>{row.amount}</span>
-                </div>
-              ))}
-            </section>
-          )}
-        </>
+      {screen === "settings" && (
+        <section className="panel stack">
+          <label className="stack">
+            <span>Theme</span>
+            <select className="field" value={theme} onChange={(event) => setTheme(event.target.value)}>
+              <option value="dark">Dark</option>
+              <option value="light">Light</option>
+            </select>
+          </label>
+          <label className="stack">
+            <span>Units</span>
+            <select className="field" value={units} onChange={(event) => setUnits(event.target.value)}>
+              <option value="canary">CANARY</option>
+              <option value="feathers">feathers</option>
+            </select>
+          </label>
+          <label className="stack">
+            <span>Auto-lock</span>
+            <select
+              className="field"
+              value={String(autolock)}
+              onChange={(event) => {
+                const seconds = Number(event.target.value);
+                setAutolock(seconds);
+                void rpc("setautolock", [seconds]);
+              }}
+            >
+              <option value="60">1 minute</option>
+              <option value="300">5 minutes</option>
+              <option value="600">10 minutes</option>
+              <option value="1800">30 minutes</option>
+            </select>
+          </label>
+          <button className="linkish" type="button" onClick={() => go("home")}>Back</button>
+        </section>
       )}
-
-      {notice && <p className="mt-4 text-sm text-gold">{notice}</p>}
-      {error && <p className="mt-4 text-sm text-red-300">{error}</p>}
     </main>
   );
 }
 
-function PassphraseField({ value, onChange, compact }: { value: string; onChange: (value: string) => void; compact?: boolean }) {
-  return (
-    <div className="mt-3">
-      <input
-        className="w-full rounded-2xl border border-line bg-ink px-3 py-3 text-sm"
-        type="password"
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-        placeholder="BIP39 passphrase (optional)"
-        autoComplete="off"
-      />
-      <p className="mt-2 text-xs leading-5 text-gold/80">
-        {compact
-          ? "Leave this blank unless you set a passphrase when the wallet was created. A wrong one will not unlock."
-          : "Optional. It is not written next to the words. If you set one and lose it, the 24 words open a different wallet and the funds are gone."}
-      </p>
-    </div>
-  );
+function titleFor(screen: Screen): string {
+  switch (screen) {
+    case "explain":
+    case "setup":
+    case "seed":
+    case "verify":
+      return "New wallet";
+    case "locked":
+      return "Locked";
+    case "receive":
+      return "Receive";
+    case "send":
+    case "review":
+      return "Send";
+    case "activity":
+    case "detail":
+      return "Activity";
+    case "mining":
+      return "Mining";
+    case "network":
+      return "Network";
+    case "security":
+    case "backup":
+      return "Security";
+    case "book":
+      return "Address book";
+    case "settings":
+      return "Settings";
+    case "rpc":
+      return "Node login";
+    default:
+      return "Wallet";
+  }
 }
 
-function Panel({ children }: { children: ReactNode }) {
-  return <section className="rounded-3xl border border-line bg-panel/80 p-5">{children}</section>;
-}
-
-function Gauge({ status }: { status: string }) {
-  const color = status === "red" ? "#e15b4c" : status === "amber" ? "#e6a23c" : "#7dcea0";
+function Nav({ label, hint, onClick }: { label: string; hint: string; onClick: () => void }) {
   return (
-    <svg width="72" height="72" viewBox="0 0 72 72" aria-label={`Canary ${status}`}>
-      <circle cx="36" cy="36" r="28" fill="none" stroke="#1e3a2c" strokeWidth="6" />
-      <circle cx="36" cy="36" r="28" fill="none" stroke={color} strokeWidth="6" strokeDasharray="120 176" strokeLinecap="round" transform="rotate(135 36 36)" />
-      <text x="36" y="40" textAnchor="middle" fill={color} fontSize="10" fontFamily="Outfit, sans-serif">
-        {status}
-      </text>
-    </svg>
-  );
-}
-
-function CanaryNote({ canary }: { canary: Canary | null }) {
-  if (!canary) return null;
-  return (
-    <p className="mt-3 text-xs leading-5 text-mist/50">
-      {canary.active_scheme} · largest solved dimension {canary.max_solved_dimension}. Devnet stays at dimension 8, so this gauge stays {canary.status}.
-      {canary.status === "red" ? " A migration window is open." : ""}
-    </p>
+    <button className="nav-row" type="button" onClick={onClick}>
+      <span>{label}</span>
+      <span className="muted text-sm">{hint}</span>
+    </button>
   );
 }

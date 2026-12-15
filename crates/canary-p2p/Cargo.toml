@@ -4,11 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Canary libp2p sync. Flood is enough for a three-node devnet."
+description = "Canary libp2p sync: gossipsub announcements plus header and block pull."
 
 [dependencies]
 canary-primitives = { workspace = true }
 serde = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 futures = "0.3"
-libp2p = { version = "0.56", features = ["tokio", "tcp", "noise", "yamux", "request-response", "cbor", "ping", "macros"] }
+libp2p = { version = "0.56", features = ["tokio", "tcp", "noise", "yamux", "request-response", "cbor", "ping", "macros", "gossipsub"] }

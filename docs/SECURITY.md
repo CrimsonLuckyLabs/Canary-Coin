@@ -2,17 +2,17 @@
 
 Nothing in this repository has been audited. The devnet is for development on one machine. Do not send it coins that matter. Do not expose the RPC port. Mainnet parameters exist so the identifiers stay stable, and the node refuses to start them.
 
-## What is assumed or stubbed
+## Self-review, December 2026
 
-- Proof of work uses `q = 257` and dimension 8. A short vector is easy to find. The lottery target is what makes a block rare only when it is not set to the maximum, and devnet starts at the maximum so blocks are cheap. This is not the large-q lattice from the design report, and a naive extrapolation of that report to Falcon's dimension is not a security proof.
-- The miner is a floating-point LLL (`δ = 0.99`) plus a short integer search. It is a heuristic. Consensus does not re-run it. Two machines may find different vectors; only the witness is checked, and that check is integer arithmetic. BKZ is not implemented. Sieving is not implemented.
-- One lattice can yield several short vectors. Each is another lottery ticket. That advantage is documented and not closed.
-- The canary gauge compares the largest solved dimension with a configured parameter dimension. Falcon-512 uses 512 (the ring degree `n`, not `2n`). ML-DSA-65 uses 256 as a placeholder, not a reduction. SLH-DSA uses `u16::MAX` because a lattice gauge does not apply to it. On devnet the solved dimension is 8, so the gauge stays green. Red is implemented and tested with a lowered parameter dimension. The default thresholds are not a claim about when Falcon-512 is broken.
-- Commit-reveal of record vectors is not built. STARK signature aggregation is not built (`aux` must be zero).
-- Bounty and ladder outputs cannot be spent. Relative locktime is not enforced. The sequence field is stored and ignored.
-- Witness pruning trusts the local database. A database written by someone else is not authenticated. Signature checks are skipped only when every non-coinbase witness is empty.
-- libp2p floods blocks and transactions to connected peers and pulls missing heights one block at a time. Gossipsub, peer scoring, and eclipse resistance are not built. A BLAKE3 checksum on the frame is not a consensus hash. The node checks SHA3-256, the Merkle root, and the lattice witness after decode.
-- JSON-RPC binds to `127.0.0.1` and has no authentication and no TLS. Anyone who can reach the port can spend an unlocked wallet.
+This is a reading of the code in this tree. It is not an external audit.
+
+- The modulus is the prime `q = 1_000_003`. Devnet mines dimension 8 with an easy lottery so tests finish. Testnet and the mainnet draft mine dimension 16 at `f = 1600`. On one release build here, dimension 16 found a vector on 8 of 8 seeds in 756.9 ms (94.6 ms each). The launch lottery accepts 1 hash in 1,270, which is about 120 seconds on that CPU. A different machine will not match it. The per-block retarget walks toward 120 seconds, clamped at 4×. Dimension 32 also found vectors (2 of 2) but each ticket took about 7.6 seconds, so it is not the launch dimension.
+- Verification re-runs `find_vector` and accepts only that vector, so a second short vector of the same lattice is not a second ticket. `find_vector` is IEEE-754 LLL (`δ = 0.99`) plus an integer BKZ-2 cleanup (coefficients in `-4..=4`). It is deterministic in one process. Two libm builds can still round a Gram-Schmidt coefficient differently and disagree on the canonical vector. That can fork a network. fplll is not used.
+- The canary thresholds are `180/512` (amber) and `210/512` (red). 210 is the highest dimension on the TU Darmstadt SVP Challenge hall of fame as of 2026-12-15 (norm 3808, seed 0, Jintai Ding and Ziyu Zhao, sieving, submitted 2026-01-01): <https://www.latticechallenge.org/svp-challenge/halloffame.php>. Those lattices are not Falcon and not this proof-of-work. Falcon-512's parameter dimension stays 512. A solved dimension of 16 does not turn the gauge red.
+- The header commits to a witness root. Load recomputes the Merkle root and the header hash, so editing outputs in `chain.redb` breaks the link to the next block. A pruned block (every non-coinbase witness empty) is accepted on replay even when the recomputed empty-witness root differs from the header. Replacing those empty witnesses with different signatures fails the commitment. Rewriting the whole chain, including valid proofs, is still possible for whoever can write the database. There are no public checkpoints yet.
+- Gossipsub topics `canary-blocks` and `canary-txs` carry 33-byte announcements. Bodies are still pushed to connected peers and pulled by height. Messages are anonymous, so this is not libp2p's signed peer score. The node keeps its own score, bans at -100, caps connections at 16, and drops a peer that sends more than 40 requests in a second. Frames are capped at 4 MB. Orphans are capped at 32. The mempool caps at 4,096 transactions, 8 MB, and 25 unconfirmed ancestors. None of that is eclipse resistance.
+- RPC binds to `127.0.0.1` only. Callers send HTTP Basic auth: user `__cookie__` with the secret in `datadir/rpc.cookie` (mode 0600), or user `canary` with `--rpc-password`. There is no TLS. Anyone who can read the cookie file, or who is on the machine while the wallet is unlocked, can spend.
+- Commit-reveal of record vectors is not built. STARK aggregation is not built (`aux` must be zero). Bounty and ladder outputs cannot be spent. Relative locktime is not enforced.
 - The wallet encryption is Argon2id (19 MiB, t=2, p=1) and XChaCha20-Poly1305. Tests and the devnet scenario use a tiny KDF. The CLI node uses the 19 MiB parameters. Lock drops the decrypted words, the BIP39 passphrase, and the cached keypairs. The UI has a Lock control, and both the UI and the node drop those secrets after 10 minutes without wallet activity. `createwallet` still leaves the wallet unlocked until that happens.
 - An optional BIP39 passphrase is not stored in the wallet file. The file stores a seed tag so the wrong passphrase fails unlock. The words without that passphrase derive a different wallet. The encryption password does not recover a forgotten passphrase.
 - Code signing is not done. See [SIGNING.md](SIGNING.md).
@@ -29,17 +29,17 @@ Nothing in this repository has been audited. The devnet is for development on on
 | Seed | `bip39` 3.0. Sub-seeds are SHAKE256, not BIP-32. | BIP39 wordlist and PBKDF2. |
 | At rest | `argon2` 0.5 and `chacha20poly1305` 0.10. | Standard constructions. Parameters are the OWASP memory floor, not a custom cipher. |
 | Storage | `redb` 2.6. | Not authenticated. |
-| Network | `libp2p` 0.56 (noise, yamux, tcp, cbor request-response, ping). | Transport library. The protocol on top is new and unaudited. |
+| Network | `libp2p` 0.56 (noise, yamux, tcp, cbor request-response, ping, gossipsub 0.49). | Transport library. The protocol on top is new and unaudited. Gossipsub messages are anonymous. |
 
 Do not describe these dependencies as audited because they appear in this list.
 
 ## Open risks
 
-- A public deployment of the devnet parameters would be trivial to mine.
-- The gauge will not warn about a real Falcon break at dimension 8.
-- An attacker who can write `chain.redb` can feed the node a history it will not re-verify after pruning.
-- An attacker on localhost can call `sendtoaddress` while the wallet is unlocked.
-- Extra short vectors remain an unpriced advantage.
-- The floating-point miner can fail to find a vector that exists. That loses a race; it does not accept an invalid block.
+- A public deployment has not been made. Mainnet refuses to start while the genesis headline contains `PLACEHOLDER`. The launch lottery is one machine's measurement, not a worldwide calibration.
+- The gauge uses a published SVP-challenge dimension as a policy ratio. It does not detect a Falcon break.
+- An attacker who can write `chain.redb` can still substitute a fully re-mined history. Pruned witnesses are not re-checked; the witness root stops a silent swap of those witnesses.
+- An attacker who can read `rpc.cookie`, or who is on localhost while the wallet is unlocked, can call `sendtoaddress`.
+- Floating-point LLL inside verification can disagree across libm and fork the chain.
+- The floating-point search can fail to find a vector that exists. That loses a race. An invalid vector is still rejected.
 - SLH-DSA and ML-DSA are wired and tested for determinism, and the wallet can derive them. The devnet payment test spends with Falcon-512 only. An emergency SLH-DSA spend is covered by the consensus tests, not by the three-node test.
 - There is no audit, no bug bounty, and no claim of production readiness.

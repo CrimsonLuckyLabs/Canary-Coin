@@ -10,8 +10,8 @@ use crate::rules::{
     NetworkParams,
 };
 use crate::types::{
-    is_coinbase, merkle_root, sighash, Block, Header, OutPoint, Script, TreasuryKind, Tx, TxIn,
-    TxOut, Witness,
+    is_coinbase, merkle_root, sighash, sigop_count, witness_commitment, Block, Header, OutPoint,
+    Script, TreasuryKind, Tx, TxIn, TxOut, Witness, MAX_SIGOPS,
 };
 use canary_pow::verify;
 use canary_primitives::{Hash, SchemeId};
@@ -260,6 +260,7 @@ impl Chain {
             lottery_target: work.lottery_target,
             nonce: 0,
             aux: Hash::zero(),
+            witness_root: witness_commitment(&all),
             vector: Vec::new(),
         };
         if !header.try_seal(max_nonces) {
@@ -306,7 +307,7 @@ impl Chain {
             });
         }
         let ancestors = self.ancestors_through(&block.header.prev)?;
-        self.precheck(&block, &ancestors, now)?;
+        self.precheck(&block, &ancestors, now, check_sigs)?;
         if block.header.prev == self.tip {
             self.connect_on_tip(block, now, check_sigs)?;
             let disconnected = self.drain_orphans(now, check_sigs);
@@ -428,7 +429,7 @@ impl Chain {
             return Err(Error::BadParent);
         }
         let ancestors = self.ancestors_through(&block.header.prev)?;
-        self.precheck(&block, &ancestors, now)?;
+        self.precheck(&block, &ancestors, now, check_sigs)?;
         let height = self.height + 1;
         let delta = self.assess(&block, height, check_sigs)?;
         self.commit(block, height, delta);
@@ -494,7 +495,13 @@ impl Chain {
         self.blocks.insert(hash, block);
     }
 
-    fn precheck(&self, block: &Block, ancestors: &[Header], now: u64) -> Result<(), Error> {
+    fn precheck(
+        &self,
+        block: &Block,
+        ancestors: &[Header],
+        now: u64,
+        check_sigs: bool,
+    ) -> Result<(), Error> {
         let header = &block.header;
         if header.version != 1 || header.network_id != self.params.network_id {
             return Err(Error::Message("version or network"));
@@ -517,6 +524,34 @@ impl Chain {
         let txids: Vec<Hash> = block.txs.iter().map(Tx::txid).collect();
         if header.merkle != merkle_root(&txids) {
             return Err(Error::Merkle);
+        }
+        if sigop_count(&block.txs) > MAX_SIGOPS {
+            return Err(Error::Size);
+        }
+        for tx in &block.txs {
+            for output in &tx.outputs {
+                if matches!(output.script, Script::Note(_)) {
+                    return Err(Error::Tx);
+                }
+            }
+        }
+        let committed = witness_commitment(&block.txs);
+        if header.witness_root != committed {
+            let pruned = !check_sigs
+                && block.txs.iter().skip(1).all(|tx| {
+                    tx.inputs
+                        .iter()
+                        .all(|input| matches!(input.witness, Witness::Empty))
+                });
+            if !pruned {
+                return Err(Error::Message("witness commitment"));
+            }
+        }
+        let height = ancestors.len() as u64;
+        if let Some((_, expect)) = self.params.checkpoints.iter().find(|(at, _)| *at == height) {
+            if &block.hash() != expect {
+                return Err(Error::Message("checkpoint"));
+            }
         }
         let parent = ancestors.last().ok_or(Error::BadParent)?;
         if header.time <= parent.time || header.time <= median_time(ancestors) {

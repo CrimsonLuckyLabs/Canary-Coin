@@ -12,7 +12,7 @@ use canary_crypto::{
 };
 use canary_primitives::{fee_feathers, parse_coin, Hash, SchemeId, FEATHERS_PER_CANARY};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -45,6 +45,13 @@ struct Meta {
     /// SHA3-256 of the BIP39 seed. Detects a wrong passphrase without storing it.
     #[serde(default)]
     seed_tag: String,
+    /// Bech32m prefix for this wallet's network. Not a secret.
+    #[serde(default = "default_hrp")]
+    hrp: String,
+}
+
+fn default_hrp() -> String {
+    "dcanary".into()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -113,6 +120,7 @@ impl Wallet {
         let blob = encrypt_blob(password.as_bytes(), phrase.as_bytes(), kdf)
             .map_err(|e| WalletError::Message(e.to_string()))?;
         let mut meta = Meta::default();
+        meta.hrp = default_hrp();
         meta.seed_tag = seed_tag(&*master);
         Ok(Self {
             meta,
@@ -214,6 +222,55 @@ impl Wallet {
         self.opened.is_some()
     }
 
+    pub fn set_hrp(&mut self, hrp: &str) {
+        self.meta.hrp = hrp.to_string();
+    }
+
+    pub fn verify_phrase(&self, phrase: &str, passphrase: &str) -> Result<bool, WalletError> {
+        let opened = self.opened.as_ref().ok_or(WalletError::Locked)?;
+        Ok(opened.phrase.as_str() == phrase && opened.passphrase.as_str() == passphrase)
+    }
+
+    /// Fee estimate that does not sign. `amount_feathers` of `u64::MAX` means spend the balance.
+    /// Coin selection matches a real send: only enough inputs to cover the payment and fee.
+    pub fn preview(
+        &self,
+        chain: &Chain,
+        amount_feathers: u64,
+        skip: &HashSet<OutPoint>,
+    ) -> Result<(u64, u64, u64, u64), WalletError> {
+        let rate = chain.params().relay_fee_feathers_per_byte;
+        let mut need = if amount_feathers == u64::MAX {
+            u64::MAX
+        } else {
+            amount_feathers.saturating_add(1)
+        };
+        for _ in 0..8 {
+            let inputs = self.gather(chain, None, need, skip)?;
+            if inputs.is_empty() {
+                return Err(WalletError::Funds);
+            }
+            let sum: u64 = inputs.iter().map(|(_, e, _)| e.value).sum();
+            let scheme = SchemeId::from_u8(inputs[0].2.scheme).unwrap_or(SchemeId::Falcon512);
+            let bytes = estimated_size(inputs.len(), 2, scheme);
+            let fee =
+                fee_feathers(bytes, rate).ok_or_else(|| WalletError::Message("fee".into()))?;
+            let pay = if amount_feathers == u64::MAX {
+                sum.checked_sub(fee).ok_or(WalletError::Funds)?
+            } else {
+                amount_feathers
+            };
+            if sum >= pay.saturating_add(fee) {
+                return Ok((pay, fee, sum - pay - fee, bytes));
+            }
+            if amount_feathers == u64::MAX {
+                return Err(WalletError::Funds);
+            }
+            need = pay.saturating_add(fee);
+        }
+        Err(WalletError::Funds)
+    }
+
     pub fn new_address(&mut self, scheme: SchemeId) -> Result<String, WalletError> {
         let index = self.meta.next_index;
         self.meta.next_index += 1;
@@ -254,7 +311,13 @@ impl Wallet {
         address: &str,
         amount_feathers: u64,
     ) -> Result<Tx, WalletError> {
-        self.spend(chain, script_from_address(address)?, amount_feathers, false)
+        self.spend(
+            chain,
+            script_from_address(address)?,
+            amount_feathers,
+            false,
+            &HashSet::new(),
+        )
     }
 
     pub fn send_canary(
@@ -262,22 +325,33 @@ impl Wallet {
         chain: &Chain,
         address: &str,
         amount: &str,
+        skip: &HashSet<OutPoint>,
     ) -> Result<Tx, WalletError> {
+        let dest = script_from_address(address)?;
+        if amount.trim() == "max" {
+            let inputs = self.gather(chain, None, u64::MAX, skip)?;
+            return self.finish(chain, inputs, dest, None, false);
+        }
         let feathers = parse_coin(amount).map_err(|_| WalletError::Message("bad amount".into()))?;
-        self.send(chain, address, feathers)
+        self.spend(chain, dest, feathers, false, skip)
     }
 
     /// Move every unlocked Falcon-512 output to a fresh address on the next scheme.
     /// Uses the backup key only when Falcon-512 is already disabled or the canary is red
     /// and the caller sets `emergency`.
-    pub fn migrate(&mut self, chain: &Chain, emergency: bool) -> Result<Tx, WalletError> {
+    pub fn migrate(
+        &mut self,
+        chain: &Chain,
+        emergency: bool,
+        skip: &HashSet<OutPoint>,
+    ) -> Result<Tx, WalletError> {
         let active = chain.canary().active;
         let next = active
             .next()
             .ok_or_else(|| WalletError::Message("no further scheme".into()))?;
         let dest_addr = self.new_address(next)?;
         let dest = script_from_address(&dest_addr)?;
-        let inputs = self.collect(chain, Some(active), u64::MAX)?;
+        let inputs = self.collect(chain, Some(active), u64::MAX, skip)?;
         if inputs.is_empty() {
             return Err(WalletError::Funds);
         }
@@ -291,8 +365,9 @@ impl Wallet {
         dest: Script,
         amount: u64,
         emergency: bool,
+        skip: &HashSet<OutPoint>,
     ) -> Result<Tx, WalletError> {
-        let inputs = self.collect(chain, None, amount.saturating_add(100_000))?;
+        let inputs = self.collect(chain, None, amount.saturating_add(100_000), skip)?;
         self.finish(chain, inputs, dest, Some(amount), emergency)
     }
 
@@ -432,6 +507,17 @@ impl Wallet {
         chain: &Chain,
         only: Option<SchemeId>,
         need: u64,
+        skip: &HashSet<OutPoint>,
+    ) -> Result<Vec<(OutPoint, UtxoEntry, Known)>, WalletError> {
+        self.gather(chain, only, need, skip)
+    }
+
+    fn gather(
+        &self,
+        chain: &Chain,
+        only: Option<SchemeId>,
+        need: u64,
+        skip: &HashSet<OutPoint>,
     ) -> Result<Vec<(OutPoint, UtxoEntry, Known)>, WalletError> {
         let mut out = Vec::new();
         let mut sum = 0u64;
@@ -442,6 +528,9 @@ impl Wallet {
                 }
             }
             for (op, entry) in chain.unspent(&script_of(&known)) {
+                if skip.contains(&op) {
+                    continue;
+                }
                 if entry.coinbase
                     && chain.height() - entry.height < chain.params().coinbase_maturity
                 {
@@ -449,12 +538,12 @@ impl Wallet {
                 }
                 sum = sum.saturating_add(entry.value);
                 out.push((op, entry, known.clone()));
-                if sum >= need && only.is_none() {
+                if need != u64::MAX && sum >= need && only.is_none() {
                     return Ok(out);
                 }
             }
         }
-        if only.is_some() {
+        if only.is_some() || need == u64::MAX {
             return Ok(out);
         }
         if sum < need {
@@ -468,7 +557,12 @@ impl Wallet {
         let backup = self.keypair(SchemeId::SlhDsaShake128s, index)?;
         let pk = pk_hash(scheme, &primary.public);
         let bak = backup_hash(&backup.public);
-        let address = address_for(AddressKind::Standard, scheme, pk, bak)
+        let hrp = if self.meta.hrp.is_empty() {
+            default_hrp()
+        } else {
+            self.meta.hrp.clone()
+        };
+        let address = address_for(&hrp, AddressKind::Standard, scheme, pk, bak)
             .map_err(|e| WalletError::Message(e.to_string()))?;
         Ok(Known {
             index,
@@ -552,7 +646,7 @@ mod tests {
     fn create_lock_and_restore_roundtrip() {
         let (mut wallet, phrase) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
         let address = wallet.new_address(SchemeId::Falcon512).unwrap();
-        assert!(address.starts_with("canary1"), "{address}");
+        assert!(address.starts_with("dcanary1"), "{address}");
         let dir = std::env::temp_dir().join(format!("canary-wallet-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("wallet.json");
@@ -563,7 +657,7 @@ mod tests {
         loaded.unlock("nope").unwrap_err();
         loaded.unlock("pw").unwrap();
         let again = loaded.new_address(SchemeId::Falcon512).unwrap();
-        assert!(again.starts_with("canary1"));
+        assert!(again.starts_with("dcanary1"));
         let restored = Wallet::restore(&phrase, "pw", KdfParams::fast_for_tests()).unwrap();
         assert_eq!(restored.meta.known.len(), 0);
         let _ = std::fs::remove_dir_all(&dir);

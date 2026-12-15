@@ -13,14 +13,16 @@ mod types;
 pub use chain::{Apply, ApplyResult, Chain, UtxoEntry};
 pub use error::Error;
 pub use rules::{
-    block_work, canary_status, main_subsidy, required_work, split_subsidy, subsidy, CanaryState,
-    CanaryStatus, NetworkParams, WorkParams, HALVING_INTERVAL, INITIAL_SUBSIDY,
-    MAIN_SUPPLY_FEATHERS, TAIL_SUBSIDY,
+    block_work, canary_status, main_subsidy, required_work, split_subsidy, subsidy, target_one_in,
+    CanaryState, CanaryStatus, NetworkParams, WorkParams, DEVNET_HEADLINE, DEVNET_HRP, DEVNET_ID,
+    HALVING_INTERVAL, INITIAL_SUBSIDY, LAUNCH_LOTTERY_ODDS, MAINNET_HEADLINE, MAINNET_HRP,
+    MAINNET_ID, MAIN_SUPPLY_FEATHERS, SVP_AMBER_DEN, SVP_AMBER_NUM, SVP_RED_DEN, SVP_RED_NUM,
+    TAIL_SUBSIDY, TESTNET_HEADLINE, TESTNET_HRP, TESTNET_ID,
 };
 #[cfg(test)]
 mod tests;
 
 pub use types::{
-    is_coinbase, merkle_root, sighash, Block, Header, OutPoint, Script, TreasuryKind, Tx, TxIn,
-    TxOut, Witness,
+    is_coinbase, merkle_root, sighash, sigop_count, witness_commitment, Block, Header, OutPoint,
+    Script, TreasuryKind, Tx, TxIn, TxOut, Witness, MAX_SIGOPS,
 };

@@ -1,4 +1,5 @@
-//! Bech32m addresses, human-readable part `canary` (so strings start with `canary1`).
+//! Bech32m addresses. Mainnet uses `canary` (`canary1…`), testnet `tcanary`
+//! (`tcanary1…`), devnet `dcanary` (`dcanary1…`).
 //!
 //! A standard address commits to `SHA3-256("canary-pk-v1" || scheme || pk)` and
 //! `SHA3-256("canary-backup-v1" || slh-dsa || backup_pk)`. The public keys
@@ -7,9 +8,9 @@
 use crate::Error;
 use bech32::primitives::decode::CheckedHrpstring;
 use bech32::{Bech32m, Hrp};
-use canary_primitives::{Hash, SchemeId, ADDRESS_HRP};
+use canary_primitives::{Hash, SchemeId};
 
-const HRP: &str = ADDRESS_HRP;
+const HRPS: [&str; 3] = ["canary", "tcanary", "dcanary"];
 const VERSION_STANDARD: u8 = 0;
 const VERSION_VAULT: u8 = 1;
 
@@ -39,11 +40,15 @@ pub fn backup_hash(public: &[u8]) -> Hash {
 }
 
 pub fn address_for(
+    hrp: &str,
     kind: AddressKind,
     scheme: SchemeId,
     pk_hash: Hash,
     backup_hash: Hash,
 ) -> Result<String, Error> {
+    if !HRPS.contains(&hrp) {
+        return Err(Error::Message("unknown address prefix"));
+    }
     if kind == AddressKind::Vault && scheme != SchemeId::SlhDsaShake128s {
         return Err(Error::Message("vault addresses are SLH-DSA only"));
     }
@@ -60,14 +65,22 @@ pub fn address_for(
             payload.extend_from_slice(&pk_hash.0);
         }
     }
-    let hrp = Hrp::parse(HRP).map_err(|_| Error::Message("hrp"))?;
-    bech32::encode::<Bech32m>(hrp, &payload).map_err(|_| Error::Message("bech32"))
+    let parsed = Hrp::parse(hrp).map_err(|_| Error::Message("hrp"))?;
+    bech32::encode::<Bech32m>(parsed, &payload).map_err(|_| Error::Message("bech32"))
+}
+
+pub fn address_hrp(s: &str) -> Result<String, Error> {
+    let checked = CheckedHrpstring::new::<Bech32m>(s).map_err(|_| Error::Message("bad address"))?;
+    let hrp = checked.hrp().to_string();
+    if !HRPS.iter().any(|item| *item == hrp) {
+        return Err(Error::Message("wrong address prefix"));
+    }
+    Ok(hrp)
 }
 
 pub fn decode_address(s: &str) -> Result<Address, Error> {
     let checked = CheckedHrpstring::new::<Bech32m>(s).map_err(|_| Error::Message("bad address"))?;
-    let expect = Hrp::parse(HRP).map_err(|_| Error::Message("hrp"))?;
-    if checked.hrp() != expect {
+    if !HRPS.iter().any(|hrp| checked.hrp().as_str() == *hrp) {
         return Err(Error::Message("wrong address prefix"));
     }
     let bytes: Vec<u8> = checked.byte_iter().collect();
@@ -116,8 +129,25 @@ mod tests {
     fn bech32m_roundtrip_and_checksum() {
         let pk = Hash::sha3(b"t", &[b"pk"]);
         let bak = Hash::sha3(b"t", &[b"bak"]);
-        let s = address_for(AddressKind::Standard, SchemeId::Falcon512, pk, bak).unwrap();
+        let s = address_for(
+            "canary",
+            AddressKind::Standard,
+            SchemeId::Falcon512,
+            pk,
+            bak,
+        )
+        .unwrap();
         assert!(s.starts_with("canary1"), "{s}");
+        let dev = address_for(
+            "dcanary",
+            AddressKind::Standard,
+            SchemeId::Falcon512,
+            pk,
+            bak,
+        )
+        .unwrap();
+        assert!(dev.starts_with("dcanary1"), "{dev}");
+        assert!(decode_address(&dev).is_ok());
         let decoded = decode_address(&s).unwrap();
         assert_eq!(decoded.scheme, SchemeId::Falcon512);
         assert_eq!(decoded.pk_hash, pk);
@@ -128,16 +158,19 @@ mod tests {
         let bad = String::from_utf8(bad).unwrap();
         assert!(decode_address(&bad).is_err());
 
-        let other = address_for(AddressKind::Standard, SchemeId::MlDsa65, pk, bak).unwrap();
+        let other =
+            address_for("canary", AddressKind::Standard, SchemeId::MlDsa65, pk, bak).unwrap();
         assert_ne!(decode_address(&other).unwrap().scheme, SchemeId::Falcon512);
         let vault = address_for(
+            "tcanary",
             AddressKind::Vault,
             SchemeId::SlhDsaShake128s,
             pk,
             Hash::zero(),
         )
         .unwrap();
+        assert!(vault.starts_with("tcanary1"), "{vault}");
         assert_eq!(decode_address(&vault).unwrap().kind, AddressKind::Vault);
-        assert!(address_for(AddressKind::Vault, SchemeId::Falcon512, pk, bak).is_err());
+        assert!(address_for("canary", AddressKind::Vault, SchemeId::Falcon512, pk, bak).is_err());
     }
 }

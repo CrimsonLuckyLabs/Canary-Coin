@@ -1,4 +1,5 @@
-//! JSON-RPC 2.0 on 127.0.0.1. There is no authentication.
+//! JSON-RPC 2.0 on 127.0.0.1. Every call needs HTTP Basic auth: the cookie
+//! user `__cookie__`, or the optional configured user `canary`.
 //! The methods an indexer will want later are included here. The indexer
 //! itself is a separate project and is not built.
 
@@ -35,12 +36,19 @@ pub fn serve(shared: Arc<Shared>, port: u16) -> Result<SocketAddr, String> {
     Ok(addr)
 }
 
-pub fn request(addr: SocketAddr, method: &str, params: Value) -> Result<Value, String> {
+pub fn request(
+    addr: SocketAddr,
+    user: &str,
+    pass: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
     let mut stream = TcpStream::connect(addr).map_err(|e| e.to_string())?;
     stream.set_read_timeout(Some(Duration::from_secs(180))).ok();
+    let auth = base64_encode(format!("{user}:{pass}").as_bytes());
     let req = format!(
-        "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAuthorization: Basic {auth}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     );
@@ -60,7 +68,19 @@ fn handle_conn(shared: Arc<Shared>, mut stream: TcpStream) -> Result<(), String>
     let text = String::from_utf8_lossy(&buf[..n]);
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or(("", ""));
     if head.starts_with("OPTIONS") {
-        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: content-type\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: content-type, authorization\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        stream.write_all(resp.as_bytes()).ok();
+        return Ok(());
+    }
+    if !authorized(&shared, head) {
+        let payload =
+            json!({"jsonrpc":"2.0","id":null,"error":{"code":401,"message":"unauthorized"}})
+                .to_string();
+        let resp = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nWWW-Authenticate: Basic realm=\"canary\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
         stream.write_all(resp.as_bytes()).ok();
         return Ok(());
     }
@@ -199,7 +219,7 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
             Ok(json!({
                 "has_wallet": has_wallet,
                 "unlocked": unlocked,
-                "autolock_seconds": crate::AUTOLOCK.as_secs(),
+                "autolock_seconds": shared.autolock_secs.load(Ordering::Relaxed),
             }))
         }
         "lock" => {
@@ -237,13 +257,14 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
             if shared.wallet_path.exists() {
                 return Err("a wallet already exists in this datadir".into());
             }
-            let wallet = canary_wallet::Wallet::restore_with_passphrase(
+            let mut wallet = canary_wallet::Wallet::restore_with_passphrase(
                 &phrase,
                 &password,
                 shared.kdf(),
                 &passphrase,
             )
             .map_err(|e| e.to_string())?;
+            wallet.set_hrp(&shared.params.hrp);
             canary_wallet::Wallet::save(&wallet, &shared.wallet_path).map_err(|e| e.to_string())?;
             *shared.wallet.lock().unwrap() = Some(wallet);
             shared.touch();
@@ -289,10 +310,28 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
             Ok(json!(address))
         }
         "getbalance" => {
+            let skip = shared.reserved();
             let slot = shared.wallet.lock().unwrap();
             let wallet = slot.as_ref().ok_or("no wallet")?;
+            let scripts = wallet.scripts();
             let chain = shared.chain.lock().unwrap();
-            let feathers = wallet.balance(&chain);
+            let mut feathers = 0u64;
+            for script in &scripts {
+                for (op, entry) in chain.unspent(script) {
+                    if skip.contains(&op) {
+                        continue;
+                    }
+                    feathers = feathers.saturating_add(entry.value);
+                }
+            }
+            let pool = shared.mempool.lock().unwrap();
+            for tx in pool.iter() {
+                for output in &tx.outputs {
+                    if scripts.iter().any(|script| script == &output.script) {
+                        feathers = feathers.saturating_add(output.value);
+                    }
+                }
+            }
             Ok(json!({"feathers": feathers, "amount": format_canary(feathers)}))
         }
         "sendtoaddress" => {
@@ -306,11 +345,33 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
             shared.set_mining(on)?;
             Ok(json!(on))
         }
-        "getmininginfo" => Ok(json!({
-            "mining": shared.mining.load(Ordering::Relaxed),
-            "height": shared.chain.lock().unwrap().height(),
-        })),
+        "previewsend" => preview_send(shared, &text(0)?),
+        "setautolock" => {
+            let seconds = p(0).as_u64().ok_or("seconds")?;
+            Ok(json!(shared.set_autolock(seconds)))
+        }
+        "verifyphrase" => {
+            let phrase = text(0)?;
+            let passphrase = opt(1);
+            let slot = shared.wallet.lock().unwrap();
+            let wallet = slot.as_ref().ok_or("no wallet")?;
+            let ok = wallet
+                .verify_phrase(&phrase, &passphrase)
+                .map_err(|e| e.to_string())?;
+            drop(slot);
+            shared.touch();
+            Ok(json!(ok))
+        }
+        "getmininginfo" => mining_info(shared),
         "getpeerinfo" => Ok(json!(shared.peers.lock().unwrap().clone())),
+        "getnetworkinfo" => Ok(json!({
+            "network": shared.params.name,
+            "peers": shared.peers.lock().unwrap().len(),
+            "banned": shared.net_banned(),
+            "listen": shared.listen.lock().unwrap().clone(),
+            "height": shared.chain.lock().unwrap().height(),
+            "sync": "peer height is known; a percent is not computed",
+        })),
         _ => Err(format!("unknown method {method}")),
     }
 }
@@ -339,31 +400,231 @@ fn raw_tx(shared: &Shared, id: &Value) -> Result<Value, String> {
 }
 
 fn list_transactions(shared: &Shared) -> Result<Value, String> {
+    use canary_primitives::Hash;
+    use std::collections::HashMap;
     let slot = shared.wallet.lock().unwrap();
     let wallet = slot.as_ref().ok_or("no wallet")?;
-    let chain = shared.chain.lock().unwrap();
     let scripts = wallet.scripts();
+    let chain = shared.chain.lock().unwrap();
+    let tip = chain.height();
+    let ours = |script: &canary_consensus::Script| scripts.iter().any(|item| item == script);
+    let mut owned: HashMap<(Hash, u32), u64> = HashMap::new();
     let mut rows = Vec::new();
+    let mut consider = |tx: &Tx, height: u64, time: u64, mempool: bool| {
+        let mut spent = 0u64;
+        let mut got = 0u64;
+        let mut our_inputs = !canary_consensus::is_coinbase(tx);
+        let mut any_input = false;
+        if !canary_consensus::is_coinbase(tx) {
+            for input in &tx.inputs {
+                any_input = true;
+                if let Some(value) = owned.remove(&(input.prev.txid, input.prev.vout)) {
+                    spent = spent.saturating_add(value);
+                } else {
+                    our_inputs = false;
+                }
+            }
+        }
+        let output_sum: u64 = tx.outputs.iter().map(|o| o.value).sum();
+        let mut paid_out = 0u64;
+        for (vout, output) in tx.outputs.iter().enumerate() {
+            if ours(&output.script) {
+                got = got.saturating_add(output.value);
+                owned.insert((tx.txid(), vout as u32), output.value);
+            } else {
+                paid_out = paid_out.saturating_add(output.value);
+            }
+        }
+        let category = if canary_consensus::is_coinbase(tx) {
+            if got == 0 {
+                return;
+            }
+            "mined"
+        } else if any_input && our_inputs && spent > 0 {
+            "sent"
+        } else if got > 0 {
+            "received"
+        } else {
+            return;
+        };
+        let to_self = category == "sent" && paid_out == 0;
+        let feathers = match category {
+            "sent" if paid_out > 0 => paid_out,
+            "sent" => spent.saturating_sub(got),
+            _ => got,
+        };
+        let fee = if category == "sent" && our_inputs {
+            Some(spent.saturating_sub(output_sum))
+        } else {
+            None
+        };
+        let confirmations = if mempool {
+            0
+        } else {
+            tip.saturating_sub(height).saturating_add(1)
+        };
+        rows.push(json!({
+            "txid": hex::encode(tx.txid().0),
+            "height": if mempool { Value::Null } else { json!(height) },
+            "time": time,
+            "feathers": feathers,
+            "amount": format_canary(feathers),
+            "fee_feathers": fee,
+            "fee": fee.map(format_canary),
+            "category": category,
+            "to_self": to_self,
+            "confirmations": confirmations,
+            "mempool": mempool,
+        }));
+    };
     for hash in chain.canon_hashes().iter().skip(1) {
         let Some(block) = chain.block(hash) else {
             continue;
         };
-        let height = chain.height_of_hash(hash);
+        let height = chain.height_of_hash(hash).unwrap_or(0);
         for tx in &block.txs {
-            for output in &tx.outputs {
-                if scripts.iter().any(|script| script == &output.script) {
-                    rows.push(json!({
-                        "txid": hex::encode(tx.txid().0),
-                        "height": height,
-                        "feathers": output.value,
-                        "amount": format_canary(output.value),
-                        "category": "receive",
-                    }));
-                }
-            }
+            consider(tx, height, block.header.time, false);
         }
     }
+    for tx in shared.mempool.lock().unwrap().iter() {
+        consider(tx, 0, 0, true);
+    }
+    if rows.len() > 200 {
+        rows = rows.split_off(rows.len() - 200);
+    }
+    rows.reverse();
     Ok(json!(rows))
+}
+
+fn preview_send(shared: &Shared, amount: &str) -> Result<Value, String> {
+    let feathers = if amount == "max" {
+        u64::MAX
+    } else {
+        canary_primitives::parse_coin(amount).map_err(|_| "bad amount".to_string())?
+    };
+    let skip = shared.reserved();
+    let slot = shared.wallet.lock().unwrap();
+    let wallet = slot.as_ref().ok_or("no wallet")?;
+    let chain = shared.chain.lock().unwrap();
+    let (pay, fee, change, bytes) = wallet
+        .preview(&chain, feathers, &skip)
+        .map_err(|e| e.to_string())?;
+    Ok(json!({
+        "amount": format_canary(pay),
+        "amount_feathers": pay,
+        "fee": format_canary(fee),
+        "fee_feathers": fee,
+        "change": format_canary(change),
+        "change_feathers": change,
+        "bytes": bytes,
+    }))
+}
+
+fn mining_info(shared: &Shared) -> Result<Value, String> {
+    let stats = shared.miner_stats.lock().unwrap();
+    let per_sec = if stats.mining_ms == 0 {
+        0.0
+    } else {
+        stats.attempts as f64 / (stats.mining_ms as f64 / 1000.0)
+    };
+    let eta = stats.last_interval_ms.map(|ms| ms / 1000);
+    Ok(json!({
+        "mining": shared.mining.load(Ordering::Relaxed),
+        "height": shared.chain.lock().unwrap().height(),
+        "threads": 1,
+        "attempts": stats.attempts,
+        "blocks_found": stats.blocks,
+        "tickets_per_second": per_sec,
+        "last_interval_seconds": eta,
+        "last_interval_ms": stats.last_interval_ms,
+    }))
+}
+
+fn authorized(shared: &Shared, head: &str) -> bool {
+    let Some(line) = head
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+    else {
+        return false;
+    };
+    let Some((_, value)) = line.split_once(':') else {
+        return false;
+    };
+    let Some(token) = value.trim().strip_prefix("Basic ") else {
+        return false;
+    };
+    let Some(bytes) = base64_decode(token) else {
+        return false;
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return false;
+    };
+    let Some((user, pass)) = text.split_once(':') else {
+        return false;
+    };
+    (user == "__cookie__" && pass == shared.rpc_cookie)
+        || shared
+            .rpc_password
+            .as_deref()
+            .is_some_and(|secret| user == "canary" && pass == secret)
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            T[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = text.trim().as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for chunk in bytes.chunks(4) {
+        let pad = chunk.iter().filter(|c| **c == b'=').count();
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let c = if pad < 2 { val(chunk[2])? } else { 0 };
+        let d = if pad < 1 { val(chunk[3])? } else { 0 };
+        let n = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | d as u32;
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
 }
 
 fn header_json(block: &Block, height: Option<u64>) -> Value {

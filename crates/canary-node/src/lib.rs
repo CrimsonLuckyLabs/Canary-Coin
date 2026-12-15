@@ -1,20 +1,21 @@
 //! Local Canary node.
 //!
-//! JSON-RPC listens on 127.0.0.1 only and has no authentication. Do not expose
-//! it. Mainnet parameters exist so the wire format is stable, and the node
-//! refuses to start them: they are unaudited and the miner is not calibrated
-//! past dimension 8.
+//! JSON-RPC binds to 127.0.0.1 and requires the cookie in `rpc.cookie`, or the
+//! optional password. Mainnet stays refused while its genesis headline is the
+//! placeholder.
 
 mod rpc;
 
-use canary_consensus::{ApplyResult, Block, Chain, NetworkParams, Script, Tx};
+use canary_consensus::{ApplyResult, Block, Chain, NetworkParams, OutPoint, Script, Tx};
 use canary_crypto::KdfParams;
 use canary_mempool::Mempool;
 use canary_p2p::{spawn, Cmd, Hooks, Net, Tip};
 use canary_primitives::Hash;
 use canary_storage::Store;
 use canary_wallet::{script_from_address, Wallet};
-use std::net::SocketAddr;
+use std::collections::HashSet;
+use std::io::Read;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,11 +27,25 @@ pub const AUTOLOCK: Duration = Duration::from_secs(10 * 60);
 
 pub struct NodeConfig {
     pub datadir: PathBuf,
-    /// Bind port. Zero picks a free port.
+    /// Bind port. Zero picks a free port. The address is always 127.0.0.1.
     pub rpc_port: u16,
     pub params: NetworkParams,
     /// Test KDF. The CLI uses the recommended Argon2id parameters.
     pub fast_kdf: bool,
+    /// Optional second RPC secret. The cookie file is always written.
+    pub rpc_password: Option<String>,
+    /// Multiaddrs, `host:port`, or DNS names. Empty is fine.
+    pub seeds: Vec<String>,
+    /// Listen for peers on `0.0.0.0` and the network's p2p port.
+    pub listen_public: bool,
+}
+
+struct MinerStats {
+    attempts: u64,
+    blocks: u64,
+    mining_ms: u64,
+    last_interval_ms: Option<u64>,
+    last_block_at: Option<Instant>,
 }
 
 struct Shared {
@@ -50,6 +65,12 @@ struct Shared {
     peers: Arc<Mutex<Vec<String>>>,
     pending_phrase: Mutex<Option<Zeroizing<String>>>,
     last_activity: Mutex<Instant>,
+    rpc_cookie: String,
+    rpc_password: Option<String>,
+    autolock_secs: AtomicU64,
+    miner_stats: Mutex<MinerStats>,
+    listen: Mutex<String>,
+    banned: Arc<AtomicU64>,
 }
 
 pub struct Node {
@@ -73,10 +94,14 @@ impl Node {
             .map_err(|e| e.to_string())?;
         let wallet_path = config.datadir.join("wallet.json");
         let wallet = if wallet_path.exists() {
-            Some(Wallet::load(&wallet_path).map_err(|e| e.to_string())?)
+            let mut wallet = Wallet::load(&wallet_path).map_err(|e| e.to_string())?;
+            wallet.set_hrp(&config.params.hrp);
+            Some(wallet)
         } else {
             None
         };
+        let rpc_cookie = random_cookie()?;
+        write_cookie(&config.datadir.join("rpc.cookie"), &rpc_cookie)?;
         let shared = Arc::new(Shared {
             params: config.params,
             chain: Mutex::new(chain),
@@ -94,10 +119,39 @@ impl Node {
             peers: Arc::new(Mutex::new(Vec::new())),
             pending_phrase: Mutex::new(None),
             last_activity: Mutex::new(Instant::now()),
+            rpc_cookie,
+            rpc_password: config.rpc_password,
+            autolock_secs: AtomicU64::new(AUTOLOCK.as_secs()),
+            miner_stats: Mutex::new(MinerStats {
+                attempts: 0,
+                blocks: 0,
+                mining_ms: 0,
+                last_interval_ms: None,
+                last_block_at: None,
+            }),
+            listen: Mutex::new(String::new()),
+            banned: Arc::new(AtomicU64::new(0)),
         });
+        let p2p_port = shared.params.p2p_port;
         let hooks = hooks(shared.clone());
-        let net = spawn(hooks, shared.peers.clone())?;
+        let listen_on = if config.listen_public {
+            format!("/ip4/0.0.0.0/tcp/{p2p_port}")
+        } else {
+            "/ip4/127.0.0.1/tcp/0".to_string()
+        };
+        let net = spawn(
+            hooks,
+            shared.peers.clone(),
+            shared.banned.clone(),
+            &listen_on,
+        )?;
+        *shared.listen.lock().unwrap() = net.listen.clone();
         *shared.cmd.lock().unwrap() = Some(net.cmd.clone());
+        for seed in &config.seeds {
+            if let Some(addr) = resolve_seed(seed, p2p_port) {
+                let _ = net.cmd.send(Cmd::Dial(addr));
+            }
+        }
         let rpc = rpc::serve(shared.clone(), config.rpc_port)?;
         let miner = shared.clone();
         std::thread::spawn(move || miner_loop(miner));
@@ -119,7 +173,13 @@ impl Node {
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        rpc::request(self.rpc, method, params)
+        rpc::request(
+            self.rpc,
+            "__cookie__",
+            &self.shared.rpc_cookie,
+            method,
+            params,
+        )
     }
 
     pub fn dial(&self, addr: &str) {
@@ -178,6 +238,8 @@ fn hooks(shared: Arc<Shared>) -> Hooks {
     let txs = shared.clone();
     let tip = shared.clone();
     let at = shared.clone();
+    let headers = shared.clone();
+    let check = shared.clone();
     Hooks {
         on_block: Arc::new(move |body| {
             if let Ok(block) = Block::decode(&body) {
@@ -203,8 +265,54 @@ fn hooks(shared: Arc<Shared>) -> Hooks {
             let hash = chain.canon_hashes().get(height as usize).copied()?;
             chain.block(&hash).map(Block::encode)
         }),
+        headers_at: Arc::new(move |from, count| {
+            let chain = headers.chain.lock().unwrap();
+            let mut out = Vec::new();
+            let end = from.saturating_add(u64::from(count));
+            for height in from..end {
+                let Some(hash) = chain.canon_hashes().get(height as usize).copied() else {
+                    break;
+                };
+                let Some(block) = chain.block(&hash) else {
+                    break;
+                };
+                out.push(block.encode_header());
+            }
+            out
+        }),
+        check_headers: Arc::new(move |items| headers_link(&check, items)),
         stop: shared.stop.clone(),
     }
+}
+
+fn headers_link(shared: &Shared, items: &[Vec<u8>]) -> bool {
+    if items.is_empty() {
+        return true;
+    }
+    let chain = shared.chain.lock().unwrap();
+    let mut prev = chain.tip();
+    let mut height = chain.height();
+    for raw in items {
+        let Ok(header) = Block::decode_header(raw) else {
+            return false;
+        };
+        height += 1;
+        if header.prev != prev || header.network_id != chain.params().network_id {
+            return false;
+        }
+        if let Some((_, expect)) = chain
+            .params()
+            .checkpoints
+            .iter()
+            .find(|(at, _)| *at == height)
+        {
+            if &header.hash() != expect {
+                return false;
+            }
+        }
+        prev = header.hash();
+    }
+    true
 }
 
 fn autolock_loop(shared: Arc<Shared>) {
@@ -217,7 +325,8 @@ fn autolock_loop(shared: Arc<Shared>) {
             std::thread::sleep(Duration::from_millis(200));
         }
         let idle = shared.last_activity.lock().unwrap().elapsed();
-        if idle >= AUTOLOCK {
+        let limit = Duration::from_secs(shared.autolock_secs.load(Ordering::Relaxed).max(1));
+        if idle >= limit {
             shared.lock_wallet();
         }
     }
@@ -234,22 +343,27 @@ fn miner_loop(shared: Arc<Shared>) {
             std::thread::sleep(Duration::from_millis(50));
             continue;
         };
+        let started = Instant::now();
         let sealed = {
             let chain = shared.chain.lock().unwrap();
             let txs = shared.mempool.lock().unwrap().candidates(&chain);
             let extra = shared.extra.fetch_add(1, Ordering::Relaxed);
             canary_miner::seal(&chain, payout, txs, extra)
         };
+        let elapsed = started.elapsed().as_millis() as u64;
         match sealed {
             Ok(block) => {
+                let tries = block.header.nonce.saturating_add(1);
+                note_mine(&shared, tries, elapsed, true);
                 if let Err(err) = shared.accept_block(block) {
                     *shared.note.lock().unwrap() = format!("accept {err}");
                 }
                 std::thread::sleep(Duration::from_millis(250));
             }
             Err(err) => {
+                note_mine(&shared, 64, elapsed, false);
                 *shared.note.lock().unwrap() = format!("seal {err}");
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
     }
@@ -342,7 +456,10 @@ impl Shared {
             .ok_or("no wallet draft")?;
         let wallet =
             match Wallet::restore_with_passphrase(&pending, password, self.kdf(), passphrase) {
-                Ok(wallet) => wallet,
+                Ok(mut wallet) => {
+                    wallet.set_hrp(&self.params.hrp);
+                    wallet
+                }
                 Err(err) => {
                     *self.pending_phrase.lock().unwrap() = Some(pending);
                     return Err(err.to_string());
@@ -367,11 +484,14 @@ impl Shared {
 
     fn migrate(&self) -> Result<(String, String), String> {
         self.touch();
+        let skip = self.reserved();
         let tx = {
             let mut slot = self.wallet.lock().unwrap();
             let wallet = slot.as_mut().ok_or("no wallet")?;
             let chain = self.chain.lock().unwrap();
-            let tx = wallet.migrate(&chain, false).map_err(|e| e.to_string())?;
+            let tx = wallet
+                .migrate(&chain, false, &skip)
+                .map_err(|e| e.to_string())?;
             drop(chain);
             Self::save_wallet(wallet, &self.wallet_path)?;
             tx
@@ -409,6 +529,7 @@ impl Shared {
         }
         let (mut wallet, phrase) = Wallet::create_with_passphrase(password, self.kdf(), passphrase)
             .map_err(|e| e.to_string())?;
+        wallet.set_hrp(&self.params.hrp);
         wallet
             .new_address(canary_primitives::SchemeId::Falcon512)
             .map_err(|e| e.to_string())?;
@@ -430,13 +551,25 @@ impl Shared {
         Ok(address)
     }
 
+    fn reserved(&self) -> HashSet<OutPoint> {
+        let pool = self.mempool.lock().unwrap();
+        pool.iter()
+            .flat_map(|tx| tx.inputs.iter().map(|input| input.prev.clone()))
+            .collect()
+    }
+
     fn send(&self, to: &str, amount: &str) -> Result<String, String> {
+        let skip = self.reserved();
         let tx = {
             let mut slot = self.wallet.lock().unwrap();
             let wallet = slot.as_mut().ok_or("no wallet")?;
             let chain = self.chain.lock().unwrap();
+            let hrp = canary_crypto::address_hrp(to).map_err(|e| e.to_string())?;
+            if hrp != self.params.hrp {
+                return Err("that address is for a different Canary network".into());
+            }
             let tx = wallet
-                .send_canary(&chain, to, amount)
+                .send_canary(&chain, to, amount, &skip)
                 .map_err(|e| e.to_string())?;
             drop(chain);
             Self::save_wallet(wallet, &self.wallet_path)?;
@@ -459,6 +592,73 @@ impl Shared {
         self.touch();
         Ok(())
     }
+
+    fn set_autolock(&self, seconds: u64) -> u64 {
+        let seconds = seconds.clamp(60, 86_400);
+        self.autolock_secs.store(seconds, Ordering::Relaxed);
+        seconds
+    }
+
+    fn net_banned(&self) -> u64 {
+        self.banned.load(Ordering::Relaxed)
+    }
+}
+
+fn note_mine(shared: &Shared, tries: u64, elapsed_ms: u64, found: bool) {
+    let mut stats = shared.miner_stats.lock().unwrap();
+    stats.attempts = stats.attempts.saturating_add(tries);
+    stats.mining_ms = stats.mining_ms.saturating_add(elapsed_ms);
+    if found {
+        stats.blocks = stats.blocks.saturating_add(1);
+        let now = Instant::now();
+        if let Some(prev) = stats.last_block_at {
+            stats.last_interval_ms = Some(now.duration_since(prev).as_millis() as u64);
+        }
+        stats.last_block_at = Some(now);
+    }
+}
+
+fn random_cookie() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    let mut file = std::fs::File::open("/dev/urandom").map_err(|e| e.to_string())?;
+    file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(hex::encode(bytes))
+}
+
+fn write_cookie(path: &Path, cookie: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    writeln!(file, "__cookie__:{cookie}").map_err(|e| e.to_string())
+}
+
+/// `seed` is a multiaddr, `host:port`, or a DNS name. DNS uses the network p2p port.
+pub fn resolve_seed(seed: &str, default_port: u16) -> Option<String> {
+    let seed = seed.trim();
+    if seed.is_empty() || seed.starts_with('#') {
+        return None;
+    }
+    if seed.starts_with('/') {
+        return Some(seed.to_string());
+    }
+    let (host, port) = match seed.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && !host.contains(':') => {
+            (host, port.parse().unwrap_or(default_port))
+        }
+        _ => (seed, default_port),
+    };
+    let host = host.trim_matches(['[', ']']);
+    let addr = (host, port).to_socket_addrs().ok()?.next()?;
+    match addr.ip() {
+        IpAddr::V4(ip) => Some(format!("/ip4/{ip}/tcp/{}", addr.port())),
+        IpAddr::V6(ip) => Some(format!("/ip6/{ip}/tcp/{}", addr.port())),
+    }
 }
 
 fn now_ms() -> u64 {
@@ -477,6 +677,9 @@ pub fn run_devnet() -> Result<String, String> {
         rpc_port: 0,
         params: NetworkParams::devnet(),
         fast_kdf: true,
+        rpc_password: None,
+        seeds: Vec::new(),
+        listen_public: false,
     };
     let a = Node::start(mk("a"))?;
     let b = Node::start(mk("b"))?;
@@ -528,7 +731,7 @@ pub fn run_devnet() -> Result<String, String> {
             a.shared.note.lock().unwrap()
         ));
     }
-    let info = rpc::request(a.rpc_addr(), "getblockchaininfo", serde_json::json!([]))?;
+    let info = a.rpc("getblockchaininfo", serde_json::json!([]))?;
     if info["result"]["network"] != "devnet" {
         return Err(format!("rpc network mismatch: {info}"));
     }
@@ -559,6 +762,72 @@ pub fn run_devnet() -> Result<String, String> {
     Ok(report)
 }
 
+/// Two testnet nodes, launch dimension and lottery. Reports wall-clock gaps
+/// for the first two blocks. The first block uses [`canary_consensus::LAUNCH_LOTTERY_ODDS`].
+pub fn run_testnet_sample() -> Result<String, String> {
+    let root = std::env::temp_dir().join(format!("canary-testnet-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut params = NetworkParams::testnet();
+    params.genesis_time = now_ms().saturating_sub(1_000);
+    let mk = |name: &str| NodeConfig {
+        datadir: root.join(name),
+        rpc_port: 0,
+        params: params.clone(),
+        fast_kdf: true,
+        rpc_password: None,
+        seeds: Vec::new(),
+        listen_public: false,
+    };
+    let a = Node::start(mk("a"))?;
+    let b = Node::start(mk("b"))?;
+    b.dial(a.listen());
+    wait_until("testnet peers", || {
+        a.peer_count() >= 1 && b.peer_count() >= 1
+    })?;
+    a.create_wallet("testnet-password")?;
+    let started = Instant::now();
+    a.set_mining(true)?;
+    let mut marks = Vec::new();
+    let mut seen = 0u64;
+    while started.elapsed() < Duration::from_secs(8 * 60) && marks.len() < 2 {
+        let height = a.height();
+        if height > seen {
+            marks.push(started.elapsed().as_millis() as u64);
+            seen = height;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    a.set_mining(false)?;
+    let target = a.height();
+    let _ = wait_until("testnet peer height", || b.height() >= target);
+    let stats = a.shared.miner_stats.lock().unwrap();
+    let per = if stats.mining_ms == 0 {
+        0.0
+    } else {
+        stats.attempts as f64 / (stats.mining_ms as f64 / 1000.0)
+    };
+    let report = format!(
+        "testnet sample: height {} peer {} gaps_ms {:?} attempts {} mining_ms {} tickets_per_s {:.2} blocks_found {} dimension {} odds {}",
+        a.height(),
+        b.height(),
+        marks,
+        stats.attempts,
+        stats.mining_ms,
+        per,
+        stats.blocks,
+        params.initial_dimension,
+        canary_consensus::LAUNCH_LOTTERY_ODDS
+    );
+    drop(stats);
+    drop(a);
+    drop(b);
+    let _ = std::fs::remove_dir_all(&root);
+    if marks.len() < 2 {
+        return Err(report);
+    }
+    Ok(report)
+}
+
 fn wait_until(label: &str, mut pred: impl FnMut() -> bool) -> Result<(), String> {
     let start = std::time::Instant::now();
     while start.elapsed() < Duration::from_secs(90) {
@@ -581,6 +850,19 @@ mod tests {
     }
 
     #[test]
+    fn testnet_two_blocks_report_wall_time() {
+        if cfg!(debug_assertions) {
+            // Dimension-16 tickets are about 95 ms in release and much slower
+            // unoptimized. The 1,270-in-1 lottery was set from the release timing.
+            eprintln!("testnet sample skipped in debug; run this test in release");
+            return;
+        }
+        let report = run_testnet_sample().unwrap();
+        assert!(report.contains("testnet sample"), "{report}");
+        eprintln!("{report}");
+    }
+
+    #[test]
     fn mainnet_refuses_to_start() {
         let dir = std::env::temp_dir().join(format!("canary-mainnet-{}", std::process::id()));
         let started = Node::start(NodeConfig {
@@ -588,6 +870,9 @@ mod tests {
             rpc_port: 0,
             params: NetworkParams::mainnet_draft(),
             fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
         });
         match started {
             Err(err) => assert!(err.contains("not launchable"), "{err}"),

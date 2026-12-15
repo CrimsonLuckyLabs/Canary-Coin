@@ -19,6 +19,9 @@ fn ensure_node(state: State<AppNode>, app: tauri::AppHandle) -> Result<String, S
             rpc_port: 18421,
             params: NetworkParams::devnet(),
             fast_kdf: false,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
         })?;
         *slot = Some(node);
     }

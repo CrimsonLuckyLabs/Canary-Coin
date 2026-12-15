@@ -17,7 +17,9 @@ use canary_primitives::SchemeId;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-pub use address::{address_for, backup_hash, decode_address, pk_hash, Address, AddressKind};
+pub use address::{
+    address_for, address_hrp, backup_hash, decode_address, pk_hash, Address, AddressKind,
+};
 pub use kdf::{mnemonic_from_phrase, new_mnemonic, subseed, Mnemonic};
 pub use seal::{decrypt_blob, encrypt_blob, EncryptedBlob, KdfParams};
 

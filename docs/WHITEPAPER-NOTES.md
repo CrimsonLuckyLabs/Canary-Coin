@@ -12,15 +12,15 @@ The header hash includes the nonce, so each nonce is a new lattice. A block is v
 
 `SHA3-256("canary-block-v1" || header including v) < lottery_target`.
 
-Verification checks membership and the integer norm bound. It does not re-run LLL. The comparison is
+Verification checks membership, the integer norm bound, and equality with the single vector `find_vector` returns. The comparison is
 
 `||v||² · TWO_PI_E_NUM · 1_000_000 ≤ f_millis² · n · q · TWO_PI_E_DEN`
 
 with `TWO_PI_E_NUM = 17_079_468_445_347` and `TWO_PI_E_DEN = 1_000_000_000_000`. Overflow fails closed.
 
-v0.1 uses `q = 257` for every dimension. That is a toy prime so a pure-Rust LLL can find vectors at dimension 8. It is not the large-q family in the design report, and those difficulty numbers do not carry over. The devnet pins the dimension at 8 and starts `f` at 1600, so the lottery carries the difficulty. The miner is calibrated only at dimension 8. BKZ and fplll are not built. fplll was skipped because it is LGPL and a poor fit for a static desktop build.
+The modulus is the prime `q = 1_000_003` at every dimension. Devnet pins dimension 8 and an easy lottery so the three-node test stays fast. Testnet and the mainnet draft pin dimension 16 and `f = 1600`. The launch lottery is 1 in 1,270, from a release measurement on this machine: 8 of 8 dimension-16 seeds in 756.9 ms. Dimension 32 solved as well and took about 7.6 seconds per ticket, so it is not the launch setting. See [SECURITY.md](SECURITY.md) for the SVP-record citations behind the gauge. BKZ-2 in this miner is an integer coefficient search, not fplll. fplll was skipped because it is LGPL.
 
-A lattice can have more than one short vector. Each one is an extra ticket. The protocol does not force a canonical vector, because checking canonicity would make verification as hard as mining. Sign-normalization (first nonzero coordinate positive) stops `v` and `-v` counting as two tickets. That residual grinding is real and is not removed in v0.1.
+`find_vector` is the only accepted vector, so one lattice is one ticket. Sign-normalization still rejects `-v`. The search uses floating-point LLL. Two libm builds may disagree. That risk is open.
 
 Ring and NTRU lattices are not used. A fixed lattice with a new CVP target per nonce is not used.
 

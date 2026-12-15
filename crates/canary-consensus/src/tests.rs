@@ -4,7 +4,9 @@ use canary_primitives::{Hash, SchemeId, FEATHERS_PER_CANARY};
 
 /// Filled in after the first deterministic run. A change here means the
 /// devnet genesis commitment moved.
-const DEVNET_GENESIS: &str = "6b122eb2668e095f79fbc22806707e3fc09205ef812ff9e9a8222bbeb00cc7e0";
+const DEVNET_GENESIS: &str = "86f65a8aefe395aba857743e6cc500f331cdf130d17c24624e23538b5023628a";
+const TESTNET_GENESIS: &str = "d6a49f42ead0d881cf4ec60ae498a52318802c4beb98a30633c8f2fff854d3e4";
+const MAINNET_GENESIS: &str = "5d74532b52463d993ac57de5233925a597f16baa4e6aa35a9758d4cd3014e652";
 
 fn keys_at(master: &[u8; 64], scheme: SchemeId, index: u32) -> canary_crypto::Keypair {
     let seed = subseed(master, scheme, index);
@@ -155,8 +157,33 @@ fn devnet_genesis_is_stable_and_mainnet_is_not_launchable() {
         panic!("pin devnet genesis {}", genesis.hash());
     }
     assert_eq!(genesis.hash().to_string(), DEVNET_GENESIS);
+    let testnet = NetworkParams::testnet().genesis_block();
+    let mainnet = NetworkParams::mainnet_draft().genesis_block();
+    if TESTNET_GENESIS == "unpinned" || MAINNET_GENESIS == "unpinned" {
+        panic!("pin testnet {} mainnet {}", testnet.hash(), mainnet.hash());
+    }
+    assert_eq!(testnet.hash().to_string(), TESTNET_GENESIS);
+    assert_eq!(mainnet.hash().to_string(), MAINNET_GENESIS);
+    assert_ne!(genesis.hash(), testnet.hash());
+    assert_ne!(testnet.hash(), mainnet.hash());
+    assert!(matches!(
+        genesis.txs[0].outputs[1].script,
+        Script::Note(ref bytes) if bytes == b"canary-devnet-1"
+    ));
     assert!(!NetworkParams::mainnet_draft().launchable);
+    assert!(NetworkParams::mainnet_draft()
+        .headline
+        .contains("PLACEHOLDER"));
+    assert!(NetworkParams::testnet().launchable);
     assert!(NetworkParams::devnet().launchable);
+    assert_eq!(NetworkParams::devnet().hrp, "dcanary");
+    assert_eq!(NetworkParams::testnet().hrp, "tcanary");
+    assert_eq!(NetworkParams::mainnet_draft().hrp, "canary");
+    assert_eq!(NetworkParams::testnet().initial_dimension, 16);
+    assert_ne!(
+        NetworkParams::devnet().network_id,
+        NetworkParams::testnet().network_id
+    );
 }
 
 #[test]
@@ -266,6 +293,7 @@ fn empty_header() -> Header {
         lottery_target: Hash::zero(),
         nonce: 0,
         aux: Hash::zero(),
+        witness_root: Hash::zero(),
         vector: Vec::new(),
     }
 }
@@ -342,10 +370,7 @@ fn payment_confirms_and_a_heavier_fork_replaces_it() {
     let b1_time = b1_saved.header.time;
     reject.consider(b1_saved, b1_time).unwrap();
     let stripped_time = stripped.header.time;
-    assert!(matches!(
-        reject.consider(stripped, stripped_time),
-        Err(Error::Witness)
-    ));
+    assert!(reject.consider(stripped, stripped_time).is_err());
 
     let parent = chain.header_at(1).unwrap().clone();
     let parent_hash = parent.hash();

@@ -5,12 +5,17 @@
 //! Consensus itself has no minimum fee. Two transactions that spend the same
 //! output cannot both sit in the pool: the first one stays.
 //!
-//! v0.1 does not accept a transaction whose inputs are only created by
-//! another mempool transaction. The parent must already be in a block.
+//! A transaction may spend an output created by another mempool transaction.
+//! That parent must already be in the pool. Ancestor chains are capped at
+//! 25 transactions. The pool itself stops at 4,096 transactions or 8 MB.
 
 use canary_consensus::{is_coinbase, sighash, Chain, OutPoint, Tx, UtxoEntry};
 use canary_primitives::{fee_feathers, Hash};
 use std::collections::{HashMap, HashSet};
+
+const MAX_TXS: usize = 4_096;
+const MAX_BYTES: usize = 8_000_000;
+const MAX_ANCESTORS: usize = 25;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MempoolError {
@@ -19,11 +24,14 @@ pub enum MempoolError {
     Conflict,
     MissingInput,
     Consensus,
+    Full,
+    Ancestors,
 }
 
 pub struct Mempool {
     txs: HashMap<Hash, Tx>,
     spent: HashMap<OutPoint, Hash>,
+    bytes: usize,
 }
 
 impl Mempool {
@@ -31,6 +39,7 @@ impl Mempool {
         Self {
             txs: HashMap::new(),
             spent: HashMap::new(),
+            bytes: 0,
         }
     }
 
@@ -50,12 +59,16 @@ impl Mempool {
         self.txs.values()
     }
 
-    /// Fee of `tx` in feathers, if every input is in the chain UTXO set.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Fee of `tx` in feathers. Inputs may come from the chain or this pool.
     pub fn fee(&self, chain: &Chain, tx: &Tx) -> Result<u64, MempoolError> {
         let mut input_sum = 0u64;
         let mut output_sum = 0u64;
         for input in &tx.inputs {
-            let entry = chain.utxo(&input.prev).ok_or(MempoolError::MissingInput)?;
+            let entry = self.output(chain, &input.prev)?;
             input_sum = input_sum
                 .checked_add(entry.value)
                 .ok_or(MempoolError::Consensus)?;
@@ -78,16 +91,22 @@ impl Mempool {
         if self.txs.contains_key(&txid) {
             return Ok(txid);
         }
+        let size = tx.encode().len();
+        if self.txs.len() >= MAX_TXS || self.bytes.saturating_add(size) > MAX_BYTES {
+            return Err(MempoolError::Full);
+        }
         for input in &tx.inputs {
-            if self.spent.contains_key(&input.prev) || chain.utxo(&input.prev).is_none() {
-                return Err(if chain.utxo(&input.prev).is_none() {
-                    MempoolError::MissingInput
-                } else {
-                    MempoolError::Conflict
-                });
+            if self.spent.contains_key(&input.prev) {
+                return Err(MempoolError::Conflict);
+            }
+            if self.output(chain, &input.prev).is_err() {
+                return Err(MempoolError::MissingInput);
             }
         }
-        let size = tx.encode().len() as u64;
+        if self.ancestor_count(&tx) > MAX_ANCESTORS {
+            return Err(MempoolError::Ancestors);
+        }
+        let size = size as u64;
         let rate = chain.params().relay_fee_feathers_per_byte;
         let need = fee_feathers(size, rate).ok_or(MempoolError::Fee)?;
         let fee = self.fee(chain, &tx)?;
@@ -98,12 +117,13 @@ impl Mempool {
         // by asking the chain to simulate via a throwaway mine only when the
         // caller submits through the node. Here we re-check the witness
         // against the current UTXO so a bad signature never enters the pool.
-        if !witnesses_ok(chain, &tx) {
+        if !witnesses_ok(self, chain, &tx) {
             return Err(MempoolError::Consensus);
         }
         for input in &tx.inputs {
             self.spent.insert(input.prev.clone(), txid);
         }
+        self.bytes = self.bytes.saturating_add(tx.encode().len());
         self.txs.insert(txid, tx);
         Ok(txid)
     }
@@ -120,6 +140,7 @@ impl Mempool {
         }
         for id in &drop_ids {
             if let Some(tx) = self.txs.remove(id) {
+                self.bytes = self.bytes.saturating_sub(tx.encode().len());
                 for input in &tx.inputs {
                     if self.spent.get(&input.prev) == Some(id) {
                         self.spent.remove(&input.prev);
@@ -129,20 +150,70 @@ impl Mempool {
         }
     }
 
-    /// Transactions whose inputs are still unspent, in insertion order.
+    /// Transactions in an order a block can apply: a mempool parent comes first.
     pub fn candidates(&self, chain: &Chain) -> Vec<Tx> {
-        let mut out: Vec<Tx> = self
-            .txs
-            .values()
-            .filter(|tx| {
-                tx.inputs
-                    .iter()
-                    .all(|input| chain.utxo(&input.prev).is_some())
-            })
-            .cloned()
-            .collect();
-        out.sort_by(|a, b| a.txid().cmp(&b.txid()));
+        let mut left: Vec<Tx> = self.txs.values().cloned().collect();
+        left.sort_by(|a, b| a.txid().cmp(&b.txid()));
+        let mut out = Vec::new();
+        let mut ready: HashSet<Hash> = HashSet::new();
+        while !left.is_empty() {
+            let mut progress = false;
+            let mut still = Vec::new();
+            for tx in left {
+                let ok = tx.inputs.iter().all(|input| {
+                    chain.utxo(&input.prev).is_some() || ready.contains(&input.prev.txid)
+                });
+                if ok {
+                    ready.insert(tx.txid());
+                    out.push(tx);
+                    progress = true;
+                } else {
+                    still.push(tx);
+                }
+            }
+            if !progress {
+                break;
+            }
+            left = still;
+        }
         out
+    }
+
+    fn output(&self, chain: &Chain, op: &OutPoint) -> Result<UtxoEntry, MempoolError> {
+        if let Some(entry) = chain.utxo(op) {
+            return Ok(entry.clone());
+        }
+        let Some(parent) = self.txs.get(&op.txid) else {
+            return Err(MempoolError::MissingInput);
+        };
+        let Some(output) = parent.outputs.get(op.vout as usize) else {
+            return Err(MempoolError::MissingInput);
+        };
+        Ok(UtxoEntry {
+            value: output.value,
+            script: output.script.clone(),
+            height: u64::MAX,
+            coinbase: false,
+        })
+    }
+
+    fn ancestor_count(&self, tx: &Tx) -> usize {
+        let mut seen = HashSet::new();
+        let mut stack: Vec<Hash> = tx.inputs.iter().map(|input| input.prev.txid).collect();
+        while let Some(id) = stack.pop() {
+            if !self.txs.contains_key(&id) || !seen.insert(id) {
+                continue;
+            }
+            if seen.len() > MAX_ANCESTORS {
+                return seen.len();
+            }
+            if let Some(parent) = self.txs.get(&id) {
+                for input in &parent.inputs {
+                    stack.push(input.prev.txid);
+                }
+            }
+        }
+        seen.len()
     }
 }
 
@@ -152,13 +223,13 @@ impl Default for Mempool {
     }
 }
 
-fn witnesses_ok(chain: &Chain, tx: &Tx) -> bool {
+fn witnesses_ok(pool: &Mempool, chain: &Chain, tx: &Tx) -> bool {
     for (index, input) in tx.inputs.iter().enumerate() {
-        let Some(entry) = chain.utxo(&input.prev) else {
+        let Ok(entry) = pool.output(chain, &input.prev) else {
             return false;
         };
         let msg = sighash(&chain.genesis(), tx, index, entry.value, &entry.script);
-        if !verify_entry(entry, &input.witness, &msg, chain) {
+        if !verify_entry(&entry, &input.witness, &msg, chain) {
             return false;
         }
     }
