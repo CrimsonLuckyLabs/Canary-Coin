@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -38,11 +38,17 @@ pub struct NodeConfig {
     pub seeds: Vec<String>,
     /// Listen for peers on `0.0.0.0` and the network's p2p port.
     pub listen_public: bool,
+    /// Worker threads. Zero selects physical cores minus one, at least one.
+    pub threads: usize,
+    /// Sleep after each ticket so the process uses about a quarter of a core.
+    pub eco: bool,
 }
 
 struct MinerStats {
     attempts: u64,
+    tickets: u64,
     blocks: u64,
+    /// Wall time the miner has been running, not the sum of thread time.
     mining_ms: u64,
     last_interval_ms: Option<u64>,
     last_block_at: Option<Instant>,
@@ -69,6 +75,8 @@ struct Shared {
     rpc_password: Option<String>,
     autolock_secs: AtomicU64,
     miner_stats: Mutex<MinerStats>,
+    threads: AtomicUsize,
+    eco: AtomicBool,
     listen: Mutex<String>,
     banned: Arc<AtomicU64>,
 }
@@ -86,6 +94,14 @@ impl Node {
                 "{} is not launchable. Parameters are unaudited and uncalibrated.",
                 config.params.name
             ));
+        }
+        if config
+            .params
+            .honeypot_override
+            .iter()
+            .any(|key| key.is_some())
+        {
+            return Err("a honeypot override is test-only and cannot start a node".into());
         }
         std::fs::create_dir_all(&config.datadir).map_err(|e| e.to_string())?;
         let store = Store::open(&config.datadir.join("chain.redb")).map_err(|e| e.to_string())?;
@@ -124,11 +140,18 @@ impl Node {
             autolock_secs: AtomicU64::new(AUTOLOCK.as_secs()),
             miner_stats: Mutex::new(MinerStats {
                 attempts: 0,
+                tickets: 0,
                 blocks: 0,
                 mining_ms: 0,
                 last_interval_ms: None,
                 last_block_at: None,
             }),
+            threads: AtomicUsize::new(if config.threads == 0 {
+                canary_miner::default_threads()
+            } else {
+                config.threads
+            }),
+            eco: AtomicBool::new(config.eco),
             listen: Mutex::new(String::new()),
             banned: Arc::new(AtomicU64::new(0)),
         });
@@ -333,6 +356,8 @@ fn autolock_loop(shared: Arc<Shared>) {
 }
 
 fn miner_loop(shared: Arc<Shared>) {
+    let mut cursor = 0u64;
+    let mut cursor_key = (canary_primitives::Hash::zero(), 0u64);
     while !shared.stop.load(Ordering::Relaxed) {
         if !shared.mining.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(50));
@@ -344,26 +369,45 @@ fn miner_loop(shared: Arc<Shared>) {
             continue;
         };
         let started = Instant::now();
-        let sealed = {
+        let template = {
             let chain = shared.chain.lock().unwrap();
             let txs = shared.mempool.lock().unwrap().candidates(&chain);
             let extra = shared.extra.fetch_add(1, Ordering::Relaxed);
-            canary_miner::seal(&chain, payout, txs, extra)
+            let time = canary_miner::stamp(&chain);
+            chain.template(payout, extra, time, txs)
         };
-        let elapsed = started.elapsed().as_millis() as u64;
-        match sealed {
-            Ok(block) => {
-                let tries = block.header.nonce.saturating_add(1);
-                note_mine(&shared, tries, elapsed, true);
-                if let Err(err) = shared.accept_block(block) {
-                    *shared.note.lock().unwrap() = format!("accept {err}");
-                }
-                std::thread::sleep(Duration::from_millis(250));
-            }
+        let template = match template {
+            Ok(block) => block,
             Err(err) => {
-                note_mine(&shared, 64, elapsed, false);
-                *shared.note.lock().unwrap() = format!("seal {err}");
-                std::thread::sleep(Duration::from_millis(1));
+                *shared.note.lock().unwrap() = format!("template {err}");
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+        };
+        let key = (template.header.prev, template.header.time);
+        if key != cursor_key {
+            cursor = 0;
+            cursor_key = key;
+        }
+        let threads = shared.threads.load(Ordering::Relaxed).max(1);
+        let eco = shared.eco.load(Ordering::Relaxed);
+        let batch = 64u64.saturating_mul(threads as u64);
+        let found = canary_miner::search(
+            &template,
+            threads,
+            eco,
+            cursor,
+            batch,
+            &shared.stop,
+            &shared.mining,
+        );
+        cursor = cursor.saturating_add(found.nonces);
+        let elapsed = started.elapsed().as_millis() as u64;
+        note_mine(&shared, found.attempts, found.tickets, elapsed, found.block.is_some());
+        if let Some(block) = found.block {
+            cursor = 0;
+            if let Err(err) = shared.accept_block(block) {
+                *shared.note.lock().unwrap() = format!("accept {err}");
             }
         }
     }
@@ -593,6 +637,17 @@ impl Shared {
         Ok(())
     }
 
+    fn set_miner_config(&self, threads: usize, eco: bool) -> usize {
+        let threads = if threads == 0 {
+            canary_miner::default_threads()
+        } else {
+            threads.clamp(1, 64)
+        };
+        self.threads.store(threads, Ordering::Relaxed);
+        self.eco.store(eco, Ordering::Relaxed);
+        threads
+    }
+
     fn set_autolock(&self, seconds: u64) -> u64 {
         let seconds = seconds.clamp(60, 86_400);
         self.autolock_secs.store(seconds, Ordering::Relaxed);
@@ -604,9 +659,10 @@ impl Shared {
     }
 }
 
-fn note_mine(shared: &Shared, tries: u64, elapsed_ms: u64, found: bool) {
+fn note_mine(shared: &Shared, tries: u64, tickets: u64, elapsed_ms: u64, found: bool) {
     let mut stats = shared.miner_stats.lock().unwrap();
     stats.attempts = stats.attempts.saturating_add(tries);
+    stats.tickets = stats.tickets.saturating_add(tickets);
     stats.mining_ms = stats.mining_ms.saturating_add(elapsed_ms);
     if found {
         stats.blocks = stats.blocks.saturating_add(1);
@@ -680,6 +736,8 @@ pub fn run_devnet() -> Result<String, String> {
         rpc_password: None,
         seeds: Vec::new(),
         listen_public: false,
+        threads: 0,
+        eco: false,
     };
     let a = Node::start(mk("a"))?;
     let b = Node::start(mk("b"))?;
@@ -762,8 +820,8 @@ pub fn run_devnet() -> Result<String, String> {
     Ok(report)
 }
 
-/// Two testnet nodes, launch dimension and lottery. Reports wall-clock gaps
-/// for the first two blocks. The first block uses [`canary_consensus::LAUNCH_LOTTERY_ODDS`].
+/// Two testnet nodes mine with the default thread count. Reports the wall-clock
+/// mark of each of the first ten blocks. The lottery is set for one machine.
 pub fn run_testnet_sample() -> Result<String, String> {
     let root = std::env::temp_dir().join(format!("canary-testnet-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -777,6 +835,8 @@ pub fn run_testnet_sample() -> Result<String, String> {
         rpc_password: None,
         seeds: Vec::new(),
         listen_public: false,
+        threads: 0,
+        eco: false,
     };
     let a = Node::start(mk("a"))?;
     let b = Node::start(mk("b"))?;
@@ -785,11 +845,13 @@ pub fn run_testnet_sample() -> Result<String, String> {
         a.peer_count() >= 1 && b.peer_count() >= 1
     })?;
     a.create_wallet("testnet-password")?;
+    b.create_wallet("testnet-password")?;
     let started = Instant::now();
     a.set_mining(true)?;
+    b.set_mining(true)?;
     let mut marks = Vec::new();
     let mut seen = 0u64;
-    while started.elapsed() < Duration::from_secs(8 * 60) && marks.len() < 2 {
+    while started.elapsed() < Duration::from_secs(45 * 60) && marks.len() < 10 {
         let height = a.height();
         if height > seen {
             marks.push(started.elapsed().as_millis() as u64);
@@ -798,31 +860,40 @@ pub fn run_testnet_sample() -> Result<String, String> {
         std::thread::sleep(Duration::from_millis(200));
     }
     a.set_mining(false)?;
-    let target = a.height();
-    let _ = wait_until("testnet peer height", || b.height() >= target);
-    let stats = a.shared.miner_stats.lock().unwrap();
-    let per = if stats.mining_ms == 0 {
+    b.set_mining(false)?;
+    let target = a.height().max(b.height());
+    let _ = wait_until("testnet peer height", || {
+        a.height() >= target && b.height() >= target
+    });
+    let stats_a = a.shared.miner_stats.lock().unwrap();
+    let stats_b = b.shared.miner_stats.lock().unwrap();
+    let wall = stats_a.mining_ms.max(stats_b.mining_ms);
+    let tickets = stats_a.tickets.saturating_add(stats_b.tickets);
+    let per = if wall == 0 {
         0.0
     } else {
-        stats.attempts as f64 / (stats.mining_ms as f64 / 1000.0)
+        tickets as f64 / (wall as f64 / 1000.0)
     };
     let report = format!(
-        "testnet sample: height {} peer {} gaps_ms {:?} attempts {} mining_ms {} tickets_per_s {:.2} blocks_found {} dimension {} odds {}",
+        "testnet sample: height {} peer {} gaps_ms {:?} attempts {} tickets {} mining_ms {} tickets_per_s {:.2} blocks_found {} threads {} dimension {} odds {}",
         a.height(),
         b.height(),
         marks,
-        stats.attempts,
-        stats.mining_ms,
+        stats_a.attempts.saturating_add(stats_b.attempts),
+        tickets,
+        wall,
         per,
-        stats.blocks,
+        stats_a.blocks.saturating_add(stats_b.blocks),
+        a.shared.threads.load(Ordering::Relaxed),
         params.initial_dimension,
         canary_consensus::LAUNCH_LOTTERY_ODDS
     );
-    drop(stats);
+    drop(stats_a);
+    drop(stats_b);
     drop(a);
     drop(b);
     let _ = std::fs::remove_dir_all(&root);
-    if marks.len() < 2 {
+    if marks.len() < 10 {
         return Err(report);
     }
     Ok(report)
@@ -873,6 +944,8 @@ mod tests {
             rpc_password: None,
             seeds: Vec::new(),
             listen_public: false,
+            threads: 0,
+            eco: false,
         });
         match started {
             Err(err) => assert!(err.contains("not launchable"), "{err}"),

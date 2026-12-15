@@ -15,6 +15,21 @@ jobs:
       - name: Test the node, wallet, and consensus
         run: cargo test --workspace --exclude canary-desktop -- --test-threads=2
 
+  # Configured so the integer proof-of-work vectors run on Linux, Apple silicon,
+  # and Windows. This job is not executed from the private draft branch.
+  golden:
+    name: golden vectors
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-14, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Integer lattice search
+        run: cargo test -p canary-pow --lib -- --test-threads=1
+
   macos-arm64:
     runs-on: macos-14
     steps:

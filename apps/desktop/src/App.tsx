@@ -10,6 +10,7 @@ type Canary = {
   active_scheme: string;
   migration_deadline: number | null;
   next_scheme: string | null;
+  honeypot_tripped?: boolean;
 };
 type Row = {
   txid: string;
@@ -38,7 +39,9 @@ type MineInfo = {
   mining: boolean;
   height: number;
   threads: number;
+  eco: boolean;
   attempts: number;
+  tickets: number;
   blocks_found: number;
   tickets_per_second: number;
   last_interval_seconds: number | null;
@@ -81,16 +84,24 @@ function loadBook(): BookEntry[] {
   }
 }
 
-function gaugeCopy(status: string, solved: number, scheme: string, deadline: number | null): string {
+function gaugeCopy(
+  status: string,
+  solved: number,
+  scheme: string,
+  deadline: number | null,
+  honeypot: boolean,
+): string {
+  const window = deadline === null ? "" : ` through height ${deadline}`;
+  if (honeypot && status === "red") {
+    return `The published ${scheme} honeypot was spent. New spends signed by ${scheme} are refused. Coins on that key move with the SPHINCS+ backup during the window${window}. After the window the key is retired.`;
+  }
   if (status === "red") {
-    return `Solved lattice dimension ${solved} has reached the published SVP-record band for ${scheme}. A migration window is open${
-      deadline === null ? "" : ` through height ${deadline}`
-    }. After that height the current key stops, and the backup key can spend. Move the coins before the window ends.`;
+    return `Solved lattice dimension ${solved} has reached the published SVP-record band for ${scheme}. A migration window is open${window}. After that height the current key stops, and the backup key can spend. Move the coins before the window ends.`;
   }
   if (status === "amber") {
-    return `Solved lattice dimension ${solved} is in the warning band under the published record, compared with ${scheme}. You can move to the next key. Spending on the current key still works.`;
+    return `Solved lattice dimension ${solved} is in the warning band under the published record, compared with ${scheme}. You can move to the next key. Spending on the current key still works. The bounty output is a published ${scheme} honeypot: a valid spend of it turns the scheme red.`;
   }
-  return `Solved lattice dimension ${solved} is still small next to ${scheme}. The gauge is green. Spending stays on the current key. The backup key cannot spend while the gauge is green.`;
+  return `Solved lattice dimension ${solved} is still small next to ${scheme}. The gauge is green. Spending stays on the current key. The backup key cannot spend while the gauge is green. The bounty output is a published ${scheme} honeypot. A valid spend of it turns this scheme red from the next block.`;
 }
 
 export default function App() {
@@ -118,6 +129,8 @@ export default function App() {
   const [amount, setAmount] = useState("");
   const [preview, setPreview] = useState<Preview | null>(null);
   const [mine, setMine] = useState<MineInfo | null>(null);
+  const mineGen = useRef(0);
+  const mineCfg = useRef({ threads: 1, eco: false });
   const [net, setNet] = useState<NetInfo | null>(null);
   const [book, setBook] = useState<BookEntry[]>(loadBook);
   const [label, setLabel] = useState("");
@@ -168,7 +181,12 @@ export default function App() {
     const gauge = await rpc<Canary>("getcanarystatus");
     setCanary(gauge);
     if (screenRef.current === "mining") {
-      setMine(await rpc<MineInfo>("getmininginfo"));
+      const gen = mineGen.current;
+      const info = await rpc<MineInfo>("getmininginfo");
+      if (gen === mineGen.current) {
+        mineCfg.current = { threads: info.threads || 1, eco: info.eco };
+        setMine(info);
+      }
     }
     if (screenRef.current === "network") {
       setNet(await rpc<NetInfo>("getnetworkinfo"));
@@ -396,7 +414,10 @@ export default function App() {
     try {
       if (!addressRef.current) await deriveAddress();
       await rpc("setmining", [next]);
+      const gen = mineGen.current;
       const info = await rpc<MineInfo>("getmininginfo");
+      if (gen !== mineGen.current) return;
+      mineCfg.current = { threads: info.threads || 1, eco: info.eco };
       setMine(info);
     } catch (err) {
       setError(err instanceof Error ? err.message : "mining");
@@ -404,7 +425,27 @@ export default function App() {
   }
 
   async function loadMine() {
-    setMine(await rpc<MineInfo>("getmininginfo"));
+    const gen = mineGen.current;
+    const info = await rpc<MineInfo>("getmininginfo");
+    if (gen !== mineGen.current) return;
+    mineCfg.current = { threads: info.threads || 1, eco: info.eco };
+    setMine(info);
+  }
+
+  async function applyMiner(threads: number, eco: boolean) {
+    mineCfg.current = { threads, eco };
+    const gen = ++mineGen.current;
+    setMine((prev) => (prev ? { ...prev, threads, eco } : prev));
+    try {
+      await rpc("setminerconfig", [threads, eco]);
+      const info = await rpc<MineInfo>("getmininginfo");
+      if (gen !== mineGen.current) return;
+      mineCfg.current = { threads: info.threads || 1, eco: info.eco };
+      setMine(info);
+    } catch (err) {
+      if (gen !== mineGen.current) return;
+      setError(err instanceof Error ? err.message : "miner config");
+    }
   }
 
   async function loadNet() {
@@ -624,9 +665,9 @@ export default function App() {
           </div>
           <nav>
             <Nav label="Activity" hint={rows[0] ? rows[0].category : "No payments yet"} onClick={() => go("activity")} />
-            <Nav label="Mining" hint="One thread" onClick={() => { go("mining"); void loadMine(); }} />
+            <Nav label="Mining" hint="Threads and rate" onClick={() => { go("mining"); void loadMine(); }} />
             <Nav label="Network" hint="Peers and height" onClick={() => { go("network"); void loadNet(); }} />
-            <Nav label="Security" hint={gaugeCopy(status, canary?.max_solved_dimension ?? 0, canary?.active_scheme ?? "falcon-512", canary?.migration_deadline ?? null).slice(0, 42) + "…"} onClick={() => go("security")} />
+            <Nav label="Security" hint={gaugeCopy(status, canary?.max_solved_dimension ?? 0, canary?.active_scheme ?? "falcon-512", canary?.migration_deadline ?? null, canary?.honeypot_tripped ?? false).slice(0, 42) + "…"} onClick={() => go("security")} />
             <Nav label="Address book" hint={`${book.length} saved`} onClick={() => go("book")} />
             <Nav label="Settings" hint="Lock, theme, units" onClick={() => go("settings")} />
           </nav>
@@ -741,9 +782,34 @@ export default function App() {
 
       {screen === "mining" && (
         <section className="panel stack">
-          <p>Threads: {mine?.threads ?? 1}. This build mines on one thread.</p>
-          <p>Tickets tried: {mine?.attempts ?? 0}</p>
-          <p>Tickets per second: {mine ? mine.tickets_per_second.toFixed(2) : "…"}</p>
+          <p>Threads: {mine?.threads ?? 1}. Nonces are split across those threads. Each thread runs at low priority.</p>
+          <label className="stack">
+            Threads
+            <input
+              className="field"
+              type="number"
+              min={1}
+              max={64}
+              value={mine?.threads ?? 1}
+              onChange={(event) => {
+                const threads = Number(event.target.value);
+                if (!Number.isFinite(threads) || threads < 1 || threads > 64) return;
+                void applyMiner(threads, mineCfg.current.eco);
+              }}
+            />
+          </label>
+          <label className="row">
+            <input
+              type="checkbox"
+              checked={mine?.eco ?? false}
+              onChange={(event) => {
+                void applyMiner(mineCfg.current.threads, event.target.checked);
+              }}
+            />
+            Eco mode, about a quarter of one core
+          </label>
+          <p>Nonces tried: {mine?.attempts ?? 0}. Successful tickets: {mine?.tickets ?? 0}.</p>
+          <p>Tickets per second: {mine ? mine.tickets_per_second.toFixed(2) : "…"} (successful vectors, wall clock)</p>
           <p>Blocks found this session: {mine?.blocks_found ?? 0}</p>
           <p className="muted">
             {mine?.last_interval_ms != null
@@ -775,7 +841,8 @@ export default function App() {
         <section className="stack">
           <div className="panel stack">
             <p className="capitalize">{status}</p>
-            <p>{gaugeCopy(status, canary?.max_solved_dimension ?? 0, canary?.active_scheme ?? "falcon-512", canary?.migration_deadline ?? null)}</p>
+            <p>{gaugeCopy(status, canary?.max_solved_dimension ?? 0, canary?.active_scheme ?? "falcon-512", canary?.migration_deadline ?? null, canary?.honeypot_tripped ?? false)}</p>
+            <p className="muted">Each block’s bounty is a honeypot for the active scheme. Its public key is published and has no known private key. A valid spend turns that scheme red and opens the backup window. The mempool then refuses further spends of the tripped scheme.</p>
             {canary?.next_scheme && <p className="muted">Next key: {canary.next_scheme}.</p>}
           </div>
           {migrateStep === 0 && (

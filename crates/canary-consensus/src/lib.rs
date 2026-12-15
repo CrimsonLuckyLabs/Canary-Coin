@@ -23,6 +23,6 @@ pub use rules::{
 mod tests;
 
 pub use types::{
-    is_coinbase, merkle_root, sighash, sigop_count, witness_commitment, Block, Header, OutPoint,
-    Script, TreasuryKind, Tx, TxIn, TxOut, Witness, MAX_SIGOPS,
+    is_coinbase, merkle_root, sighash, sigop_count, utxo_commitment, witness_commitment, Block,
+    Header, OutPoint, Script, SealAttempt, TreasuryKind, Tx, TxIn, TxOut, Witness, MAX_SIGOPS,
 };

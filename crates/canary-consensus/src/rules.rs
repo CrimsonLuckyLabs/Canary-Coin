@@ -54,15 +54,15 @@ pub const MAINNET_HEADLINE: &str = "CANARY-GENESIS-HEADLINE-PLACEHOLDER";
 
 /// Lottery odds for the dimension-16 launch point.
 ///
-/// Measured on this repository's release build, one thread, Linux x86_64,
-/// 2026-12-15: `find_vector` at dimension 16, q = 1_000_003, f = 1600 hit
-/// 8 of 8 seeds in 756.9 ms (94.6 ms per ticket). 1_270 tickets is about
-/// 120 seconds on that CPU. A different machine will not match this number.
-/// The per-block retarget walks the lottery toward the 2-minute spacing,
-/// clamped at 4× per block. Dimension 32 was also solved (2 of 2) but each
-/// ticket took about 7.6 seconds, which is too slow for a 2-minute target
-/// with a single CPU miner, so the launch dimension is 16.
-pub const LAUNCH_LOTTERY_ODDS: u64 = 1_270;
+/// Measured on this repository's release build, Linux x86_64, 4 physical
+/// cores, 2026-12-15, integer LLL, q = 1_000_003, f = 1600. One thread:
+/// 8 of 8 seeds in 1,046 ms (7.65 tickets/s). Three threads, the default
+/// (physical cores minus one): 24 of 24 seeds in 1,032 ms (23.26 tickets/s).
+/// 2_791 tickets is about 120 seconds on that one machine with eco mode off.
+/// A network of k such machines expects about 120/k seconds until the
+/// retarget, which clamps at 4× per block. A different CPU will not match
+/// this number. Dimension 32 is not the launch dimension.
+pub const LAUNCH_LOTTERY_ODDS: u64 = 2_791;
 
 /// Amber when solved/scheme_dim >= 180/512.
 /// Red when solved/scheme_dim >= 210/512.
@@ -99,6 +99,11 @@ pub struct CanaryState {
     /// is open. The block at this height still validates under the previous
     /// state; the scheme is disabled after that block is applied.
     pub migration_deadline: Option<u64>,
+    /// Set when a block spends that scheme's honeypot. Applied at the end of
+    /// the block, so the next block is the first one that treats the scheme as
+    /// red because of the trip. Primary spends of a tripped scheme are refused
+    /// even while the migration window is still open.
+    pub tripped: [bool; 4],
 }
 
 impl CanaryState {
@@ -108,10 +113,14 @@ impl CanaryState {
             active: SchemeId::Falcon512,
             disabled: [false; 4],
             migration_deadline: None,
+            tripped: [false; 4],
         }
     }
 
     pub fn status(&self, params: &NetworkParams) -> CanaryStatus {
+        if self.tripped[self.active as u8 as usize] {
+            return CanaryStatus::Red;
+        }
         canary_status(self.max_solved, self.active, params)
     }
 }
@@ -169,6 +178,9 @@ pub struct NetworkParams {
     pub wall_clock: bool,
     /// Height and expected header hash. Empty until a public chain exists.
     pub checkpoints: Vec<(u64, Hash)>,
+    /// Test-only replacement for a honeypot public key. Production networks
+    /// leave every entry empty. A node refuses to start if any entry is set.
+    pub honeypot_override: [Option<Vec<u8>>; 4],
 }
 
 impl NetworkParams {
@@ -274,7 +286,15 @@ impl NetworkParams {
             headline: DEVNET_HEADLINE.to_string(),
             wall_clock: false,
             checkpoints: Vec::new(),
+            honeypot_override: [None, None, None, None],
         }
+    }
+
+    /// Published honeypot public key for `scheme`. The override is test-only.
+    pub fn honeypot_key(&self, scheme: SchemeId) -> Vec<u8> {
+        self.honeypot_override[scheme as u8 as usize]
+            .clone()
+            .unwrap_or_else(|| canary_crypto::honeypot_public(scheme))
     }
 
     pub fn subsidy(&self, height: u64) -> u64 {
@@ -302,6 +322,14 @@ impl NetworkParams {
         };
         let merkle = crate::types::merkle_root(&[tx.txid()]);
         let witness_root = crate::types::witness_commitment(std::slice::from_ref(&tx));
+        let utxo_root = crate::types::utxo_commitment(&[(
+            tx.txid(),
+            0,
+            tx.outputs[0].value,
+            &tx.outputs[0].script,
+            0,
+            true,
+        )]);
         Block {
             header: Header {
                 version: 1,
@@ -316,6 +344,7 @@ impl NetworkParams {
                 nonce: 0,
                 aux: Hash::zero(),
                 witness_root,
+                utxo_root,
                 vector: Vec::new(),
             },
             txs: vec![tx],
@@ -386,8 +415,14 @@ pub fn advance_canary(
     block_height: u64,
     dimension: u16,
     params: &NetworkParams,
+    tripped: [bool; 4],
 ) -> CanaryState {
     let mut s = before.clone();
+    for i in 0..4 {
+        if tripped[i] {
+            s.tripped[i] = true;
+        }
+    }
     if block_height > 0 {
         s.max_solved = s.max_solved.max(dimension);
     }

@@ -22,6 +22,8 @@ fn ensure_node(state: State<AppNode>, app: tauri::AppHandle) -> Result<String, S
             rpc_password: None,
             seeds: Vec::new(),
             listen_public: false,
+            threads: 0,
+            eco: false,
         })?;
         *slot = Some(node);
     }

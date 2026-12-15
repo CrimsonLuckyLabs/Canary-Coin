@@ -65,7 +65,7 @@ cargo test --workspace --exclude canary-desktop
 - The main subsidy starts at 10 CANARY (1,000,000,000 feathers) and halves every 1,050,000 blocks by an integer right shift, down to zero. The exact sum is 2,099,999,986,350,000 feathers, which is 20,999,999.8635 CANARY. That is 13,650,000 feathers (0.1365 CANARY) under 21,000,000.
 - A separate tail of 0.3 CANARY (30,000,000 feathers) is added on top of the main subsidy at every height, including after the main subsidy is zero. The tail is not a floor and it is not capped.
 - From height 1, the combined subsidy (main plus tail) splits 85% / 10% / 5% (miner / bounty pool / canary ladder). Fees go to the miner only. Height 0 burns the combined subsidy in a `Null` output.
-- The bounty and ladder outputs cannot be spent in v0.1.
+- The bounty output is a published honeypot for the active scheme. A valid spend turns that scheme red from the next block. The ladder output cannot be spent.
 
 ## Honesty
 

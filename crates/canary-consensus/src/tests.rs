@@ -4,9 +4,9 @@ use canary_primitives::{Hash, SchemeId, FEATHERS_PER_CANARY};
 
 /// Filled in after the first deterministic run. A change here means the
 /// devnet genesis commitment moved.
-const DEVNET_GENESIS: &str = "86f65a8aefe395aba857743e6cc500f331cdf130d17c24624e23538b5023628a";
-const TESTNET_GENESIS: &str = "d6a49f42ead0d881cf4ec60ae498a52318802c4beb98a30633c8f2fff854d3e4";
-const MAINNET_GENESIS: &str = "5d74532b52463d993ac57de5233925a597f16baa4e6aa35a9758d4cd3014e652";
+const DEVNET_GENESIS: &str = "1b56401bccda561d3db854fc1334d229606b1ceeeeb4f697869e9aaed8b1aea1";
+const TESTNET_GENESIS: &str = "3274bcdb7bcb6efd0248fa9b6e25d65a2d8c854b272e3b69525e1bcfa975b087";
+const MAINNET_GENESIS: &str = "e2429f468cbf4720254dfc946e9ce6f10af735555ab0f337b2d7e1a68803a15d";
 
 fn keys_at(master: &[u8; 64], scheme: SchemeId, index: u32) -> canary_crypto::Keypair {
     let seed = subseed(master, scheme, index);
@@ -294,6 +294,7 @@ fn empty_header() -> Header {
         nonce: 0,
         aux: Hash::zero(),
         witness_root: Hash::zero(),
+        utxo_root: Hash::zero(),
         vector: Vec::new(),
     }
 }
@@ -362,10 +363,17 @@ fn payment_confirms_and_a_heavier_fork_replaces_it() {
     replay
         .consider_stored(b1_saved.clone(), b1_saved.header.time)
         .unwrap();
-    replay
-        .consider_stored(stripped.clone(), stripped.header.time)
+    assert!(
+        replay
+            .consider_stored(stripped.clone(), stripped.header.time)
+            .is_err(),
+        "a body with its witnesses removed no longer replays"
+    );
+    let mut full = Chain::open(NetworkParams::devnet());
+    full.consider_stored(b1_saved.clone(), b1_saved.header.time)
         .unwrap();
-    assert_eq!(replay.balance(&alice.script()), entry.value);
+    full.consider_stored(b2.clone(), b2.header.time).unwrap();
+    assert_eq!(full.balance(&alice.script()), entry.value);
     let mut reject = Chain::open(NetworkParams::devnet());
     let b1_time = b1_saved.header.time;
     reject.consider(b1_saved, b1_time).unwrap();
@@ -557,4 +565,124 @@ fn null_genesis_output_cannot_be_spent() {
         chain.mine(wallet.script(), 0, time, vec![tx], 8)
     };
     assert_eq!(block, Err(Error::Witness));
+}
+
+#[test]
+fn honeypot_spend_turns_falcon_red_and_opens_the_backup() {
+    let wallet = Wallet::new(6);
+    let seed = subseed(
+        &mnemonic_from_phrase(TEST_PHRASE).unwrap().to_seed(""),
+        SchemeId::Falcon512,
+        90,
+    );
+    let honeypot = keygen(SchemeId::Falcon512, &seed).unwrap();
+    let mut params = NetworkParams::devnet();
+    params.honeypot_override[SchemeId::Falcon512 as u8 as usize] = Some(honeypot.public.clone());
+    let mut chain = Chain::open(params);
+    let b1 = mine_to(&chain, wallet.script(), 0, vec![]);
+    apply(&mut chain, b1);
+    let pot_script = Script::Honeypot {
+        scheme: SchemeId::Falcon512,
+    };
+    let (pot_prev, pot_entry) = chain.unspent(&pot_script)[0].clone();
+    let spend = pay(
+        &chain,
+        &honeypot,
+        pot_prev,
+        &pot_entry,
+        vec![TxOut {
+            value: pot_entry.value,
+            script: wallet.script(),
+        }],
+        false,
+    );
+    let b2 = mine_to(&chain, wallet.script(), 1, vec![spend]);
+    apply(&mut chain, b2);
+    assert!(chain.canary().tripped[SchemeId::Falcon512 as u8 as usize]);
+    assert_eq!(chain.canary().status(chain.params()), CanaryStatus::Red);
+    assert_eq!(
+        chain.canary().migration_deadline,
+        Some(2 + chain.params().migration_window)
+    );
+
+    let (prev, entry) = chain
+        .unspent(&wallet.script())
+        .into_iter()
+        .find(|(_, e)| !e.coinbase || e.height == 1)
+        .unwrap();
+    let rejected = pay(
+        &chain,
+        &wallet.falcon,
+        prev.clone(),
+        &entry,
+        vec![TxOut {
+            value: entry.value,
+            script: wallet.script(),
+        }],
+        false,
+    );
+    assert_eq!(
+        chain.mine(wallet.script(), 2, stamp(&chain), vec![rejected], 8),
+        Err(Error::Witness)
+    );
+    let emergency = pay(
+        &chain,
+        &wallet.backup,
+        prev,
+        &entry,
+        vec![TxOut {
+            value: entry.value,
+            script: wallet.script(),
+        }],
+        true,
+    );
+    let block = mine_to(&chain, wallet.script(), 3, vec![emergency]);
+    apply(&mut chain, block);
+    assert!(chain.balance(&wallet.script()) >= entry.value);
+}
+
+#[test]
+fn consensus_sources_have_no_floating_point_tokens() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for entry in std::fs::read_dir(&root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let stripped = strip_comments(&text);
+        for bits in [32, 64] {
+            let token = format!("f{bits}");
+            assert!(
+                !stripped.contains(&token),
+                "{} contains {token}",
+                path.display()
+            );
+        }
+    }
+}
+
+fn strip_comments(src: &str) -> String {
+    let mut out = String::new();
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
 }

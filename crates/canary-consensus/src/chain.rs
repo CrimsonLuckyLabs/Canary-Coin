@@ -10,8 +10,8 @@ use crate::rules::{
     NetworkParams,
 };
 use crate::types::{
-    is_coinbase, merkle_root, sighash, sigop_count, witness_commitment, Block, Header, OutPoint,
-    Script, TreasuryKind, Tx, TxIn, TxOut, Witness, MAX_SIGOPS,
+    is_coinbase, merkle_root, sighash, sigop_count, utxo_commitment, witness_commitment, Block,
+    Header, OutPoint, Script, TreasuryKind, Tx, TxIn, TxOut, Witness, MAX_SIGOPS,
 };
 use canary_pow::verify;
 use canary_primitives::{Hash, SchemeId};
@@ -36,6 +36,7 @@ struct Delta {
     fee: u64,
     spent: Vec<(OutPoint, UtxoEntry)>,
     inserted: Vec<(OutPoint, UtxoEntry)>,
+    tripped: [bool; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,21 +205,54 @@ impl Chain {
         txs: Vec<Tx>,
         max_nonces: u64,
     ) -> Result<Block, Error> {
+        let mut block = self.assemble(parent, payout, extra, time, txs)?;
+        if !block.header.try_seal(max_nonces) {
+            return Err(Error::NoProof);
+        }
+        Ok(block)
+    }
+
+    /// Header and body for the next block, with the UTXO commitment set and
+    /// the proof left empty. Workers search nonces on copies of the header.
+    pub fn template(
+        &self,
+        payout: Script,
+        extra: u64,
+        time: u64,
+        txs: Vec<Tx>,
+    ) -> Result<Block, Error> {
+        self.assemble(&self.tip, payout, extra, time, txs)
+    }
+
+    fn assemble(
+        &self,
+        parent: &Hash,
+        payout: Script,
+        extra: u64,
+        time: u64,
+        txs: Vec<Tx>,
+    ) -> Result<Block, Error> {
         if !matches!(payout, Script::PayToKey { .. } | Script::Vault { .. }) {
             return Err(Error::Coinbase);
         }
         let ancestors = self.ancestors_through(parent)?;
         let work = required_work(&self.params, &ancestors)?;
         let height = self.block_height(parent)? + 1;
-        let fee = if txs.is_empty() {
-            0
+        let mut delta = if txs.is_empty() {
+            Delta {
+                fee: 0,
+                spent: Vec::new(),
+                inserted: Vec::new(),
+                tripped: [false; 4],
+            }
         } else if *parent != self.tip {
             return Err(Error::Message(
                 "fork templates that include transactions are not built yet",
             ));
         } else {
-            self.simulate(&txs, height, true)?.fee
+            self.simulate(&txs, height, true)?
         };
+        let fee = delta.fee;
         let (winner, bounty, ladder) = split_subsidy(self.params.subsidy(height));
         let coinbase = Tx {
             version: 1,
@@ -230,8 +264,8 @@ impl Chain {
                 },
                 TxOut {
                     value: bounty,
-                    script: Script::Treasury {
-                        kind: TreasuryKind::Bounty,
+                    script: Script::Honeypot {
+                        scheme: self.canary.active,
                     },
                 },
                 TxOut {
@@ -244,11 +278,28 @@ impl Chain {
             lock_time: 0,
             extra,
         };
+        let txid = coinbase.txid();
         let mut all = Vec::with_capacity(1 + txs.len());
         all.push(coinbase);
         all.extend(txs);
+        for (vout, out) in all[0].outputs.iter().enumerate() {
+            delta.inserted.push((
+                OutPoint {
+                    txid,
+                    vout: vout as u32,
+                },
+                UtxoEntry {
+                    value: out.value,
+                    script: out.script.clone(),
+                    height,
+                    coinbase: true,
+                },
+            ));
+        }
+        let base = self.utxo_at(parent)?;
+        let root = Self::commitment_of(&base, &delta);
         let txids: Vec<Hash> = all.iter().map(Tx::txid).collect();
-        let mut header = Header {
+        let header = Header {
             version: 1,
             network_id: self.params.network_id,
             prev: *parent,
@@ -261,11 +312,9 @@ impl Chain {
             nonce: 0,
             aux: Hash::zero(),
             witness_root: witness_commitment(&all),
+            utxo_root: root,
             vector: Vec::new(),
         };
-        if !header.try_seal(max_nonces) {
-            return Err(Error::NoProof);
-        }
         Ok(Block { header, txs: all })
     }
 
@@ -273,16 +322,11 @@ impl Chain {
         self.consider_inner(block, now, true)
     }
 
-    /// Replay a block this node previously stored. If the witnesses were
-    /// pruned, signature checks are skipped. A database that is not this
-    /// node's own is not authenticated. See docs/SECURITY.md.
+    /// Replay a stored block. Witnesses stay in the body, and the witness
+    /// commitment is checked the same way as a live block. A rewritten
+    /// database still needs its own proof-of-work to be a different chain.
     pub fn consider_stored(&mut self, block: Block, now: u64) -> Result<Apply, Error> {
-        let pruned = block.txs.iter().skip(1).all(|tx| {
-            tx.inputs
-                .iter()
-                .all(|input| matches!(input.witness, Witness::Empty))
-        });
-        self.consider_inner(block, now, !pruned)
+        self.consider_inner(block, now, true)
     }
 
     fn consider_inner(&mut self, block: Block, now: u64, check_sigs: bool) -> Result<Apply, Error> {
@@ -432,6 +476,9 @@ impl Chain {
         self.precheck(&block, &ancestors, now, check_sigs)?;
         let height = self.height + 1;
         let delta = self.assess(&block, height, check_sigs)?;
+        if block.header.utxo_root != Self::commitment_of(&self.utxo, &delta) {
+            return Err(Error::Message("utxo commitment"));
+        }
         self.commit(block, height, delta);
         Ok(())
     }
@@ -468,7 +515,13 @@ impl Chain {
             .cloned()
             .unwrap_or(BigUint::from(0u32));
         let canary_before = self.canary.clone();
-        self.canary = advance_canary(&canary_before, height, block.header.dimension, &self.params);
+        self.canary = advance_canary(
+            &canary_before,
+            height,
+            block.header.dimension,
+            &self.params,
+            delta.tripped,
+        );
         for (op, _) in &delta.spent {
             self.remove_utxo(op);
         }
@@ -500,7 +553,7 @@ impl Chain {
         block: &Block,
         ancestors: &[Header],
         now: u64,
-        check_sigs: bool,
+        _check_sigs: bool,
     ) -> Result<(), Error> {
         let header = &block.header;
         if header.version != 1 || header.network_id != self.params.network_id {
@@ -535,17 +588,8 @@ impl Chain {
                 }
             }
         }
-        let committed = witness_commitment(&block.txs);
-        if header.witness_root != committed {
-            let pruned = !check_sigs
-                && block.txs.iter().skip(1).all(|tx| {
-                    tx.inputs
-                        .iter()
-                        .all(|input| matches!(input.witness, Witness::Empty))
-                });
-            if !pruned {
-                return Err(Error::Message("witness commitment"));
-            }
+        if header.witness_root != witness_commitment(&block.txs) {
+            return Err(Error::Message("witness commitment"));
         }
         let height = ancestors.len() as u64;
         if let Some((_, expect)) = self.params.checkpoints.iter().find(|(at, _)| *at == height) {
@@ -607,8 +651,8 @@ impl Chain {
             return Err(Error::Coinbase);
         }
         if cb.outputs[1].script
-            != (Script::Treasury {
-                kind: TreasuryKind::Bounty,
+            != (Script::Honeypot {
+                scheme: self.canary.active,
             })
             || cb.outputs[2].script
                 != (Script::Treasury {
@@ -640,6 +684,7 @@ impl Chain {
         let mut created: HashMap<OutPoint, UtxoEntry> = HashMap::new();
         let mut spent = Vec::new();
         let mut fee: u64 = 0;
+        let mut tripped = [false; 4];
         for tx in txs {
             if tx.version != 1 || is_coinbase(tx) || tx.extra != 0 {
                 return Err(Error::Tx);
@@ -678,6 +723,9 @@ impl Chain {
                         &self.canary,
                         &self.params,
                     )?;
+                    if let Script::Honeypot { scheme } = entry.script {
+                        tripped[scheme as u8 as usize] = true;
+                    }
                 }
                 input_sum = input_sum.checked_add(entry.value).ok_or(Error::Tx)?;
                 resolved.push((input.prev.clone(), entry));
@@ -726,8 +774,63 @@ impl Chain {
             fee,
             spent,
             inserted: created.into_iter().collect(),
+            tripped,
         })
     }
+
+    /// UTXO set after `parent`, by undoing canonical blocks back from the tip.
+    fn utxo_at(&self, parent: &Hash) -> Result<HashMap<OutPoint, UtxoEntry>, Error> {
+        if *parent == self.tip {
+            return Ok(self.utxo.clone());
+        }
+        let mut utxo = self.utxo.clone();
+        let mut hash = self.tip;
+        for _ in 0..10_000 {
+            if hash == *parent {
+                return Ok(utxo);
+            }
+            let Some(undo) = self.undo.get(&hash) else {
+                return Err(Error::BadParent);
+            };
+            for op in &undo.inserted {
+                utxo.remove(op);
+            }
+            for (op, entry) in &undo.spent {
+                utxo.insert(op.clone(), entry.clone());
+            }
+            hash = self.blocks.get(&hash).ok_or(Error::BadParent)?.header.prev;
+        }
+        Err(Error::Depth)
+    }
+
+    fn commitment_of(base: &HashMap<OutPoint, UtxoEntry>, delta: &Delta) -> Hash {
+    let spent: HashSet<&OutPoint> = delta.spent.iter().map(|(op, _)| op).collect();
+    let mut entries = Vec::new();
+    for (op, entry) in base {
+        if spent.contains(op) {
+            continue;
+        }
+        entries.push((
+            op.txid,
+            op.vout,
+            entry.value,
+            &entry.script,
+            entry.height,
+            entry.coinbase,
+        ));
+    }
+    for (op, entry) in &delta.inserted {
+        entries.push((
+            op.txid,
+            op.vout,
+            entry.value,
+            &entry.script,
+            entry.height,
+            entry.coinbase,
+        ));
+    }
+    utxo_commitment(&entries)
+}
 
     fn ancestors_through(&self, parent: &Hash) -> Result<Vec<Header>, Error> {
         let mut out = Vec::new();
@@ -815,7 +918,10 @@ fn check_witness(
                 signature,
             },
         ) => {
-            if got != scheme || canary.disabled[*scheme as u8 as usize] {
+            if got != scheme
+                || canary.disabled[*scheme as u8 as usize]
+                || canary.tripped[*scheme as u8 as usize]
+            {
                 return Err(Error::Witness);
             }
             if canary_crypto::pk_hash(*scheme, public) != *pk_hash {
@@ -833,7 +939,10 @@ fn check_witness(
             Witness::Emergency { public, signature },
         ) => {
             let allowed = status == CanaryStatus::Red || canary.disabled[*scheme as u8 as usize];
-            if !allowed || canary_crypto::backup_hash(public) != *backup_hash {
+            if !allowed
+                || canary.tripped[SchemeId::SlhDsaShake128s as u8 as usize]
+                || canary_crypto::backup_hash(public) != *backup_hash
+            {
                 return Err(Error::Witness);
             }
             canary_crypto::verify(SchemeId::SlhDsaShake128s, public, &sighash.0, signature)
@@ -847,10 +956,26 @@ fn check_witness(
                 signature,
             },
         ) => {
-            if *scheme != SchemeId::SlhDsaShake128s {
+            if *scheme != SchemeId::SlhDsaShake128s
+                || canary.tripped[SchemeId::SlhDsaShake128s as u8 as usize]
+            {
                 return Err(Error::Witness);
             }
             if canary_crypto::pk_hash(SchemeId::SlhDsaShake128s, public) != *pk_hash {
+                return Err(Error::Witness);
+            }
+            canary_crypto::verify(*scheme, public, &sighash.0, signature)
+                .map_err(|_| Error::Witness)
+        }
+        (
+            Script::Honeypot { scheme },
+            Witness::Standard {
+                scheme: got,
+                public,
+                signature,
+            },
+        ) => {
+            if got != scheme || public.as_slice() != params.honeypot_key(*scheme) {
                 return Err(Error::Witness);
             }
             canary_crypto::verify(*scheme, public, &sighash.0, signature)

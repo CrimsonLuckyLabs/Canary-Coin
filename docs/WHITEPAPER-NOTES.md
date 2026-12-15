@@ -18,9 +18,9 @@ Verification checks membership, the integer norm bound, and equality with the si
 
 with `TWO_PI_E_NUM = 17_079_468_445_347` and `TWO_PI_E_DEN = 1_000_000_000_000`. Overflow fails closed.
 
-The modulus is the prime `q = 1_000_003` at every dimension. Devnet pins dimension 8 and an easy lottery so the three-node test stays fast. Testnet and the mainnet draft pin dimension 16 and `f = 1600`. The launch lottery is 1 in 1,270, from a release measurement on this machine: 8 of 8 dimension-16 seeds in 756.9 ms. Dimension 32 solved as well and took about 7.6 seconds per ticket, so it is not the launch setting. See [SECURITY.md](SECURITY.md) for the SVP-record citations behind the gauge. BKZ-2 in this miner is an integer coefficient search, not fplll. fplll was skipped because it is LGPL.
+The modulus is the prime `q = 1_000_003` at every dimension. Devnet pins dimension 8 and an easy lottery so the three-node test stays fast. Testnet and the mainnet draft pin dimension 16 and `f = 1600`. The launch lottery is 1 in 2,791, from a release measurement on this 4-core machine: three threads found 24 of 24 dimension-16 vectors in 1,032 ms. One thread took 1,046 ms for 8 vectors. See [SECURITY.md](SECURITY.md) for the SVP-record citations behind the gauge. BKZ-2 in this miner is an integer coefficient search, not fplll. fplll was skipped because it is LGPL.
 
-`find_vector` is the only accepted vector, so one lattice is one ticket. Sign-normalization still rejects `-v`. The search uses floating-point LLL. Two libm builds may disagree. That risk is open.
+`find_vector` is the only accepted vector, so one lattice is one ticket. Sign-normalization still rejects `-v`. The search is integer fixed-point LLL (scale `1 << 20`) and integer BKZ-2. It does not use floating point. Golden vectors are in the proof-of-work tests. The multi-OS CI job that re-runs them is configured and has not been run from this draft.
 
 Ring and NTRU lattices are not used. A fixed lattice with a new CVP target per nonce is not used.
 
@@ -36,7 +36,7 @@ Each block moves the lottery target by the ratio of the observed header gap to t
 
 The tail is a separate stream of `30_000_000` feathers (0.3 CANARY) added at every height, including height 0 and including heights where the main subsidy is already zero. It is not a floor under the halved reward, and it is not included in the 20,999,999.8635 figure. The tail has no cap.
 
-Height 0 burns the combined subsidy (main plus tail, 10.3 CANARY) in a `Null` output. From height 1 the coinbase has three outputs that split that combined amount: miner (85% plus fees), bounty treasury (10%), ladder treasury (5%). Any remainder of the integer split goes to the miner. Treasury and `Null` outputs are unspendable in v0.1. Bounty distribution and ladder spend rules are not built.
+Height 0 burns the combined subsidy (main plus tail, 10.3 CANARY) in a `Null` output. From height 1 the coinbase has three outputs that split that combined amount: miner (85% plus fees), a honeypot for the active scheme (10%), and the ladder treasury (5%). Any remainder of the integer split goes to the miner. The ladder output and `Null` are unspendable. The honeypot public key is published and has no known private key: Falcon uses a uniform polynomial, not keygen, because keygen would reveal the secret. A valid spend trips that scheme at the end of the block. From the next block, spends signed by it are refused and the SPHINCS+ backup can spend for `migration_window` blocks. The same red state is also reached by the lattice-record rule, which still allows primary spends until the deadline. The mempool refuses primary spends once the scheme is tripped. A uniform Falcon `h` is not an NTRU public key, so a break that only hits keygen's distribution would not spend this output. SLH-DSA has no further rung: spending its honeypot stops SLH-DSA spends, including backups.
 
 Consensus accepts a zero fee. The mempool and the wallet require `relay_fee_feathers_per_byte` (1 on devnet) times the canonical encoding length. Fees are feathers, not a fraction of a CANARY in the protocol.
 

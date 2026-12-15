@@ -8,6 +8,7 @@ description = "Canary Fix A lattice proof-of-work: fresh q-ary lattice per nonce
 
 [dependencies]
 canary-primitives = { workspace = true }
+num-bigint = { workspace = true }
 sha3 = { workspace = true }
 
 [dev-dependencies]

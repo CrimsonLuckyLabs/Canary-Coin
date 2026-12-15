@@ -9,3 +9,6 @@ description = "Canary block assembler. Devnet stamps the next target slot so the
 [dependencies]
 canary-consensus = { workspace = true }
 canary-primitives = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

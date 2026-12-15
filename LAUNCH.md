@@ -30,14 +30,14 @@ RPC stays on 127.0.0.1. `Dockerfile` builds that process. It has not been deploy
 
 ## Testnet period
 
-Run testnet, not mainnet, until several machines have mined through the retarget and the block interval is actually near 2 minutes. The launch lottery (1 in 1,270 at dimension 16) was measured on one Linux release build: 94.6 ms per ticket, 8 of 8 seeds. Other CPUs will differ. The retarget clamps at 4× per block. Keep the testnet up long enough to see that, with real wall-clock timestamps, and to fill the first checkpoints into `NetworkParams::checkpoints` from hashes you have actually seen.
+Run testnet, not mainnet, until several machines have mined through the retarget and the block interval is actually near 2 minutes. The launch lottery (1 in 2,791 at dimension 16) was measured on one 4-core Linux release build with the default three miner threads: 23.26 successful tickets per second. One such machine expects about 120 seconds. Two expect about 60 until the retarget moves. Other CPUs will differ. The retarget clamps at 4× per block. Keep the testnet up long enough to see that, with real wall-clock timestamps, and to fill the first checkpoints into `NetworkParams::checkpoints` from hashes you have actually seen.
 
 Devnet (`dcanary1…`, ports 18420/18421, 8-second header grid) is for local tests. Testnet is `tcanary1…`, ports 18520/18521. Mainnet is `canary1…`, ports 18620/18621.
 
 ## External audit
 
-This tree has a self-review in [docs/SECURITY.md](docs/SECURITY.md). That is not an audit. Before mainnet, pay a reviewer who did not write this code to look at consensus, the floating-point canonical vector (it can disagree across libm and fork the chain), wallet encryption, and the p2p limits. Do not start mainnet on the strength of the tests in this repository.
+This tree has a self-review in [docs/SECURITY.md](docs/SECURITY.md). That is not an audit. Before mainnet, pay a reviewer who did not write this code to look at consensus, the integer canonical vector, the honeypot public-key construction, wallet encryption, and the p2p limits. Do not start mainnet on the strength of the tests in this repository.
 
 ## Still not built
 
-Multi-threaded mining, signed gossipsub peer scores, public checkpoints, STARK aggregation, spendable bounty and ladder outputs, and a block explorer. The reference miner is one thread.
+Signed gossipsub peer scores, public checkpoints, STARK aggregation, a spendable ladder output, and a block explorer. The miner runs on several threads. The bounty output is a honeypot, not a treasury that a foundation can spend.

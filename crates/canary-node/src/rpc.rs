@@ -211,6 +211,8 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
                 "active_scheme": state.active.to_string(),
                 "migration_deadline": state.migration_deadline,
                 "disabled": state.disabled,
+                "tripped": state.tripped,
+                "honeypot_tripped": state.tripped[state.active as u8 as usize],
                 "next_scheme": state.active.next().map(|scheme| scheme.to_string()),
             }))
         }
@@ -344,6 +346,11 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
             let on = p(0).as_bool().ok_or("bool")?;
             shared.set_mining(on)?;
             Ok(json!(on))
+        }
+        "setminerconfig" => {
+            let threads = p(0).as_u64().unwrap_or(0) as usize;
+            let eco = p(1).as_bool().unwrap_or(false);
+            Ok(json!(shared.set_miner_config(threads, eco)))
         }
         "previewsend" => preview_send(shared, &text(0)?),
         "setautolock" => {
@@ -525,14 +532,16 @@ fn mining_info(shared: &Shared) -> Result<Value, String> {
     let per_sec = if stats.mining_ms == 0 {
         0.0
     } else {
-        stats.attempts as f64 / (stats.mining_ms as f64 / 1000.0)
+        stats.tickets as f64 / (stats.mining_ms as f64 / 1000.0)
     };
     let eta = stats.last_interval_ms.map(|ms| ms / 1000);
     Ok(json!({
         "mining": shared.mining.load(Ordering::Relaxed),
         "height": shared.chain.lock().unwrap().height(),
-        "threads": 1,
+        "threads": shared.threads.load(Ordering::Relaxed),
+        "eco": shared.eco.load(Ordering::Relaxed),
         "attempts": stats.attempts,
+        "tickets": stats.tickets,
         "blocks_found": stats.blocks,
         "tickets_per_second": per_sec,
         "last_interval_seconds": eta,

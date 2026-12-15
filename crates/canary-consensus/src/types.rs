@@ -60,6 +60,11 @@ pub enum Script {
     /// Unspendable bytes. The genesis coinbase uses this for the launch headline.
     /// Other transactions must not create one.
     Note(Vec<u8>),
+    /// Bounty output for one ladder scheme. The only public key that spends it
+    /// is the published honeypot key. A valid spend trips that scheme.
+    Honeypot {
+        scheme: SchemeId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,9 +168,10 @@ pub struct Header {
     /// Reserved. Must be all zeros until a STARK aggregate is defined.
     pub aux: Hash,
     /// SHA3-256 of every witness, in order. Included in the block hash.
-    /// A pruned body may carry empty witnesses; the stored header still has
-    /// the commitment from when the block was mined.
+    /// The stored body keeps those witnesses so the commitment can be rechecked.
     pub witness_root: Hash,
+    /// SHA3-256 of the UTXO set after this block. Included in the block hash.
+    pub utxo_root: Hash,
     pub vector: Vec<i64>,
 }
 
@@ -201,6 +207,31 @@ impl Header {
         }
         false
     }
+
+    /// One nonce. A ticket is a short vector. Solved means the lottery also hit.
+    pub fn attempt(&mut self, nonce: u64) -> SealAttempt {
+        self.nonce = nonce;
+        self.vector.clear();
+        let seed = self.lattice_seed();
+        match find_vector(&seed.0, self.dimension, self.f_millis) {
+            Some(v) => {
+                self.vector = v;
+                if self.hash().below_target(&self.lottery_target) {
+                    SealAttempt::Solved
+                } else {
+                    SealAttempt::Ticket
+                }
+            }
+            None => SealAttempt::Miss,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SealAttempt {
+    Miss,
+    Ticket,
+    Solved,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -323,6 +354,28 @@ pub fn witness_commitment(txs: &[Tx]) -> Hash {
     Hash::sha3(b"canary-witness-v1", &[&buf])
 }
 
+/// Commitment to a UTXO set. Entries are sorted by txid, then vout.
+pub fn utxo_commitment(entries: &[(Hash, u32, u64, &Script, u64, bool)]) -> Hash {
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|&i, &j| {
+        entries[i]
+            .0
+            .cmp(&entries[j].0)
+            .then(entries[i].1.cmp(&entries[j].1))
+    });
+    let mut buf = Vec::new();
+    for i in order {
+        let (txid, vout, value, script, height, coinbase) = entries[i];
+        put_hash(&mut buf, &txid);
+        put_u32(&mut buf, vout);
+        put_u64(&mut buf, value);
+        encode_script(script, &mut buf);
+        put_u64(&mut buf, height);
+        put_u8(&mut buf, u8::from(coinbase));
+    }
+    Hash::sha3(b"canary-utxo-v1", &[&buf])
+}
+
 /// Non-empty witnesses. Consensus rejects a block with more than [`MAX_SIGOPS`].
 pub fn sigop_count(txs: &[Tx]) -> usize {
     txs.iter()
@@ -357,6 +410,10 @@ fn encode_script(script: &Script, out: &mut Vec<u8>) {
             put_u8(out, bytes.len() as u8);
             out.extend_from_slice(bytes);
         }
+        Script::Honeypot { scheme } => {
+            put_u8(out, 5);
+            put_u8(out, *scheme as u8);
+        }
     }
 }
 
@@ -390,6 +447,11 @@ fn decode_script(input: &mut &[u8]) -> Result<Script, Error> {
             let bytes = input[..n].to_vec();
             *input = &input[n..];
             Ok(Script::Note(bytes))
+        }
+        5 => {
+            let scheme =
+                SchemeId::from_u8(take_u8(input).map_err(|_| Error::Codec)?).ok_or(Error::Codec)?;
+            Ok(Script::Honeypot { scheme })
         }
         _ => Err(Error::Codec),
     }
@@ -515,6 +577,7 @@ fn encode_header(h: &Header, with_vector: bool, out: &mut Vec<u8>) {
     put_u64(out, h.nonce);
     put_hash(out, &h.aux);
     put_hash(out, &h.witness_root);
+    put_hash(out, &h.utxo_root);
     if with_vector {
         put_u32(out, h.vector.len() as u32);
         for c in &h.vector {
@@ -537,6 +600,7 @@ fn decode_header(input: &mut &[u8]) -> Result<Header, Error> {
         nonce: take_u64(input).map_err(|_| Error::Codec)?,
         aux: take_hash(input).map_err(|_| Error::Codec)?,
         witness_root: take_hash(input).map_err(|_| Error::Codec)?,
+        utxo_root: take_hash(input).map_err(|_| Error::Codec)?,
         vector: Vec::new(),
     };
     let n = take_u32(input).map_err(|_| Error::Codec)? as usize;

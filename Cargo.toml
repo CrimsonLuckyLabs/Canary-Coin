@@ -43,6 +43,9 @@ num-bigint = "0.4"
 # Falcon and the hash-based backup are pure algorithm code. Optimizing them in
 # debug builds does not change the signatures. It keeps the first address from
 # taking tens of seconds while the UI is developed.
+[profile.dev.package.canary-pow]
+opt-level = 3
+
 [profile.dev.package.fips204]
 opt-level = 3
 

@@ -1,9 +1,10 @@
 //! Block storage. On startup the node replays the canonical chain.
 //!
-//! After a block is deeper than `prune_witness_depth`, witnesses are deleted.
-//! Replay of those blocks uses [`Chain::consider_stored`], which does not
-//! check signatures. This database is not authenticated. Anyone who can write
-//! it can change history. That limitation is stated in docs/SECURITY.md.
+//! Witnesses are kept. Deleting them would make the witness commitment fail
+//! on the next load, so the node would refuse its own history. A rewritten
+//! block still has to pass that commitment, the UTXO commitment, and the
+//! proof of work. Rewriting the whole chain with fresh proof of work is
+//! still possible for whoever can write this file.
 
 use canary_consensus::{Block, Chain, Error as ConsError, NetworkParams};
 use redb::{Database, ReadableTable, TableDefinition};
@@ -119,32 +120,59 @@ impl Store {
         Ok(())
     }
 
-    /// Strip witnesses on blocks at least `depth` confirmations behind the tip.
-    pub fn prune_witnesses(&self, chain: &Chain, depth: u64) -> Result<(), StoreError> {
-        if chain.height() <= depth {
-            return Ok(());
-        }
-        let last = chain.height() - depth;
-        let write = self.db.begin_write()?;
-        {
-            let mut blocks = write.open_table(BLOCKS)?;
-            for height in 1..last {
-                let Some(hash) = chain.canon_hashes().get(height as usize).copied() else {
-                    continue;
-                };
-                let Some(guard) = blocks.get(hash.0.as_slice())? else {
-                    continue;
-                };
-                let raw = guard.value().to_vec();
-                drop(guard);
-                let mut block =
-                    Block::decode(&raw).map_err(|_| StoreError::Message("bad block".into()))?;
-                block.strip_witnesses();
-                let encoded = block.encode();
-                blocks.insert(hash.0.as_slice(), encoded.as_slice())?;
-            }
-        }
-        write.commit()?;
+    /// Witness deletion is disabled. Stripping a body would fail the witness
+    /// commitment when the chain is loaded, so this returns without writing.
+    pub fn prune_witnesses(&self, _chain: &Chain, _depth: u64) -> Result<(), StoreError> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canary_consensus::{split_subsidy, subsidy, Script};
+
+    #[test]
+    fn a_rewritten_output_is_refused_on_load() {
+        let dir = std::env::temp_dir().join(format!("canary-tamper-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chain.redb");
+        let params = NetworkParams::devnet();
+        let chain = Chain::open(params.clone());
+        let script = Script::PayToKey {
+            scheme: canary_primitives::SchemeId::Falcon512,
+            pk_hash: canary_primitives::Hash::zero(),
+            backup_hash: canary_primitives::Hash::zero(),
+        };
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain.mine(script, 1, time, vec![], 48).unwrap();
+        let mut live = Chain::open(params.clone());
+        live.consider(block, time).unwrap();
+        let store = Store::open(&path).unwrap();
+        store.write_canon(&live).unwrap();
+        drop(store);
+
+        let db = Database::create(&path).unwrap();
+        let write = db.begin_write().unwrap();
+        {
+            let mut blocks = write.open_table(BLOCKS).unwrap();
+            let hash = live.canon_hashes()[1];
+            let raw = blocks.get(hash.0.as_slice()).unwrap().unwrap().value().to_vec();
+            let mut decoded = Block::decode(&raw).unwrap();
+            let (winner, _, _) = split_subsidy(subsidy(1));
+            assert_eq!(decoded.txs[0].outputs[0].value, winner);
+            decoded.txs[0].outputs[0].value = winner.saturating_add(1);
+            let encoded = decoded.encode();
+            drop(blocks.get(hash.0.as_slice()).unwrap());
+            blocks.insert(hash.0.as_slice(), encoded.as_slice()).unwrap();
+        }
+        write.commit().unwrap();
+        drop(db);
+
+        let store = Store::open(&path).unwrap();
+        let loaded = store.load(params);
+        assert!(loaded.is_err(), "edited output must not load");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

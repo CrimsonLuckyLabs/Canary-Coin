@@ -218,6 +218,57 @@ pub fn verify512(pk: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), Error> {
     }
 }
 
+/// Falcon public key whose polynomial is uniform mod 12289.
+///
+/// Keygen is not used. Falcon keygen is deterministic, so a published seed
+/// would publish the private key as well. The header byte is the PQClean
+/// degree tag (`0x00 + logn`). The remaining bytes are the 14-bit encoding
+/// of coefficients drawn from SHAKE256(`canary-honeypot-v1` || logn),
+/// rejecting samples that are not in `0..12289`. Nobody has a trapdoor for
+/// this `h`, because no trapdoor was ever generated.
+///
+/// This `h` is not an NTRU public key. A break that only forges signatures
+/// for keygen's distribution, and not for a uniform `h`, would not spend
+/// this output. A signature PQClean accepts for it is a forgery of the
+/// verification equation.
+pub fn nums_public(logn: u8) -> Vec<u8> {
+    let n = 1usize << logn;
+    let q = 12_289u32;
+    let mut xof = Shake256::default();
+    xof.update(b"canary-honeypot-v1");
+    xof.update(&[logn]);
+    let mut reader = xof.finalize_xof();
+    let mut coeffs = Vec::with_capacity(n);
+    let mut sample = [0u8; 2];
+    while coeffs.len() < n {
+        reader.read(&mut sample);
+        let word = ((u32::from(sample[0]) << 8) | u32::from(sample[1])) & 0x3FFF;
+        if word < q {
+            coeffs.push(word as u16);
+        }
+    }
+    let body = ((n * 14) + 7) >> 3;
+    let mut pk = vec![0u8; 1 + body];
+    pk[0] = logn;
+    let mut acc = 0u32;
+    let mut acc_len = 0i32;
+    let mut at = 1usize;
+    for coeff in coeffs {
+        acc = (acc << 14) | u32::from(coeff);
+        acc_len += 14;
+        while acc_len >= 8 {
+            acc_len -= 8;
+            pk[at] = ((acc >> acc_len) & 0xFF) as u8;
+            acc &= (1u32 << acc_len) - 1;
+            at += 1;
+        }
+    }
+    if acc_len > 0 {
+        pk[at] = ((acc << (8 - acc_len)) & 0xFF) as u8;
+    }
+    pk
+}
+
 pub fn verify1024(pk: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), Error> {
     if pk.len() != PK1024 || sig.is_empty() || sig.len() > SIG1024 {
         return Err(Error::Length);

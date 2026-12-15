@@ -51,6 +51,12 @@ enum Command {
         /// Bind p2p on 0.0.0.0 and the network's port. RPC stays on localhost.
         #[arg(long)]
         listen_public: bool,
+        /// Miner threads. Zero uses physical cores minus one.
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Cap the miner at about a quarter of one core.
+        #[arg(long)]
+        eco: bool,
     },
 }
 
@@ -97,6 +103,8 @@ fn run(cli: Cli) -> Result<(), String> {
             mut seeds,
             seed_file,
             listen_public,
+            threads,
+            eco,
         } => {
             let params = params_for(&network)?;
             if let Some(path) = seed_file {
@@ -119,6 +127,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 rpc_password,
                 seeds: seeds.clone(),
                 listen_public,
+                threads,
+                eco,
             })?;
             println!("{} node", params.name);
             println!("p2p  {}", node.listen());

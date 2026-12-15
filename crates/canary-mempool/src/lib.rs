@@ -9,7 +9,7 @@
 //! That parent must already be in the pool. Ancestor chains are capped at
 //! 25 transactions. The pool itself stops at 4,096 transactions or 8 MB.
 
-use canary_consensus::{is_coinbase, sighash, Chain, OutPoint, Tx, UtxoEntry};
+use canary_consensus::{is_coinbase, sighash, Chain, OutPoint, Script, Tx, UtxoEntry, Witness};
 use canary_primitives::{fee_feathers, Hash};
 use std::collections::{HashMap, HashSet};
 
@@ -120,6 +120,9 @@ impl Mempool {
         if !witnesses_ok(self, chain, &tx) {
             return Err(MempoolError::Consensus);
         }
+        for scheme in trips_of(self, chain, &tx) {
+            self.evict_primary(chain, scheme);
+        }
         for input in &tx.inputs {
             self.spent.insert(input.prev.clone(), txid);
         }
@@ -215,6 +218,27 @@ impl Mempool {
         }
         seen.len()
     }
+
+    /// Drop primary spends of `scheme` so a revealed key cannot be spent from
+    /// the pool ahead of the honeypot block.
+    fn evict_primary(&mut self, chain: &Chain, scheme: canary_primitives::SchemeId) {
+        let drop_ids: Vec<Hash> = self
+            .txs
+            .values()
+            .filter(|tx| is_primary_spend(self, chain, tx, scheme))
+            .map(|tx| tx.txid())
+            .collect();
+        for id in drop_ids {
+            if let Some(tx) = self.txs.remove(&id) {
+                self.bytes = self.bytes.saturating_sub(tx.encode().len());
+                for input in &tx.inputs {
+                    if self.spent.get(&input.prev) == Some(&id) {
+                        self.spent.remove(&input.prev);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl Default for Mempool {
@@ -229,7 +253,7 @@ fn witnesses_ok(pool: &Mempool, chain: &Chain, tx: &Tx) -> bool {
             return false;
         };
         let msg = sighash(&chain.genesis(), tx, index, entry.value, &entry.script);
-        if !verify_entry(&entry, &input.witness, &msg, chain) {
+        if !verify_entry(pool, &entry, &input.witness, &msg, chain) {
             return false;
         }
     }
@@ -237,6 +261,7 @@ fn witnesses_ok(pool: &Mempool, chain: &Chain, tx: &Tx) -> bool {
 }
 
 fn verify_entry(
+    pool: &Mempool,
     entry: &UtxoEntry,
     witness: &canary_consensus::Witness,
     msg: &Hash,
@@ -262,6 +287,8 @@ fn verify_entry(
         ) => {
             got == scheme
                 && !canary.disabled[*scheme as u8 as usize]
+                && !canary.tripped[*scheme as u8 as usize]
+                && !pool_has_honeypot(pool, chain, *scheme)
                 && pk_hash(*scheme, public) == *want
                 && verify(*scheme, public, &msg.0, signature).is_ok()
         }
@@ -275,6 +302,7 @@ fn verify_entry(
         ) => {
             let allowed = status == CanaryStatus::Red || canary.disabled[*scheme as u8 as usize];
             allowed
+                && !canary.tripped[SchemeId::SlhDsaShake128s as u8 as usize]
                 && backup_hash(public) == *want
                 && verify(SchemeId::SlhDsaShake128s, public, &msg.0, signature).is_ok()
         }
@@ -287,16 +315,80 @@ fn verify_entry(
             },
         ) => {
             *scheme == SchemeId::SlhDsaShake128s
+                && !canary.tripped[SchemeId::SlhDsaShake128s as u8 as usize]
                 && pk_hash(*scheme, public) == *want
+                && verify(*scheme, public, &msg.0, signature).is_ok()
+        }
+        (
+            Script::Honeypot { scheme },
+            Witness::Standard {
+                scheme: got,
+                public,
+                signature,
+            },
+        ) => {
+            got == scheme
+                && public.as_slice() == chain.params().honeypot_key(*scheme)
                 && verify(*scheme, public, &msg.0, signature).is_ok()
         }
         _ => false,
     }
 }
 
+fn trips_of(pool: &Mempool, chain: &Chain, tx: &Tx) -> Vec<canary_primitives::SchemeId> {
+    let mut out = Vec::new();
+    for input in &tx.inputs {
+        let Ok(entry) = pool.output(chain, &input.prev) else {
+            continue;
+        };
+        if let Script::Honeypot { scheme } = entry.script {
+            if !out.contains(&scheme) {
+                out.push(scheme);
+            }
+        }
+    }
+    out
+}
+
+fn pool_has_honeypot(pool: &Mempool, chain: &Chain, scheme: canary_primitives::SchemeId) -> bool {
+    pool.txs.values().any(|tx| {
+        tx.inputs.iter().any(|input| {
+            matches!(
+                pool.output(chain, &input.prev).ok().as_ref().map(|e| &e.script),
+                Some(Script::Honeypot { scheme: got }) if *got == scheme
+            )
+        })
+    })
+}
+
+fn is_primary_spend(
+    pool: &Mempool,
+    chain: &Chain,
+    tx: &Tx,
+    scheme: canary_primitives::SchemeId,
+) -> bool {
+    tx.inputs.iter().any(|input| {
+        let Ok(entry) = pool.output(chain, &input.prev) else {
+            return false;
+        };
+        matches!(
+            (&entry.script, &input.witness),
+            (
+                Script::PayToKey { scheme: got, .. },
+                Witness::Standard { .. }
+            ) if *got == scheme
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use canary_primitives::fee_feathers;
+    use super::*;
+    use canary_consensus::{
+        sighash, Chain, NetworkParams, Script, Tx, TxIn, TxOut, Witness,
+    };
+    use canary_crypto::{keygen, sign};
+    use canary_primitives::{fee_feathers, SchemeId};
 
     #[test]
     fn one_feather_per_byte_scales() {
@@ -305,5 +397,76 @@ mod tests {
             canary_consensus::NetworkParams::devnet().relay_fee_feathers_per_byte,
             1
         );
+    }
+
+    #[test]
+    fn a_pooled_honeypot_spend_evicts_primary_spends() {
+        let mut params = NetworkParams::devnet();
+        let pot = keygen(SchemeId::Falcon512, &[7u8; 32]).unwrap();
+        let user = keygen(SchemeId::Falcon512, &[8u8; 32]).unwrap();
+        params.honeypot_override[0] = Some(pot.public.clone());
+        let mut chain = Chain::open(params);
+        let script = Script::PayToKey {
+            scheme: SchemeId::Falcon512,
+            pk_hash: canary_crypto::pk_hash(SchemeId::Falcon512, &user.public),
+            backup_hash: canary_primitives::Hash::zero(),
+        };
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        let block = chain.mine(script.clone(), 1, time, vec![], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        let (user_prev, user_entry) = chain.unspent(&script)[0].clone();
+        let pot_script = Script::Honeypot {
+            scheme: SchemeId::Falcon512,
+        };
+        let (pot_prev, pot_entry) = chain.unspent(&pot_script)[0].clone();
+        let primary = signed(&chain, &user, user_prev, &user_entry, user_entry.value - 8_000, script.clone());
+        let reveal = signed(&chain, &pot, pot_prev, &pot_entry, pot_entry.value - 8_000, script);
+        let mut pool = Mempool::new();
+        let primary_id = pool.insert(&chain, primary).unwrap();
+        assert!(pool.get(&primary_id).is_some());
+        pool.insert(&chain, reveal).unwrap();
+        assert!(pool.get(&primary_id).is_none(), "primary spend must leave the pool");
+        let fresh = {
+            let (prev, entry) = chain
+                .unspent(&Script::PayToKey {
+                    scheme: SchemeId::Falcon512,
+                    pk_hash: canary_crypto::pk_hash(SchemeId::Falcon512, &user.public),
+                    backup_hash: canary_primitives::Hash::zero(),
+                })
+                .into_iter()
+                .next()
+                .unwrap();
+            signed(&chain, &user, prev, &entry, entry.value - 8_000, Script::Null)
+        };
+        assert_eq!(pool.insert(&chain, fresh), Err(MempoolError::Consensus));
+    }
+
+    fn signed(
+        chain: &Chain,
+        key: &canary_crypto::Keypair,
+        prev: OutPoint,
+        entry: &UtxoEntry,
+        value: u64,
+        script: Script,
+    ) -> Tx {
+        let mut tx = Tx {
+            version: 1,
+            inputs: vec![TxIn {
+                prev,
+                sequence: 0,
+                witness: Witness::Empty,
+            }],
+            outputs: vec![TxOut { value, script }],
+            lock_time: 0,
+            extra: 0,
+        };
+        let msg = sighash(&chain.genesis(), &tx, 0, entry.value, &entry.script);
+        let signature = sign(key.scheme, &key.secret, &msg.0).unwrap();
+        tx.inputs[0].witness = Witness::Standard {
+            scheme: key.scheme,
+            public: key.public.clone(),
+            signature,
+        };
+        tx
     }
 }

@@ -598,6 +598,7 @@ version = "0.1.0"
 dependencies = [
  "canary-consensus",
  "canary-primitives",
+ "libc",
 ]
 
 [[package]]
@@ -635,6 +636,7 @@ version = "0.1.0"
 dependencies = [
  "canary-primitives",
  "hex",
+ "num-bigint",
  "sha3",
 ]
 
