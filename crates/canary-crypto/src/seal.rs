@@ -52,7 +52,11 @@ fn derive(password: &[u8], salt: &[u8], kdf: &KdfParams) -> Result<Zeroizing<[u8
     Ok(key)
 }
 
-pub fn encrypt_blob(password: &[u8], plaintext: &[u8], kdf: KdfParams) -> Result<EncryptedBlob, Error> {
+pub fn encrypt_blob(
+    password: &[u8],
+    plaintext: &[u8],
+    kdf: KdfParams,
+) -> Result<EncryptedBlob, Error> {
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 24];
     getrandom(&mut salt).map_err(|_| Error::SeedUnavailable)?;
@@ -85,7 +89,12 @@ mod tests {
 
     #[test]
     fn seal_roundtrip_and_wrong_password() {
-        let blob = encrypt_blob(b"correct horse", b"seed-material", KdfParams::fast_for_tests()).unwrap();
+        let blob = encrypt_blob(
+            b"correct horse",
+            b"seed-material",
+            KdfParams::fast_for_tests(),
+        )
+        .unwrap();
         let opened = decrypt_blob(b"correct horse", &blob).unwrap();
         assert_eq!(&opened[..], b"seed-material");
         assert!(decrypt_blob(b"nope", &blob).is_err());

@@ -38,7 +38,12 @@ pub fn backup_hash(public: &[u8]) -> Hash {
     )
 }
 
-pub fn address_for(kind: AddressKind, scheme: SchemeId, pk_hash: Hash, backup_hash: Hash) -> Result<String, Error> {
+pub fn address_for(
+    kind: AddressKind,
+    scheme: SchemeId,
+    pk_hash: Hash,
+    backup_hash: Hash,
+) -> Result<String, Error> {
     if kind == AddressKind::Vault && scheme != SchemeId::SlhDsaShake128s {
         return Err(Error::Message("vault addresses are SLH-DSA only"));
     }

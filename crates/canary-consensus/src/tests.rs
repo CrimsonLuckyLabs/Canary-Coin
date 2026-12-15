@@ -4,7 +4,7 @@ use canary_primitives::{Hash, SchemeId, FEATHERS_PER_CANARY};
 
 /// Filled in after the first deterministic run. A change here means the
 /// devnet genesis commitment moved.
-const DEVNET_GENESIS: &str = "1591c67673c485fc11e689158caf53ee00164320be040897a9ba19f3c089fb73";
+const DEVNET_GENESIS: &str = "6b122eb2668e095f79fbc22806707e3fc09205ef812ff9e9a8222bbeb00cc7e0";
 
 fn keys_at(master: &[u8; 64], scheme: SchemeId, index: u32) -> canary_crypto::Keypair {
     let seed = subseed(master, scheme, index);
@@ -102,22 +102,39 @@ fn pay(
 
 #[test]
 fn emission_matches_the_published_schedule() {
-    assert_eq!(subsidy(0), INITIAL_SUBSIDY);
-    assert_eq!(subsidy(HALVING_INTERVAL - 1), INITIAL_SUBSIDY);
-    assert_eq!(subsidy(HALVING_INTERVAL), INITIAL_SUBSIDY / 2);
-    assert_eq!(subsidy(5 * HALVING_INTERVAL), 31_250_000);
-    assert_eq!(subsidy(6 * HALVING_INTERVAL), TAIL_SUBSIDY);
+    assert_eq!(main_subsidy(0), INITIAL_SUBSIDY);
+    assert_eq!(main_subsidy(HALVING_INTERVAL - 1), INITIAL_SUBSIDY);
+    assert_eq!(main_subsidy(HALVING_INTERVAL), INITIAL_SUBSIDY / 2);
+    assert_eq!(main_subsidy(29 * HALVING_INTERVAL), 1);
+    assert_eq!(main_subsidy(30 * HALVING_INTERVAL), 0);
+    assert_eq!(subsidy(0), INITIAL_SUBSIDY + TAIL_SUBSIDY);
+    assert_eq!(subsidy(30 * HALVING_INTERVAL), TAIL_SUBSIDY);
     assert_eq!(subsidy(100 * HALVING_INTERVAL), TAIL_SUBSIDY);
     let mut total: u128 = 0;
-    for era in 0..6u64 {
-        let height = era * HALVING_INTERVAL;
-        let reward = subsidy(height);
-        assert!(reward >= TAIL_SUBSIDY);
+    let mut era = 0u64;
+    loop {
+        let reward = main_subsidy(era * HALVING_INTERVAL);
+        if reward == 0 {
+            break;
+        }
         total += reward as u128 * HALVING_INTERVAL as u128;
+        era += 1;
+        assert!(era < 64);
     }
-    assert_eq!(total, 20_695_500 * FEATHERS_PER_CANARY as u128);
-    for height in [0u64, 1, HALVING_INTERVAL, 6 * HALVING_INTERVAL] {
+    let target = 21_000_000u128 * FEATHERS_PER_CANARY as u128;
+    assert!(
+        total < target,
+        "main supply must sit under 21,000,000 CANARY"
+    );
+    assert!(
+        target - total <= FEATHERS_PER_CANARY as u128,
+        "main supply is more than 1 CANARY under 21,000,000"
+    );
+    assert_eq!(total, MAIN_SUPPLY_FEATHERS);
+    assert_eq!(target - total, 13_650_000);
+    for height in [0u64, 1, HALVING_INTERVAL, 30 * HALVING_INTERVAL] {
         let amount = subsidy(height);
+        assert_eq!(amount, main_subsidy(height) + TAIL_SUBSIDY);
         let (winner, bounty, ladder) = split_subsidy(amount);
         assert_eq!(winner + bounty + ladder, amount);
         assert_eq!(bounty, amount * 10 / 100);
@@ -131,7 +148,7 @@ fn devnet_genesis_is_stable_and_mainnet_is_not_launchable() {
     assert!(genesis.header.vector.is_empty());
     assert!(genesis.header.aux.is_zero());
     assert_eq!(genesis.txs[0].outputs[0].script, Script::Null);
-    assert_eq!(genesis.txs[0].outputs[0].value, INITIAL_SUBSIDY);
+    assert_eq!(genesis.txs[0].outputs[0].value, subsidy(0));
     let encoded = genesis.encode();
     assert_eq!(Block::decode(&encoded).unwrap().hash(), genesis.hash());
     if DEVNET_GENESIS == "unpinned" {
@@ -171,7 +188,10 @@ fn retarget_moves_the_fine_dial_and_steps_dimension() {
         &[genesis.clone(), slow(3_000), slow(6_000), slow(9_000)],
     )
     .unwrap();
-    assert_eq!(next.dimension, 10, "saturated easy window steps dimension down");
+    assert_eq!(
+        next.dimension, 10,
+        "saturated easy window steps dimension down"
+    );
     assert_eq!(next.f_millis, 1_600);
 
     let one = required_work(
@@ -339,9 +359,7 @@ fn payment_confirms_and_a_heavier_fork_replaces_it() {
             48,
         )
         .unwrap();
-    let side = chain
-        .consider(b2b.clone(), b2b.header.time)
-        .unwrap();
+    let side = chain.consider(b2b.clone(), b2b.header.time).unwrap();
     let b3b = chain
         .mine_on(
             &b2b.hash(),
@@ -443,13 +461,7 @@ fn red_canary_opens_a_migration_window_then_disables_falcon() {
         }],
         false,
     );
-    let err = chain.mine(
-        wallet.script(),
-        3,
-        stamp(&chain),
-        vec![rejected],
-        8,
-    );
+    let err = chain.mine(wallet.script(), 3, stamp(&chain), vec![rejected], 8);
     assert_eq!(err, Err(Error::Witness));
     assert_eq!(chain.height(), 3);
 

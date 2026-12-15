@@ -106,7 +106,12 @@ pub fn sign(scheme: SchemeId, secret: &[u8], message: &[u8]) -> Result<Vec<u8>, 
     }
 }
 
-pub fn verify(scheme: SchemeId, public: &[u8], message: &[u8], signature: &[u8]) -> Result<(), Error> {
+pub fn verify(
+    scheme: SchemeId,
+    public: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), Error> {
     match scheme {
         SchemeId::Falcon512 => falcon::verify512(public, message, signature),
         SchemeId::Falcon1024 => falcon::verify1024(public, message, signature),

@@ -38,13 +38,15 @@ pub fn serve(shared: Arc<Shared>, port: u16) -> Result<SocketAddr, String> {
 pub fn request(addr: SocketAddr, method: &str, params: Value) -> Result<Value, String> {
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
     let mut stream = TcpStream::connect(addr).map_err(|e| e.to_string())?;
-    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    stream.set_read_timeout(Some(Duration::from_secs(180))).ok();
     let req = format!(
         "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     );
-    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| e.to_string())?;
     let mut buf = String::new();
     stream.read_to_string(&mut buf).map_err(|e| e.to_string())?;
     let json_at = buf.find('{').ok_or("no json in rpc response")?;
@@ -67,7 +69,9 @@ fn handle_conn(shared: Arc<Shared>, mut stream: TcpStream) -> Result<(), String>
     } else {
         match serde_json::from_str::<Value>(body) {
             Ok(req) => dispatch(&shared, &req),
-            Err(err) => json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":err.to_string()}}),
+            Err(err) => {
+                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":err.to_string()}})
+            }
         }
     };
     let payload = value.to_string();
@@ -99,6 +103,13 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
             .map(str::to_string)
             .ok_or_else(|| format!("param {i}"))
     };
+    let opt = |i: usize| {
+        params
+            .get(i)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
     match method {
         "getblockchaininfo" => {
             let chain = shared.chain.lock().unwrap();
@@ -127,7 +138,11 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
             let block = chain.block(&hash).ok_or("unknown block")?;
             let mut value = header_json(block, chain.height_of_hash(&hash));
             if method == "getblock" {
-                value["tx"] = json!(block.txs.iter().map(|tx| hex::encode(tx.txid().0)).collect::<Vec<_>>());
+                value["tx"] = json!(block
+                    .txs
+                    .iter()
+                    .map(|tx| hex::encode(tx.txid().0))
+                    .collect::<Vec<_>>());
             }
             Ok(value)
         }
@@ -176,30 +191,73 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
                 "active_scheme": state.active.to_string(),
                 "migration_deadline": state.migration_deadline,
                 "disabled": state.disabled,
+                "next_scheme": state.active.next().map(|scheme| scheme.to_string()),
             }))
+        }
+        "walletstatus" => {
+            let (has_wallet, unlocked) = shared.wallet_status();
+            Ok(json!({
+                "has_wallet": has_wallet,
+                "unlocked": unlocked,
+                "autolock_seconds": crate::AUTOLOCK.as_secs(),
+            }))
+        }
+        "lock" => {
+            shared.lock_wallet();
+            Ok(json!(true))
+        }
+        "walletactivity" => {
+            shared.touch();
+            Ok(json!(true))
+        }
+        "draftwallet" => Ok(json!({
+            "mnemonic": shared.draft_wallet()?,
+            "warning": "shown once; the node does not log it"
+        })),
+        "sealwallet" => {
+            let password = text(0)?;
+            let passphrase = opt(1);
+            shared.seal_wallet(&password, &passphrase)?;
+            Ok(json!(true))
+        }
+        "canceldraft" => {
+            shared.cancel_draft();
+            Ok(json!(true))
         }
         "createwallet" => {
             let password = text(0)?;
-            let phrase = shared.create_wallet(&password)?;
+            let passphrase = opt(1);
+            let phrase = shared.create_wallet_with(&password, &passphrase)?;
             Ok(json!({"mnemonic": phrase, "warning": "shown once; the node does not log it"}))
         }
         "restore" | "restorewallet" => {
             let phrase = text(0)?;
             let password = text(1)?;
+            let passphrase = opt(2);
             if shared.wallet_path.exists() {
                 return Err("a wallet already exists in this datadir".into());
             }
-            let wallet = canary_wallet::Wallet::restore(&phrase, &password, shared.kdf()).map_err(|e| e.to_string())?;
+            let wallet = canary_wallet::Wallet::restore_with_passphrase(
+                &phrase,
+                &password,
+                shared.kdf(),
+                &passphrase,
+            )
+            .map_err(|e| e.to_string())?;
             canary_wallet::Wallet::save(&wallet, &shared.wallet_path).map_err(|e| e.to_string())?;
             *shared.wallet.lock().unwrap() = Some(wallet);
+            shared.touch();
             Ok(json!(true))
         }
         "unlock" => {
             let password = text(0)?;
-            let mut slot = shared.wallet.lock().unwrap();
-            let wallet = slot.as_mut().ok_or("no wallet")?;
-            wallet.unlock(&password).map_err(|e| e.to_string())?;
+            let passphrase = opt(1);
+            shared.unlock_wallet(&password, &passphrase)?;
             Ok(json!(true))
+        }
+        "migrate" => {
+            let (txid, address) = shared.migrate()?;
+            Ok(json!({"txid": txid, "address": address}))
         }
         "getreceivingaddress" => {
             let mut slot = shared.wallet.lock().unwrap();
@@ -210,7 +268,11 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
             let address = wallet
                 .new_address(SchemeId::Falcon512)
                 .map_err(|e| e.to_string())?;
-            wallet.save(&shared.wallet_path).map_err(|e| e.to_string())?;
+            wallet
+                .save(&shared.wallet_path)
+                .map_err(|e| e.to_string())?;
+            drop(slot);
+            shared.touch();
             Ok(json!(address))
         }
         "getnewaddress" => {
@@ -219,7 +281,11 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
             let mut slot = shared.wallet.lock().unwrap();
             let wallet = slot.as_mut().ok_or("no wallet")?;
             let address = wallet.new_address(scheme).map_err(|e| e.to_string())?;
-            wallet.save(&shared.wallet_path).map_err(|e| e.to_string())?;
+            wallet
+                .save(&shared.wallet_path)
+                .map_err(|e| e.to_string())?;
+            drop(slot);
+            shared.touch();
             Ok(json!(address))
         }
         "getbalance" => {
@@ -256,7 +322,8 @@ fn raw_tx(shared: &Shared, id: &Value) -> Result<Value, String> {
         let block = chain.block(&block_hash).ok_or("block")?;
         let tx = block.txs.iter().find(|tx| tx.txid() == txid).ok_or("tx")?;
         let pruned = tx.inputs.iter().any(|input| {
-            !canary_consensus::is_coinbase(tx) && matches!(input.witness, canary_consensus::Witness::Empty)
+            !canary_consensus::is_coinbase(tx)
+                && matches!(input.witness, canary_consensus::Witness::Empty)
         });
         return Ok(json!({
             "hex": hex::encode(tx.encode()),
@@ -278,7 +345,9 @@ fn list_transactions(shared: &Shared) -> Result<Value, String> {
     let scripts = wallet.scripts();
     let mut rows = Vec::new();
     for hash in chain.canon_hashes().iter().skip(1) {
-        let Some(block) = chain.block(hash) else { continue };
+        let Some(block) = chain.block(hash) else {
+            continue;
+        };
         let height = chain.height_of_hash(hash);
         for tx in &block.txs {
             for output in &tx.outputs {
@@ -314,7 +383,9 @@ fn header_json(block: &Block, height: Option<u64>) -> Value {
 
 fn parse_hash(text: &str) -> Result<canary_primitives::Hash, String> {
     let bytes = hex::decode(text).map_err(|e| e.to_string())?;
-    let bytes: [u8; 32] = bytes.try_into().map_err(|_| "hash must be 32 bytes".to_string())?;
+    let bytes: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| "hash must be 32 bytes".to_string())?;
     Ok(canary_primitives::Hash(bytes))
 }
 

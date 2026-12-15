@@ -1,13 +1,14 @@
 //! Emission, per-block retarget, and the canary ladder.
 //!
-//! The headline supply is 21 million CANARY. Amounts are integer feathers
-//! (1 CANARY = 100,000,000 feathers). The schedule pays 10 CANARY
-//! (1,000,000,000 feathers) and halves that every 1,051,200 blocks until the
-//! halved reward would fall below 0.3 CANARY (30,000,000 feathers), then a
-//! permanent tail of 0.3 CANARY per block. The sum of the six pre-tail eras is
-//! exactly 20,695,500 CANARY. The tail is not capped, so the chain does not
-//! hard-stop at 21 million. There is no premine: the height-0 subsidy is paid
-//! to a null output and cannot be spent.
+//! Amounts are integer feathers (1 CANARY = 100,000,000 feathers). The main
+//! subsidy starts at 10 CANARY and halves every 1,050,000 blocks by an integer
+//! right shift, the same way Bitcoin does, until it is zero. That sum is
+//! exactly 2,099,999,986,350,000 feathers (20,999,999.8635 CANARY), which is
+//! 13,650,000 feathers under 21,000,000 CANARY. A separate tail of 0.3 CANARY
+//! is added on top of the main subsidy at every height, including after the
+//! main subsidy has reached zero. The tail is not capped. There is no premine:
+//! the height-0 subsidy, main plus tail, is paid to a null output and cannot
+//! be spent.
 //!
 //! A transaction's fee is its input sum minus its output sum, in feathers.
 //! Wallet and relay policy price that fee in feathers per byte of the
@@ -18,11 +19,15 @@ use crate::types::{Block, Header, Script, Tx, TxIn, TxOut};
 use canary_primitives::{Hash, SchemeId, FEATHERS_PER_CANARY};
 use num_bigint::BigUint;
 
-pub const HALVING_INTERVAL: u64 = 1_051_200;
+pub const HALVING_INTERVAL: u64 = 1_050_000;
 /// 10 CANARY, in feathers.
 pub const INITIAL_SUBSIDY: u64 = 10 * FEATHERS_PER_CANARY;
-/// 0.3 CANARY, in feathers.
+/// 0.3 CANARY, in feathers. Added at every height, not a floor under the main subsidy.
 pub const TAIL_SUBSIDY: u64 = 3 * FEATHERS_PER_CANARY / 10;
+/// Exact sum of [`main_subsidy`] over every era, in feathers.
+/// 20,999,999.8635 CANARY. The 13,650,000-feather gap under 21,000,000 CANARY
+/// is `halving_interval * popcount(initial_subsidy)`.
+pub const MAIN_SUPPLY_FEATHERS: u128 = 2_099_999_986_350_000;
 /// Devnet magic. ASCII `CNDV`. The display ticker is CANARY.
 pub const DEVNET_ID: u32 = 0x434E_4456;
 /// Mainnet magic. ASCII `CANY`. The display ticker is CANARY, which does not fit in four bytes.
@@ -210,18 +215,19 @@ impl NetworkParams {
     }
 }
 
-pub fn subsidy(height: u64) -> u64 {
+/// Main subsidy only. Zero once the right shift has cleared every bit.
+pub fn main_subsidy(height: u64) -> u64 {
     let era = height / HALVING_INTERVAL;
-    let halved = if era >= 63 {
+    if era >= 63 {
         0
     } else {
         INITIAL_SUBSIDY >> era
-    };
-    if halved < TAIL_SUBSIDY {
-        TAIL_SUBSIDY
-    } else {
-        halved
     }
+}
+
+/// Block subsidy: the halved main amount plus the permanent tail.
+pub fn subsidy(height: u64) -> u64 {
+    main_subsidy(height).saturating_add(TAIL_SUBSIDY)
 }
 
 /// Winner, bounty pool, canary ladder. Any remainder from the integer split

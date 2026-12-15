@@ -60,7 +60,12 @@ impl SchemeId {
     }
 
     pub fn all() -> [Self; 4] {
-        [Self::Falcon512, Self::MlDsa65, Self::Falcon1024, Self::SlhDsaShake128s]
+        [
+            Self::Falcon512,
+            Self::MlDsa65,
+            Self::Falcon1024,
+            Self::SlhDsaShake128s,
+        ]
     }
 
     /// Reference dimension used by the canary gauge. These are policy numbers,
@@ -281,8 +286,14 @@ mod tests {
 
     #[test]
     fn target_compare_is_big_endian() {
-        let low = Hash([0x00, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        let high = Hash([0x01, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let low = Hash([
+            0x00, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0,
+        ]);
+        let high = Hash([
+            0x01, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0,
+        ]);
         assert!(low.below_target(&high));
         assert!(!high.below_target(&low));
         assert!(!high.below_target(&high));

@@ -40,9 +40,9 @@ npm ci
 npm run dev
 ```
 
-Open `http://127.0.0.1:1420`. Create a wallet, write down the 24 words, then mine and send. The UI reads the live node. It does not ship demo balances. The first address also derives the SLH-DSA backup key. In a debug build that can take tens of seconds, and the button says so. The node remembers the address after that.
+Open `http://127.0.0.1:1420`. Create a wallet, write down the 24 words, then mine and send. The UI reads the live node. It does not ship demo balances. Creation shows the entropy, Argon2id, and key-derivation stages as each one finishes. The first address also derives the SLH-DSA backup key. Debug builds compile that library optimized, so the wait is the algorithm, not an unoptimized interpreter loop. The node remembers the address after that. Lock wipes the seed from memory. It locks itself after 10 minutes without a wallet action. An optional BIP39 passphrase is not stored in the wallet file.
 
-The Tauri shell (`apps/desktop/src-tauri`) starts the same devnet node in-process. Unsigned macOS and Windows bundles are produced by GitHub Actions. See [docs/SIGNING.md](docs/SIGNING.md).
+The Tauri shell (`apps/desktop/src-tauri`) starts the same devnet node in-process. `.github/workflows/ci.yml` is a GitHub Actions workflow for an unsigned Apple silicon `.dmg`, an unsigned Intel `.dmg`, and an unsigned Windows NSIS installer. This repository is a private Origin draft, so that workflow does not run on push. See [docs/SIGNING.md](docs/SIGNING.md).
 
 ## Tests
 
@@ -55,9 +55,9 @@ cargo test --workspace --exclude canary-desktop
 ## Economics, in short
 
 - Target spacing is 2 minutes on the mainnet draft and 8 seconds of header time on devnet. The devnet miner stamps `parent + spacing` so the toy lottery does not run away.
-- The subsidy starts at 10 CANARY and halves every 1,051,200 blocks. Once the halved amount would fall below 0.3 CANARY, the subsidy stays at 0.3 CANARY forever.
-- The pre-tail sum is exactly 20,695,500 CANARY, not 21,000,000. The headline 21 million is not what the schedule pays. The tail is uncapped.
-- From height 1, each subsidy splits 85% / 10% / 5% (miner / bounty pool / canary ladder). Fees go to the miner only. The height-0 subsidy is a `Null` output and cannot be spent.
+- The main subsidy starts at 10 CANARY (1,000,000,000 feathers) and halves every 1,050,000 blocks by an integer right shift, down to zero. The exact sum is 2,099,999,986,350,000 feathers, which is 20,999,999.8635 CANARY. That is 13,650,000 feathers (0.1365 CANARY) under 21,000,000.
+- A separate tail of 0.3 CANARY (30,000,000 feathers) is added on top of the main subsidy at every height, including after the main subsidy is zero. The tail is not a floor and it is not capped.
+- From height 1, the combined subsidy (main plus tail) splits 85% / 10% / 5% (miner / bounty pool / canary ladder). Fees go to the miner only. Height 0 burns the combined subsidy in a `Null` output.
 - The bounty and ladder outputs cannot be spent in v0.1.
 
 ## Honesty

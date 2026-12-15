@@ -86,7 +86,10 @@ pub fn spawn(hooks: Hooks, peers: Arc<Mutex<Vec<String>>>) -> Result<Net, String
     let peers_thread = peers.clone();
     let ready_err = ready_tx.clone();
     std::thread::spawn(move || {
-        let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
             Ok(rt) => rt,
             Err(err) => {
                 let _ = ready_err.send(Err(err.to_string()));
@@ -141,7 +144,11 @@ async fn run(
         .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(60 * 60)))
         .build();
     swarm
-        .listen_on("/ip4/127.0.0.1/tcp/0".parse().map_err(|e: libp2p::multiaddr::Error| e.to_string())?)
+        .listen_on(
+            "/ip4/127.0.0.1/tcp/0"
+                .parse()
+                .map_err(|e: libp2p::multiaddr::Error| e.to_string())?,
+        )
         .map_err(|e| e.to_string())?;
 
     let mut announced = false;
@@ -278,10 +285,12 @@ fn handle_response(
             }
             heights.insert(peer, height);
             if height > local.height {
-                swarm
-                    .behaviour_mut()
-                    .proto
-                    .send_request(&peer, Req::GetBlock { height: local.height + 1 });
+                swarm.behaviour_mut().proto.send_request(
+                    &peer,
+                    Req::GetBlock {
+                        height: local.height + 1,
+                    },
+                );
             }
         }
         Resp::Block { checksum, body } => {
@@ -290,10 +299,12 @@ fn handle_response(
             }
             let local = (hooks.tip)();
             if heights.get(&peer).copied().unwrap_or(0) > local.height {
-                swarm
-                    .behaviour_mut()
-                    .proto
-                    .send_request(&peer, Req::GetBlock { height: local.height + 1 });
+                swarm.behaviour_mut().proto.send_request(
+                    &peer,
+                    Req::GetBlock {
+                        height: local.height + 1,
+                    },
+                );
             }
         }
         Resp::Ack | Resp::Missing => {}

@@ -18,7 +18,11 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
+
+/// Wallet secrets are dropped after this much time with no wallet RPC.
+pub const AUTOLOCK: Duration = Duration::from_secs(10 * 60);
 
 pub struct NodeConfig {
     pub datadir: PathBuf,
@@ -44,6 +48,8 @@ struct Shared {
     fast_kdf: bool,
     cmd: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Cmd>>>,
     peers: Arc<Mutex<Vec<String>>>,
+    pending_phrase: Mutex<Option<Zeroizing<String>>>,
+    last_activity: Mutex<Instant>,
 }
 
 pub struct Node {
@@ -62,7 +68,9 @@ impl Node {
         }
         std::fs::create_dir_all(&config.datadir).map_err(|e| e.to_string())?;
         let store = Store::open(&config.datadir.join("chain.redb")).map_err(|e| e.to_string())?;
-        let chain = store.load(config.params.clone()).map_err(|e| e.to_string())?;
+        let chain = store
+            .load(config.params.clone())
+            .map_err(|e| e.to_string())?;
         let wallet_path = config.datadir.join("wallet.json");
         let wallet = if wallet_path.exists() {
             Some(Wallet::load(&wallet_path).map_err(|e| e.to_string())?)
@@ -84,6 +92,8 @@ impl Node {
             fast_kdf: config.fast_kdf,
             cmd: Mutex::new(None),
             peers: Arc::new(Mutex::new(Vec::new())),
+            pending_phrase: Mutex::new(None),
+            last_activity: Mutex::new(Instant::now()),
         });
         let hooks = hooks(shared.clone());
         let net = spawn(hooks, shared.peers.clone())?;
@@ -91,6 +101,8 @@ impl Node {
         let rpc = rpc::serve(shared.clone(), config.rpc_port)?;
         let miner = shared.clone();
         std::thread::spawn(move || miner_loop(miner));
+        let watcher = shared.clone();
+        std::thread::spawn(move || autolock_loop(watcher));
         Ok(Self { shared, net, rpc })
     }
 
@@ -102,7 +114,11 @@ impl Node {
         self.rpc
     }
 
-    pub fn rpc(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+    pub fn rpc(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
         rpc::request(self.rpc, method, params)
     }
 
@@ -191,6 +207,22 @@ fn hooks(shared: Arc<Shared>) -> Hooks {
     }
 }
 
+fn autolock_loop(shared: Arc<Shared>) {
+    while !shared.stop.load(Ordering::Relaxed) {
+        // Wake often so Node::drop can drop the database lock within its 3s wait.
+        for _ in 0..25 {
+            if shared.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let idle = shared.last_activity.lock().unwrap().elapsed();
+        if idle >= AUTOLOCK {
+            shared.lock_wallet();
+        }
+    }
+}
+
 fn miner_loop(shared: Arc<Shared>) {
     while !shared.stop.load(Ordering::Relaxed) {
         if !shared.mining.load(Ordering::Relaxed) {
@@ -270,6 +302,91 @@ impl Shared {
         Ok(id)
     }
 
+    fn touch(&self) {
+        *self.last_activity.lock().unwrap() = Instant::now();
+    }
+
+    fn lock_wallet(&self) {
+        if let Some(wallet) = self.wallet.lock().unwrap().as_mut() {
+            wallet.lock();
+        }
+    }
+
+    fn wallet_status(&self) -> (bool, bool) {
+        match self.wallet.lock().unwrap().as_ref() {
+            Some(wallet) => (true, wallet.is_unlocked()),
+            None => (false, false),
+        }
+    }
+
+    fn draft_wallet(&self) -> Result<String, String> {
+        if self.wallet_path.exists() {
+            return Err("a wallet already exists in this datadir".into());
+        }
+        let mnemonic = canary_crypto::new_mnemonic().map_err(|e| e.to_string())?;
+        let phrase = mnemonic.phrase();
+        *self.pending_phrase.lock().unwrap() = Some(Zeroizing::new(phrase.clone()));
+        Ok(phrase)
+    }
+
+    fn cancel_draft(&self) {
+        *self.pending_phrase.lock().unwrap() = None;
+    }
+
+    fn seal_wallet(&self, password: &str, passphrase: &str) -> Result<(), String> {
+        let pending = self
+            .pending_phrase
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or("no wallet draft")?;
+        let wallet =
+            match Wallet::restore_with_passphrase(&pending, password, self.kdf(), passphrase) {
+                Ok(wallet) => wallet,
+                Err(err) => {
+                    *self.pending_phrase.lock().unwrap() = Some(pending);
+                    return Err(err.to_string());
+                }
+            };
+        Self::save_wallet(&wallet, &self.wallet_path)?;
+        *self.wallet.lock().unwrap() = Some(wallet);
+        self.touch();
+        Ok(())
+    }
+
+    fn unlock_wallet(&self, password: &str, passphrase: &str) -> Result<(), String> {
+        let mut slot = self.wallet.lock().unwrap();
+        let wallet = slot.as_mut().ok_or("no wallet")?;
+        wallet
+            .unlock_with_passphrase(password, passphrase)
+            .map_err(|e| e.to_string())?;
+        drop(slot);
+        self.touch();
+        Ok(())
+    }
+
+    fn migrate(&self) -> Result<(String, String), String> {
+        self.touch();
+        let tx = {
+            let mut slot = self.wallet.lock().unwrap();
+            let wallet = slot.as_mut().ok_or("no wallet")?;
+            let chain = self.chain.lock().unwrap();
+            let tx = wallet.migrate(&chain, false).map_err(|e| e.to_string())?;
+            drop(chain);
+            Self::save_wallet(wallet, &self.wallet_path)?;
+            tx
+        };
+        let id = self.accept_tx(tx, true)?;
+        let address = self
+            .wallet
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|wallet| wallet.last_address())
+            .unwrap_or_default();
+        Ok((hex::encode(id.0), address))
+    }
+
     fn kdf(&self) -> KdfParams {
         if self.fast_kdf {
             KdfParams::fast_for_tests()
@@ -283,13 +400,21 @@ impl Shared {
     }
 
     fn create_wallet(&self, password: &str) -> Result<String, String> {
+        self.create_wallet_with(password, "")
+    }
+
+    fn create_wallet_with(&self, password: &str, passphrase: &str) -> Result<String, String> {
         if self.wallet_path.exists() {
             return Err("a wallet already exists in this datadir".into());
         }
-        let (mut wallet, phrase) = Wallet::create(password, self.kdf()).map_err(|e| e.to_string())?;
-        wallet.new_address(canary_primitives::SchemeId::Falcon512).map_err(|e| e.to_string())?;
+        let (mut wallet, phrase) = Wallet::create_with_passphrase(password, self.kdf(), passphrase)
+            .map_err(|e| e.to_string())?;
+        wallet
+            .new_address(canary_primitives::SchemeId::Falcon512)
+            .map_err(|e| e.to_string())?;
         Self::save_wallet(&wallet, &self.wallet_path)?;
         *self.wallet.lock().unwrap() = Some(wallet);
+        self.touch();
         Ok(phrase)
     }
 
@@ -300,6 +425,8 @@ impl Shared {
             .new_address(canary_primitives::SchemeId::Falcon512)
             .map_err(|e| e.to_string())?;
         Self::save_wallet(wallet, &self.wallet_path)?;
+        drop(slot);
+        self.touch();
         Ok(address)
     }
 
@@ -308,12 +435,15 @@ impl Shared {
             let mut slot = self.wallet.lock().unwrap();
             let wallet = slot.as_mut().ok_or("no wallet")?;
             let chain = self.chain.lock().unwrap();
-            let tx = wallet.send_canary(&chain, to, amount).map_err(|e| e.to_string())?;
+            let tx = wallet
+                .send_canary(&chain, to, amount)
+                .map_err(|e| e.to_string())?;
             drop(chain);
             Self::save_wallet(wallet, &self.wallet_path)?;
             tx
         };
         let id = self.accept_tx(tx, true)?;
+        self.touch();
         Ok(hex::encode(id.0))
     }
 
@@ -326,6 +456,7 @@ impl Shared {
             *self.payout.lock().unwrap() = Some(script);
         }
         self.mining.store(on, Ordering::Relaxed);
+        self.touch();
         Ok(())
     }
 }
@@ -352,7 +483,9 @@ pub fn run_devnet() -> Result<String, String> {
     let c = Node::start(mk("c"))?;
     b.dial(a.listen());
     c.dial(a.listen());
-    wait_until("peers", || b.peer_count() >= 1 && c.peer_count() >= 1 && a.peer_count() >= 1)?;
+    wait_until("peers", || {
+        b.peer_count() >= 1 && c.peer_count() >= 1 && a.peer_count() >= 1
+    })?;
     let phrase = a.create_wallet("devnet-password")?;
     assert_eq!(phrase.split_whitespace().count(), 24);
     b.create_wallet("devnet-password")?;
@@ -361,7 +494,9 @@ pub fn run_devnet() -> Result<String, String> {
     wait_until("a has matured coinbase", || a.height() >= 2)?;
     a.set_mining(false)?;
     let target = a.height();
-    wait_until("peers catch the miner", || b.height() >= target && c.height() >= target)?;
+    wait_until("peers catch the miner", || {
+        b.height() >= target && c.height() >= target
+    })?;
     let before = a.balance()?;
     if before == 0 {
         return Err("miner balance is still zero after two blocks".into());
@@ -401,7 +536,10 @@ pub fn run_devnet() -> Result<String, String> {
     drop(c);
     let c2 = Node::start(mk("c"))?;
     if c2.height() < height {
-        return Err(format!("reload height {} lost blocks below {height}", c2.height()));
+        return Err(format!(
+            "reload height {} lost blocks below {height}",
+            c2.height()
+        ));
     }
     if c2.balance_of(&bob)? != 100_000_000 {
         return Err(format!(

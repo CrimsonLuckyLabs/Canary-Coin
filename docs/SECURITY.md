@@ -13,8 +13,8 @@ Nothing in this repository has been audited. The devnet is for development on on
 - Witness pruning trusts the local database. A database written by someone else is not authenticated. Signature checks are skipped only when every non-coinbase witness is empty.
 - libp2p floods blocks and transactions to connected peers and pulls missing heights one block at a time. Gossipsub, peer scoring, and eclipse resistance are not built. A BLAKE3 checksum on the frame is not a consensus hash. The node checks SHA3-256, the Merkle root, and the lattice witness after decode.
 - JSON-RPC binds to `127.0.0.1` and has no authentication and no TLS. Anyone who can reach the port can spend an unlocked wallet.
-- The wallet encryption is Argon2id (19 MiB, t=2, p=1) and XChaCha20-Poly1305. Tests and the devnet scenario use a tiny KDF. The CLI node uses the 19 MiB parameters. Secrets are zeroized when the wallet locks; the UI does not yet expose a lock button, and `createwallet` leaves the wallet unlocked in the node process.
-- The v0.1 UI uses an empty BIP39 passphrase. The password only wraps the seed on disk.
+- The wallet encryption is Argon2id (19 MiB, t=2, p=1) and XChaCha20-Poly1305. Tests and the devnet scenario use a tiny KDF. The CLI node uses the 19 MiB parameters. Lock drops the decrypted words, the BIP39 passphrase, and the cached keypairs. The UI has a Lock control, and both the UI and the node drop those secrets after 10 minutes without wallet activity. `createwallet` still leaves the wallet unlocked until that happens.
+- An optional BIP39 passphrase is not stored in the wallet file. The file stores a seed tag so the wrong passphrase fails unlock. The words without that passphrase derive a different wallet. The encryption password does not recover a forgotten passphrase.
 - Code signing is not done. See [SIGNING.md](SIGNING.md).
 
 ## Cryptography crates

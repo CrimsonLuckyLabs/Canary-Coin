@@ -308,8 +308,8 @@ fn encode_script(script: &Script, out: &mut Vec<u8>) {
 fn decode_script(input: &mut &[u8]) -> Result<Script, Error> {
     match take_u8(input).map_err(|_| Error::Codec)? {
         0 => {
-            let scheme = SchemeId::from_u8(take_u8(input).map_err(|_| Error::Codec)?)
-                .ok_or(Error::Codec)?;
+            let scheme =
+                SchemeId::from_u8(take_u8(input).map_err(|_| Error::Codec)?).ok_or(Error::Codec)?;
             let pk_hash = take_hash(input).map_err(|_| Error::Codec)?;
             let backup_hash = take_hash(input).map_err(|_| Error::Codec)?;
             Ok(Script::PayToKey {
@@ -356,8 +356,8 @@ fn decode_witness(input: &mut &[u8]) -> Result<Witness, Error> {
     match take_u8(input).map_err(|_| Error::Codec)? {
         0 => Ok(Witness::Empty),
         1 => {
-            let scheme = SchemeId::from_u8(take_u8(input).map_err(|_| Error::Codec)?)
-                .ok_or(Error::Codec)?;
+            let scheme =
+                SchemeId::from_u8(take_u8(input).map_err(|_| Error::Codec)?).ok_or(Error::Codec)?;
             Ok(Witness::Standard {
                 scheme,
                 public: take_bytes(input, MAX_WITNESS).map_err(|_| Error::Codec)?,

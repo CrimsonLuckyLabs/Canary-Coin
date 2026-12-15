@@ -26,7 +26,9 @@ impl RngCore for RefuseRng {
         panic!("SLH-DSA deterministic signing must not draw randomness");
     }
     fn try_fill_bytes(&mut self, _dest: &mut [u8]) -> Result<(), RngError> {
-        Err(RngError::from(NonZeroU32::new(RngError::CUSTOM_START).unwrap()))
+        Err(RngError::from(
+            NonZeroU32::new(RngError::CUSTOM_START).unwrap(),
+        ))
     }
 }
 
@@ -39,7 +41,10 @@ pub fn keygen(subseed: &[u8; 32]) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), Error
     let sk_prf: [u8; N] = expanded[N..2 * N].try_into().unwrap();
     let pk_seed: [u8; N] = expanded[2 * N..].try_into().unwrap();
     let (pk, sk) = slh_dsa_shake_128s::KG::keygen_from_seed::<N>(&sk_seed, &sk_prf, &pk_seed);
-    Ok((pk.into_bytes().to_vec(), Zeroizing::new(sk.into_bytes().to_vec())))
+    Ok((
+        pk.into_bytes().to_vec(),
+        Zeroizing::new(sk.into_bytes().to_vec()),
+    ))
 }
 
 pub fn sign(secret: &[u8], message: &[u8]) -> Result<Vec<u8>, Error> {

@@ -56,7 +56,9 @@ impl Mempool {
         let mut output_sum = 0u64;
         for input in &tx.inputs {
             let entry = chain.utxo(&input.prev).ok_or(MempoolError::MissingInput)?;
-            input_sum = input_sum.checked_add(entry.value).ok_or(MempoolError::Consensus)?;
+            input_sum = input_sum
+                .checked_add(entry.value)
+                .ok_or(MempoolError::Consensus)?;
         }
         for output in &tx.outputs {
             output_sum = output_sum
@@ -155,13 +157,7 @@ fn witnesses_ok(chain: &Chain, tx: &Tx) -> bool {
         let Some(entry) = chain.utxo(&input.prev) else {
             return false;
         };
-        let msg = sighash(
-            &chain.genesis(),
-            tx,
-            index,
-            entry.value,
-            &entry.script,
-        );
+        let msg = sighash(&chain.genesis(), tx, index, entry.value, &entry.script);
         if !verify_entry(entry, &input.witness, &msg, chain) {
             return false;
         }
@@ -211,7 +207,14 @@ fn verify_entry(
                 && backup_hash(public) == *want
                 && verify(SchemeId::SlhDsaShake128s, public, &msg.0, signature).is_ok()
         }
-        (Script::Vault { pk_hash: want }, Witness::Standard { scheme, public, signature }) => {
+        (
+            Script::Vault { pk_hash: want },
+            Witness::Standard {
+                scheme,
+                public,
+                signature,
+            },
+        ) => {
             *scheme == SchemeId::SlhDsaShake128s
                 && pk_hash(*scheme, public) == *want
                 && verify(*scheme, public, &msg.0, signature).is_ok()

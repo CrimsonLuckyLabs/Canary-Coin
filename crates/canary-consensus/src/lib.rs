@@ -13,8 +13,9 @@ mod types;
 pub use chain::{Apply, ApplyResult, Chain, UtxoEntry};
 pub use error::Error;
 pub use rules::{
-    block_work, canary_status, required_work, split_subsidy, subsidy, CanaryState, CanaryStatus,
-    NetworkParams, WorkParams, HALVING_INTERVAL, INITIAL_SUBSIDY, TAIL_SUBSIDY,
+    block_work, canary_status, main_subsidy, required_work, split_subsidy, subsidy, CanaryState,
+    CanaryStatus, NetworkParams, WorkParams, HALVING_INTERVAL, INITIAL_SUBSIDY,
+    MAIN_SUPPLY_FEATHERS, TAIL_SUBSIDY,
 };
 #[cfg(test)]
 mod tests;

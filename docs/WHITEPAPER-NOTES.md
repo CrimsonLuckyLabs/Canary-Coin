@@ -32,9 +32,11 @@ Each block moves the lottery target by the ratio of the observed header gap to t
 
 ## Money
 
-`1 CANARY = 100_000_000` feathers. The initial subsidy is `1_000_000_000` feathers. The tail is `30_000_000` feathers. The halving interval is `1_051_200` blocks. Era 0 through 5 are pre-tail. Era 5 pays `31_250_000` feathers, which is still above the tail. Era 6 would pay `15_625_000`, so the tail applies from then on. Summing the pre-tail eras gives exactly `20_695_500` CANARY. The code does not round this to 21 million.
+`1 CANARY = 100_000_000` feathers. The main subsidy starts at `1_000_000_000` feathers and halves every `1_050_000` blocks by an integer right shift (`initial >> era`), the same rule Bitcoin uses, until the shift is zero. Era 29 pays 1 feather. Era 30 pays 0. The sum over every non-zero era is exactly `2_099_999_986_350_000` feathers, or 20,999,999.8635 CANARY. The gap under 21,000,000 CANARY is `1_050_000 * popcount(1_000_000_000) = 13_650_000` feathers, which is 0.1365 CANARY.
 
-Height 0 burns the full subsidy in a `Null` output. From height 1 the coinbase has three outputs: miner (85% plus fees), bounty treasury (10%), ladder treasury (5%). Treasury and `Null` outputs are unspendable in v0.1. Bounty distribution and ladder spend rules are not built.
+The tail is a separate stream of `30_000_000` feathers (0.3 CANARY) added at every height, including height 0 and including heights where the main subsidy is already zero. It is not a floor under the halved reward, and it is not included in the 20,999,999.8635 figure. The tail has no cap.
+
+Height 0 burns the combined subsidy (main plus tail, 10.3 CANARY) in a `Null` output. From height 1 the coinbase has three outputs that split that combined amount: miner (85% plus fees), bounty treasury (10%), ladder treasury (5%). Any remainder of the integer split goes to the miner. Treasury and `Null` outputs are unspendable in v0.1. Bounty distribution and ladder spend rules are not built.
 
 Consensus accepts a zero fee. The mempool and the wallet require `relay_fee_feathers_per_byte` (1 on devnet) times the canonical encoding length. Fees are feathers, not a fraction of a CANARY in the protocol.
 
@@ -44,7 +46,7 @@ Coinbase maturity is 1 block on devnet and 100 on the mainnet draft. A transacti
 
 Addresses are Bech32m with human-readable part `canary`, so they start with `canary1`. A standard address commits to `H(scheme || pubkey)` and `H(SPHINCS+ backup pubkey)` from the same seed index. The full public key appears only in the spend. A vault address is SLH-DSA only and is opt-in. Hashes are SHA3-256 and 256 bits wide.
 
-The mnemonic is 24 BIP39 words from 256 bits of OS entropy. The BIP39 seed (optional passphrase; the v0.1 UI uses an empty passphrase, and the password only encrypts the seed at rest) is split by
+The mnemonic is 24 BIP39 words from 256 bits of OS entropy. An optional BIP39 passphrase is mixed in by the standard BIP39 PBKDF2. The wallet file stores the words, encrypted, and a SHA3-256 tag of the resulting seed so a wrong passphrase is rejected. The passphrase itself is not written to disk. Losing it means the words open a different wallet. The encryption password only unwraps the local file. The seed is split by
 
 `SHAKE256("canary-subseed-v1" || master || scheme || index)`.
 

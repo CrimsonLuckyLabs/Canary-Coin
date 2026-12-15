@@ -163,7 +163,13 @@ fn sign_with(
     let mut sig = vec![0u8; sig_max];
     let mut siglen = 0usize;
     let rc = with_tape(b"canary-falcon-sign-v1", &[sk, msg], || unsafe {
-        f(sig.as_mut_ptr(), &mut siglen, msg.as_ptr(), msg.len(), sk.as_ptr())
+        f(
+            sig.as_mut_ptr(),
+            &mut siglen,
+            msg.as_ptr(),
+            msg.len(),
+            sk.as_ptr(),
+        )
     })?;
     if rc != 0 || siglen == 0 || siglen > sig.len() {
         return Err(Error::Keygen);

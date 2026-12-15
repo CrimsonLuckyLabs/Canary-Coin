@@ -602,6 +602,7 @@ dependencies = [
  "hex",
  "serde_json",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

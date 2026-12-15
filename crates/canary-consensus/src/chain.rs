@@ -133,7 +133,10 @@ impl Chain {
     }
 
     pub fn tip_time(&self) -> u64 {
-        self.blocks.get(&self.tip).map(|b| b.header.time).unwrap_or(0)
+        self.blocks
+            .get(&self.tip)
+            .map(|b| b.header.time)
+            .unwrap_or(0)
     }
 
     pub fn canary(&self) -> &CanaryState {
@@ -318,7 +321,11 @@ impl Chain {
             .cloned()
             .ok_or(Error::BadParent)?;
         let new_work = parent_work + block_work(&block.header);
-        let tip_work = self.work.get(&self.tip).cloned().unwrap_or(BigUint::from(0u32));
+        let tip_work = self
+            .work
+            .get(&self.tip)
+            .cloned()
+            .unwrap_or(BigUint::from(0u32));
         let better = new_work > tip_work || (new_work == tip_work && hash < self.tip);
         self.blocks.insert(hash, block);
         self.work.insert(hash, new_work);
@@ -460,12 +467,7 @@ impl Chain {
             .cloned()
             .unwrap_or(BigUint::from(0u32));
         let canary_before = self.canary.clone();
-        self.canary = advance_canary(
-            &canary_before,
-            height,
-            block.header.dimension,
-            &self.params,
-        );
+        self.canary = advance_canary(&canary_before, height, block.header.dimension, &self.params);
         for (op, _) in &delta.spent {
             self.remove_utxo(op);
         }
@@ -483,7 +485,8 @@ impl Chain {
                 canary_before,
             },
         );
-        self.work.insert(hash, parent_work + block_work(&block.header));
+        self.work
+            .insert(hash, parent_work + block_work(&block.header));
         self.height_of.insert(hash, height);
         self.canon.push(hash);
         self.tip = hash;
@@ -631,15 +634,15 @@ impl Chain {
                 if entry.coinbase && height - entry.height < self.params.coinbase_maturity {
                     return Err(Error::Immature);
                 }
-                let msg = sighash(
-                    &self.genesis,
-                    tx,
-                    index,
-                    entry.value,
-                    &entry.script,
-                );
+                let msg = sighash(&self.genesis, tx, index, entry.value, &entry.script);
                 if check_sigs {
-                    check_witness(&entry.script, &input.witness, &msg, &self.canary, &self.params)?;
+                    check_witness(
+                        &entry.script,
+                        &input.witness,
+                        &msg,
+                        &self.canary,
+                        &self.params,
+                    )?;
                 }
                 input_sum = input_sum.checked_add(entry.value).ok_or(Error::Tx)?;
                 resolved.push((input.prev.clone(), entry));
@@ -657,9 +660,7 @@ impl Chain {
             // Fee is feathers destroyed by this transaction (inputs minus
             // outputs). Relay policy prices it per byte; consensus only
             // requires that the transaction does not create feathers.
-            fee = fee
-                .checked_add(input_sum - output_sum)
-                .ok_or(Error::Tx)?;
+            fee = fee.checked_add(input_sum - output_sum).ok_or(Error::Tx)?;
             let txid = tx.txid();
             for (op, entry) in resolved {
                 if created.remove(&op).is_none() {
@@ -785,7 +786,8 @@ fn check_witness(
             if canary_crypto::pk_hash(*scheme, public) != *pk_hash {
                 return Err(Error::Witness);
             }
-            canary_crypto::verify(*scheme, public, &sighash.0, signature).map_err(|_| Error::Witness)
+            canary_crypto::verify(*scheme, public, &sighash.0, signature)
+                .map_err(|_| Error::Witness)
         }
         (
             Script::PayToKey {
@@ -795,18 +797,12 @@ fn check_witness(
             },
             Witness::Emergency { public, signature },
         ) => {
-            let allowed =
-                status == CanaryStatus::Red || canary.disabled[*scheme as u8 as usize];
+            let allowed = status == CanaryStatus::Red || canary.disabled[*scheme as u8 as usize];
             if !allowed || canary_crypto::backup_hash(public) != *backup_hash {
                 return Err(Error::Witness);
             }
-            canary_crypto::verify(
-                SchemeId::SlhDsaShake128s,
-                public,
-                &sighash.0,
-                signature,
-            )
-            .map_err(|_| Error::Witness)
+            canary_crypto::verify(SchemeId::SlhDsaShake128s, public, &sighash.0, signature)
+                .map_err(|_| Error::Witness)
         }
         (
             Script::Vault { pk_hash },
@@ -822,7 +818,8 @@ fn check_witness(
             if canary_crypto::pk_hash(SchemeId::SlhDsaShake128s, public) != *pk_hash {
                 return Err(Error::Witness);
             }
-            canary_crypto::verify(*scheme, public, &sighash.0, signature).map_err(|_| Error::Witness)
+            canary_crypto::verify(*scheme, public, &sighash.0, signature)
+                .map_err(|_| Error::Witness)
         }
         _ => Err(Error::Witness),
     }

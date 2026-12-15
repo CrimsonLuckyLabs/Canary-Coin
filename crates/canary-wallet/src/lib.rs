@@ -8,11 +8,9 @@ use canary_consensus::{sighash, Chain, OutPoint, Script, Tx, TxIn, TxOut, UtxoEn
 use canary_crypto::{
     address_for, backup_hash, decode_address, decrypt_blob, encrypt_blob, keygen, max_sig_len,
     mnemonic_from_phrase, new_mnemonic, pk_hash, public_len, sign, subseed, AddressKind,
-    EncryptedBlob, KdfParams, Keypair, Mnemonic,
+    EncryptedBlob, KdfParams, Keypair,
 };
-use canary_primitives::{
-    fee_feathers, parse_coin, SchemeId, FEATHERS_PER_CANARY,
-};
+use canary_primitives::{fee_feathers, parse_coin, Hash, SchemeId, FEATHERS_PER_CANARY};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -44,6 +42,9 @@ struct Known {
 struct Meta {
     next_index: u32,
     known: Vec<Known>,
+    /// SHA3-256 of the BIP39 seed. Detects a wrong passphrase without storing it.
+    #[serde(default)]
+    seed_tag: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -58,7 +59,7 @@ struct FileBody {
 }
 
 struct Opened {
-    mnemonic: Mnemonic,
+    phrase: Zeroizing<String>,
     passphrase: Zeroizing<String>,
     cache: HashMap<(u8, u32), Keypair>,
 }
@@ -71,31 +72,53 @@ pub struct Wallet {
 
 impl Wallet {
     pub fn create(password: &str, kdf: KdfParams) -> Result<(Self, String), WalletError> {
+        Self::create_with_passphrase(password, kdf, "")
+    }
+
+    pub fn create_with_passphrase(
+        password: &str,
+        kdf: KdfParams,
+        passphrase: &str,
+    ) -> Result<(Self, String), WalletError> {
         let mnemonic = new_mnemonic().map_err(|e| WalletError::Message(e.to_string()))?;
         let phrase = mnemonic.phrase();
-        let blob = encrypt_blob(password.as_bytes(), phrase.as_bytes(), kdf)
-            .map_err(|e| WalletError::Message(e.to_string()))?;
-        let wallet = Self {
-            meta: Meta::default(),
-            opened: Some(Opened {
-                mnemonic,
-                passphrase: Zeroizing::new(String::new()),
-                cache: HashMap::new(),
-            }),
-            blob,
-        };
+        let wallet = Self::open_new(&phrase, password, passphrase, kdf)?;
         Ok((wallet, phrase))
     }
 
     pub fn restore(phrase: &str, password: &str, kdf: KdfParams) -> Result<Self, WalletError> {
-        let mnemonic = mnemonic_from_phrase(phrase).map_err(|e| WalletError::Message(e.to_string()))?;
+        Self::restore_with_passphrase(phrase, password, kdf, "")
+    }
+
+    /// `passphrase` is the optional BIP39 passphrase. It is not written to disk.
+    /// Losing it means the 24 words open a different wallet.
+    pub fn restore_with_passphrase(
+        phrase: &str,
+        password: &str,
+        kdf: KdfParams,
+        passphrase: &str,
+    ) -> Result<Self, WalletError> {
+        Self::open_new(phrase, password, passphrase, kdf)
+    }
+
+    fn open_new(
+        phrase: &str,
+        password: &str,
+        passphrase: &str,
+        kdf: KdfParams,
+    ) -> Result<Self, WalletError> {
+        let mnemonic =
+            mnemonic_from_phrase(phrase).map_err(|e| WalletError::Message(e.to_string()))?;
+        let master = mnemonic.to_seed(passphrase);
         let blob = encrypt_blob(password.as_bytes(), phrase.as_bytes(), kdf)
             .map_err(|e| WalletError::Message(e.to_string()))?;
+        let mut meta = Meta::default();
+        meta.seed_tag = seed_tag(&*master);
         Ok(Self {
-            meta: Meta::default(),
+            meta,
             opened: Some(Opened {
-                mnemonic,
-                passphrase: Zeroizing::new(String::new()),
+                phrase: Zeroizing::new(phrase.to_string()),
+                passphrase: Zeroizing::new(passphrase.to_string()),
                 cache: HashMap::new(),
             }),
             blob,
@@ -117,13 +140,16 @@ impl Wallet {
             nonce: hex::encode(self.blob.nonce),
             ciphertext: hex::encode(&self.blob.ciphertext),
         };
-        let text = serde_json::to_string_pretty(&body).map_err(|e| WalletError::Message(e.to_string()))?;
+        let text =
+            serde_json::to_string_pretty(&body).map_err(|e| WalletError::Message(e.to_string()))?;
         std::fs::write(path, text).map_err(|e| WalletError::Message(e.to_string()))
     }
 
     pub fn load(path: &Path) -> Result<Self, WalletError> {
-        let text = std::fs::read_to_string(path).map_err(|e| WalletError::Message(e.to_string()))?;
-        let body: FileBody = serde_json::from_str(&text).map_err(|e| WalletError::Message(e.to_string()))?;
+        let text =
+            std::fs::read_to_string(path).map_err(|e| WalletError::Message(e.to_string()))?;
+        let body: FileBody =
+            serde_json::from_str(&text).map_err(|e| WalletError::Message(e.to_string()))?;
         let salt = hex_array::<16>(&body.salt)?;
         let nonce = hex_array::<24>(&body.nonce)?;
         Ok(Self {
@@ -137,19 +163,44 @@ impl Wallet {
                 },
                 salt,
                 nonce,
-                ciphertext: hex::decode(&body.ciphertext).map_err(|e| WalletError::Message(e.to_string()))?,
+                ciphertext: hex::decode(&body.ciphertext)
+                    .map_err(|e| WalletError::Message(e.to_string()))?,
             },
         })
     }
 
     pub fn unlock(&mut self, password: &str) -> Result<(), WalletError> {
+        self.unlock_with_passphrase(password, "")
+    }
+
+    pub fn unlock_with_passphrase(
+        &mut self,
+        password: &str,
+        passphrase: &str,
+    ) -> Result<(), WalletError> {
         let plain = decrypt_blob(password.as_bytes(), &self.blob)
             .map_err(|_| WalletError::Message("wrong password".into()))?;
-        let phrase = String::from_utf8(plain.to_vec()).map_err(|e| WalletError::Message(e.to_string()))?;
-        let mnemonic = mnemonic_from_phrase(&phrase).map_err(|e| WalletError::Message(e.to_string()))?;
+        let phrase =
+            String::from_utf8(plain.to_vec()).map_err(|e| WalletError::Message(e.to_string()))?;
+        let mnemonic =
+            mnemonic_from_phrase(&phrase).map_err(|e| WalletError::Message(e.to_string()))?;
+        let master = mnemonic.to_seed(passphrase);
+        let tag = seed_tag(&*master);
+        if self.meta.seed_tag.is_empty() {
+            if !passphrase.is_empty() {
+                return Err(WalletError::Message(
+                    "this wallet was created without a BIP39 passphrase".into(),
+                ));
+            }
+            self.meta.seed_tag = tag;
+        } else if tag != self.meta.seed_tag {
+            return Err(WalletError::Message(
+                "passphrase does not match this wallet".into(),
+            ));
+        }
         self.opened = Some(Opened {
-            mnemonic,
-            passphrase: Zeroizing::new(String::new()),
+            phrase: Zeroizing::new(phrase),
+            passphrase: Zeroizing::new(passphrase.to_string()),
             cache: HashMap::new(),
         });
         Ok(())
@@ -197,11 +248,21 @@ impl Wallet {
     }
 
     /// Pay `amount` feathers to `address`. The fee is `relay_fee_feathers_per_byte` times the encoded size.
-    pub fn send(&mut self, chain: &Chain, address: &str, amount_feathers: u64) -> Result<Tx, WalletError> {
+    pub fn send(
+        &mut self,
+        chain: &Chain,
+        address: &str,
+        amount_feathers: u64,
+    ) -> Result<Tx, WalletError> {
         self.spend(chain, script_from_address(address)?, amount_feathers, false)
     }
 
-    pub fn send_canary(&mut self, chain: &Chain, address: &str, amount: &str) -> Result<Tx, WalletError> {
+    pub fn send_canary(
+        &mut self,
+        chain: &Chain,
+        address: &str,
+        amount: &str,
+    ) -> Result<Tx, WalletError> {
         let feathers = parse_coin(amount).map_err(|_| WalletError::Message("bad amount".into()))?;
         self.send(chain, address, feathers)
     }
@@ -224,7 +285,13 @@ impl Wallet {
         self.finish(chain, inputs, dest, None, force)
     }
 
-    fn spend(&mut self, chain: &Chain, dest: Script, amount: u64, emergency: bool) -> Result<Tx, WalletError> {
+    fn spend(
+        &mut self,
+        chain: &Chain,
+        dest: Script,
+        amount: u64,
+        emergency: bool,
+    ) -> Result<Tx, WalletError> {
         let inputs = self.collect(chain, None, amount.saturating_add(100_000))?;
         self.finish(chain, inputs, dest, Some(amount), emergency)
     }
@@ -242,8 +309,12 @@ impl Wallet {
         }
         let rate = chain.params().relay_fee_feathers_per_byte;
         let sum: u64 = inputs.iter().map(|(_, e, _)| e.value).sum();
-        let scheme = SchemeId::from_u8(inputs[0].2.scheme).ok_or_else(|| WalletError::Message("scheme".into()))?;
-        if inputs.iter().any(|(_, _, known)| known.scheme != scheme as u8) {
+        let scheme = SchemeId::from_u8(inputs[0].2.scheme)
+            .ok_or_else(|| WalletError::Message("scheme".into()))?;
+        if inputs
+            .iter()
+            .any(|(_, _, known)| known.scheme != scheme as u8)
+        {
             return Err(WalletError::Message(
                 "this spend mixes schemes; send a smaller amount so one scheme pays it".into(),
             ));
@@ -258,7 +329,8 @@ impl Wallet {
         self.meta.next_index += 1;
         let change_script = script_of(&change_known);
         let estimate = estimated_size(inputs.len(), 2, scheme);
-        let mut fee = fee_feathers(estimate, rate).ok_or_else(|| WalletError::Message("fee".into()))?;
+        let mut fee =
+            fee_feathers(estimate, rate).ok_or_else(|| WalletError::Message("fee".into()))?;
         for _ in 0..6 {
             let pay = match amount {
                 Some(value) => value,
@@ -268,9 +340,21 @@ impl Wallet {
                 return Err(WalletError::Funds);
             }
             let change = sum - pay - fee;
-            let tx = self.sign_tx(chain, &inputs, &dest, pay, &change_script, change, emergency)?;
+            let tx = self.sign_tx(
+                chain,
+                &inputs,
+                &dest,
+                pay,
+                &change_script,
+                change,
+                emergency,
+            )?;
             let need = fee_feathers(tx.encode().len() as u64, rate).unwrap_or(fee);
-            let paid = sum - tx.outputs.iter().map(|o| o.value).fold(0u64, u64::saturating_add);
+            let paid = sum
+                - tx.outputs
+                    .iter()
+                    .map(|o| o.value)
+                    .fold(0u64, u64::saturating_add);
             if paid >= need {
                 if change > 0 {
                     self.meta.known.push(change_known);
@@ -318,7 +402,8 @@ impl Wallet {
         };
         for (index, (op, entry, known)) in inputs.iter().enumerate() {
             let _ = op;
-            let scheme = SchemeId::from_u8(known.scheme).ok_or_else(|| WalletError::Message("scheme".into()))?;
+            let scheme = SchemeId::from_u8(known.scheme)
+                .ok_or_else(|| WalletError::Message("scheme".into()))?;
             let msg = sighash(&chain.genesis(), &tx, index, entry.value, &entry.script);
             if emergency {
                 let backup = self.keypair(SchemeId::SlhDsaShake128s, known.index)?;
@@ -330,7 +415,8 @@ impl Wallet {
                 };
             } else {
                 let key = self.keypair(scheme, known.index)?;
-                let sig = sign(scheme, &key.secret, &msg.0).map_err(|e| WalletError::Message(e.to_string()))?;
+                let sig = sign(scheme, &key.secret, &msg.0)
+                    .map_err(|e| WalletError::Message(e.to_string()))?;
                 tx.inputs[index].witness = Witness::Standard {
                     scheme,
                     public: key.public.clone(),
@@ -356,7 +442,9 @@ impl Wallet {
                 }
             }
             for (op, entry) in chain.unspent(&script_of(&known)) {
-                if entry.coinbase && chain.height() - entry.height < chain.params().coinbase_maturity {
+                if entry.coinbase
+                    && chain.height() - entry.height < chain.params().coinbase_maturity
+                {
                     continue;
                 }
                 sum = sum.saturating_add(entry.value);
@@ -396,12 +484,18 @@ impl Wallet {
         if let Some(hit) = opened.cache.get(&(scheme as u8, index)) {
             return Ok(hit.clone());
         }
-        let master = opened.mnemonic.to_seed(&opened.passphrase);
+        let mnemonic = mnemonic_from_phrase(&opened.phrase)
+            .map_err(|e| WalletError::Message(e.to_string()))?;
+        let master = mnemonic.to_seed(&opened.passphrase);
         let seed = subseed(&master, scheme, index);
         let kp = keygen(scheme, &seed).map_err(|e| WalletError::Message(e.to_string()))?;
         opened.cache.insert((scheme as u8, index), kp.clone());
         Ok(kp)
     }
+}
+
+fn seed_tag(master: &[u8]) -> String {
+    hex::encode(Hash::sha3(b"canary-seed-tag-v1", &[master]).0)
 }
 
 fn backup_allowed(chain: &Chain, scheme: SchemeId) -> bool {
@@ -473,5 +567,30 @@ mod tests {
         let restored = Wallet::restore(&phrase, "pw", KdfParams::fast_for_tests()).unwrap();
         assert_eq!(restored.meta.known.len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bip39_passphrase_changes_the_wallet_and_lock_drops_it() {
+        let (mut wallet, phrase) =
+            Wallet::create_with_passphrase("pw", KdfParams::fast_for_tests(), "correct horse")
+                .unwrap();
+        let address = wallet.new_address(SchemeId::Falcon512).unwrap();
+        wallet.lock();
+        assert!(!wallet.is_unlocked());
+        assert!(wallet.unlock("pw").is_err());
+        wallet
+            .unlock_with_passphrase("pw", "correct horse")
+            .unwrap();
+        let mut restored = Wallet::restore_with_passphrase(
+            &phrase,
+            "pw",
+            KdfParams::fast_for_tests(),
+            "correct horse",
+        )
+        .unwrap();
+        assert_eq!(restored.new_address(SchemeId::Falcon512).unwrap(), address);
+        let mut empty =
+            Wallet::restore(&phrase, "other-password", KdfParams::fast_for_tests()).unwrap();
+        assert_ne!(empty.new_address(SchemeId::Falcon512).unwrap(), address);
     }
 }
