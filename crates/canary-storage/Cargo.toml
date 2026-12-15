@@ -1,0 +1,16 @@
+[package]
+name = "canary-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Canary block store. Replay trusts pruned witnesses from this database only."
+
+[dependencies]
+canary-consensus = { workspace = true }
+canary-primitives = { workspace = true }
+redb = "2.6"
+thiserror = { workspace = true }
+
+[dev-dependencies]
+canary-crypto = { workspace = true }

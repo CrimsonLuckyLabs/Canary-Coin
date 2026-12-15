@@ -1,0 +1,20 @@
+[package]
+name = "canary-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Canary node: chain, mempool, libp2p, wallet, miner, and local JSON-RPC"
+
+[dependencies]
+canary-primitives = { workspace = true }
+canary-consensus = { workspace = true }
+canary-crypto = { workspace = true }
+canary-mempool = { workspace = true }
+canary-storage = { workspace = true }
+canary-p2p = { workspace = true }
+canary-wallet = { workspace = true }
+canary-miner = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }
+tokio = { version = "1", features = ["sync"] }

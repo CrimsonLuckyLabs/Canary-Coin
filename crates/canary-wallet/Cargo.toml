@@ -1,0 +1,20 @@
+[package]
+name = "canary-wallet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Canary wallet: seeded Falcon keys, feathers-per-byte fees, encrypted at rest"
+
+[dependencies]
+canary-primitives = { workspace = true }
+canary-crypto = { workspace = true }
+canary-consensus = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }
+zeroize = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+canary-pow = { workspace = true }

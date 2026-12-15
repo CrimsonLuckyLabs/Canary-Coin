@@ -1,0 +1,61 @@
+# Whitepaper notes (v0.1)
+
+These notes describe the rules this code actually implements. They are not a claim that the parameters are safe, and they are not a substitute for a paper or an audit.
+
+## Proof of work
+
+Mining is Fix A only. For each nonce the miner derives a fresh unstructured q-ary lattice from
+
+`SHAKE256("canary-lattice-A-v1" || H(header without the vector))`.
+
+The header hash includes the nonce, so each nonce is a new lattice. A block is valid when a sign-normalized vector `v` is in that lattice, `||v||` is within `f` times the Gaussian heuristic, and
+
+`SHA3-256("canary-block-v1" || header including v) < lottery_target`.
+
+Verification checks membership and the integer norm bound. It does not re-run LLL. The comparison is
+
+`||v||² · TWO_PI_E_NUM · 1_000_000 ≤ f_millis² · n · q · TWO_PI_E_DEN`
+
+with `TWO_PI_E_NUM = 17_079_468_445_347` and `TWO_PI_E_DEN = 1_000_000_000_000`. Overflow fails closed.
+
+v0.1 uses `q = 257` for every dimension. That is a toy prime so a pure-Rust LLL can find vectors at dimension 8. It is not the large-q family in the design report, and those difficulty numbers do not carry over. The devnet pins the dimension at 8 and starts `f` at 1600, so the lottery carries the difficulty. The miner is calibrated only at dimension 8. BKZ and fplll are not built. fplll was skipped because it is LGPL and a poor fit for a static desktop build.
+
+A lattice can have more than one short vector. Each one is an extra ticket. The protocol does not force a canonical vector, because checking canonicity would make verification as hard as mining. Sign-normalization (first nonzero coordinate positive) stops `v` and `-v` counting as two tickets. That residual grinding is real and is not removed in v0.1.
+
+Ring and NTRU lattices are not used. A fixed lattice with a new CVP target per nonce is not used.
+
+The header field `aux` must be zero. It is reserved for a future STARK aggregate commitment. That aggregation is not built. Commit-reveal for record-breaking canary vectors is not built: the solved dimension is public in the header immediately.
+
+## Retarget
+
+Each block moves the lottery target by the ratio of the observed header gap to the target spacing, clamped to `[1/4, 4]` and then to `[target_min, target_max]`. If the unclamped target sits on the easy cap, `f` steps up by 50 millis, up to 1600. The hard cap steps `f` down, to a floor of 1050. If the last 6 blocks are stuck easy (`f` at the cap and the gap still long), the dimension steps down by 2. Hard-stuck steps it up by 2. Devnet sets `dim_min = dim_max = 8`, so the live chain cannot step into a dimension the miner cannot solve. The step itself is unit-tested with a wider range.
+
+## Money
+
+`1 CANARY = 100_000_000` feathers. The initial subsidy is `1_000_000_000` feathers. The tail is `30_000_000` feathers. The halving interval is `1_051_200` blocks. Era 0 through 5 are pre-tail. Era 5 pays `31_250_000` feathers, which is still above the tail. Era 6 would pay `15_625_000`, so the tail applies from then on. Summing the pre-tail eras gives exactly `20_695_500` CANARY. The code does not round this to 21 million.
+
+Height 0 burns the full subsidy in a `Null` output. From height 1 the coinbase has three outputs: miner (85% plus fees), bounty treasury (10%), ladder treasury (5%). Treasury and `Null` outputs are unspendable in v0.1. Bounty distribution and ladder spend rules are not built.
+
+Consensus accepts a zero fee. The mempool and the wallet require `relay_fee_feathers_per_byte` (1 on devnet) times the canonical encoding length. Fees are feathers, not a fraction of a CANARY in the protocol.
+
+Coinbase maturity is 1 block on devnet and 100 on the mainnet draft. A transaction cannot spend its own outputs. Mempool transactions must already have their inputs in a block. Chains of unconfirmed parents are not accepted.
+
+## Addresses and keys
+
+Addresses are Bech32m with human-readable part `canary`, so they start with `canary1`. A standard address commits to `H(scheme || pubkey)` and `H(SPHINCS+ backup pubkey)` from the same seed index. The full public key appears only in the spend. A vault address is SLH-DSA only and is opt-in. Hashes are SHA3-256 and 256 bits wide.
+
+The mnemonic is 24 BIP39 words from 256 bits of OS entropy. The BIP39 seed (optional passphrase; the v0.1 UI uses an empty passphrase, and the password only encrypts the seed at rest) is split by
+
+`SHAKE256("canary-subseed-v1" || master || scheme || index)`.
+
+That is not BIP-32. Falcon, ML-DSA, and SLH-DSA key generation consume that sub-seed. There is no silent fallback to an OS-random key.
+
+The scheme ladder is Falcon-512, then ML-DSA-65, then Falcon-1024, then SLH-DSA-SHAKE-128s. A red canary opens a migration window. During the window the current scheme and the backup key can both spend. After the deadline the current scheme is disabled and the next scheme becomes active. Backup spends are rejected while the gauge is green or amber. SLH-DSA is not disabled by the lattice gauge. The desktop shows the gauge. A dedicated migration button is not in the UI yet; the wallet library can build the migration transaction.
+
+## Fork choice
+
+The best chain is the one with the most cumulative work, not the most blocks. Equal work breaks toward the lower header hash. A failed reorg reconnects the previous canonical blocks. Witnesses may be deleted after 144 blocks. Replaying those blocks skips signature checks and trusts this node's own database.
+
+## Network identifiers
+
+Devnet magic is `0x434E4456` (`CNDV`). The mainnet draft is `0x43414E59` (`CANY`). The node refuses to launch or mine mainnet.

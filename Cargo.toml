@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/canary-primitives",
+    "crates/canary-crypto",
+    "crates/canary-pow",
+    "crates/canary-consensus",
+    "crates/canary-storage",
+    "crates/canary-mempool",
+    "crates/canary-p2p",
+    "crates/canary-wallet",
+    "crates/canary-miner",
+    "crates/canary-node",
+    "crates/canary-cli",
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
+rust-version = "1.85"
+
+[workspace.dependencies]
+canary-primitives = { path = "crates/canary-primitives" }
+canary-crypto = { path = "crates/canary-crypto" }
+canary-pow = { path = "crates/canary-pow" }
+canary-consensus = { path = "crates/canary-consensus" }
+canary-storage = { path = "crates/canary-storage" }
+canary-mempool = { path = "crates/canary-mempool" }
+canary-p2p = { path = "crates/canary-p2p" }
+canary-wallet = { path = "crates/canary-wallet" }
+canary-miner = { path = "crates/canary-miner" }
+canary-node = { path = "crates/canary-node" }
+sha3 = { version = "0.10.8", default-features = false }
+thiserror = "2"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = { version = "1.8", features = ["derive"] }
+num-bigint = "0.4"

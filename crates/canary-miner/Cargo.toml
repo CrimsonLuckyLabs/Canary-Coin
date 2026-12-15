@@ -1,0 +1,11 @@
+[package]
+name = "canary-miner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Canary block assembler. Devnet stamps the next target slot so the toy lottery stays solvable."
+
+[dependencies]
+canary-consensus = { workspace = true }
+canary-primitives = { workspace = true }

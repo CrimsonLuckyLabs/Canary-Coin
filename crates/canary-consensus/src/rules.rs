@@ -1,0 +1,415 @@
+//! Emission, per-block retarget, and the canary ladder.
+//!
+//! The headline supply is 21 million CANARY. Amounts are integer feathers
+//! (1 CANARY = 100,000,000 feathers). The schedule pays 10 CANARY
+//! (1,000,000,000 feathers) and halves that every 1,051,200 blocks until the
+//! halved reward would fall below 0.3 CANARY (30,000,000 feathers), then a
+//! permanent tail of 0.3 CANARY per block. The sum of the six pre-tail eras is
+//! exactly 20,695,500 CANARY. The tail is not capped, so the chain does not
+//! hard-stop at 21 million. There is no premine: the height-0 subsidy is paid
+//! to a null output and cannot be spent.
+//!
+//! A transaction's fee is its input sum minus its output sum, in feathers.
+//! Wallet and relay policy price that fee in feathers per byte of the
+//! canonical encoding. Consensus accepts any fee that does not create value.
+
+use crate::error::Error;
+use crate::types::{Block, Header, Script, Tx, TxIn, TxOut};
+use canary_primitives::{Hash, SchemeId, FEATHERS_PER_CANARY};
+use num_bigint::BigUint;
+
+pub const HALVING_INTERVAL: u64 = 1_051_200;
+/// 10 CANARY, in feathers.
+pub const INITIAL_SUBSIDY: u64 = 10 * FEATHERS_PER_CANARY;
+/// 0.3 CANARY, in feathers.
+pub const TAIL_SUBSIDY: u64 = 3 * FEATHERS_PER_CANARY / 10;
+/// Devnet magic. ASCII `CNDV`. The display ticker is CANARY.
+pub const DEVNET_ID: u32 = 0x434E_4456;
+/// Mainnet magic. ASCII `CANY`. The display ticker is CANARY, which does not fit in four bytes.
+pub const MAINNET_ID: u32 = 0x4341_4E59;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanaryStatus {
+    Green,
+    Amber,
+    Red,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CanaryState {
+    pub max_solved: u16,
+    pub active: SchemeId,
+    pub disabled: [bool; 4],
+    /// First height at which the active scheme is disabled, if a red window
+    /// is open. The block at this height still validates under the previous
+    /// state; the scheme is disabled after that block is applied.
+    pub migration_deadline: Option<u64>,
+}
+
+impl CanaryState {
+    pub fn launch() -> Self {
+        Self {
+            max_solved: 0,
+            active: SchemeId::Falcon512,
+            disabled: [false; 4],
+            migration_deadline: None,
+        }
+    }
+
+    pub fn status(&self, params: &NetworkParams) -> CanaryStatus {
+        canary_status(self.max_solved, self.active, params)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkParams {
+    pub dimension: u16,
+    pub f_millis: u32,
+    pub lottery_target: Hash,
+}
+
+#[derive(Clone, Debug)]
+pub struct NetworkParams {
+    pub network_id: u32,
+    pub name: &'static str,
+    /// The node refuses to start a network that is not launchable.
+    pub launchable: bool,
+    pub target_spacing_ms: u64,
+    pub max_block_bytes: u32,
+    pub coinbase_maturity: u64,
+    pub initial_dimension: u16,
+    pub dim_min: u16,
+    pub dim_max: u16,
+    pub initial_f_millis: u32,
+    pub f_min: u32,
+    pub f_max: u32,
+    pub f_step: u32,
+    pub initial_target: Hash,
+    pub target_min: Hash,
+    pub target_max: Hash,
+    pub retarget_window: usize,
+    pub max_future_ms: u64,
+    pub genesis_time: u64,
+    /// Red when `max_solved / param_dim >= red_num / red_den`.
+    pub red_num: u32,
+    pub red_den: u32,
+    /// Amber when `max_solved / param_dim >= amber_num / amber_den` and not red.
+    pub amber_num: u32,
+    pub amber_den: u32,
+    pub migration_window: u64,
+    pub param_dim: [u16; 4],
+    pub prune_witness_depth: u64,
+    /// Mempool and wallet policy. Not a consensus minimum: a block may include
+    /// a transaction whose fee is below this rate. Unit is feathers per byte
+    /// of the canonical transaction encoding.
+    pub relay_fee_feathers_per_byte: u64,
+}
+
+impl NetworkParams {
+    pub fn devnet() -> Self {
+        let mut p = Self::draft(DEVNET_ID, "devnet", true);
+        p.target_spacing_ms = 8_000;
+        p.coinbase_maturity = 1;
+        p.dim_min = 8;
+        p.dim_max = 8;
+        p.initial_dimension = 8;
+        // Start at the easy end of f. q = 257 is a toy modulus; the lattice
+        // bound is not the PoC's calibrated family. The lottery carries
+        // difficulty. Dimension is pinned so a saturated f cannot step into
+        // a dimension this miner does not reliably solve.
+        p.initial_f_millis = 1_600;
+        p.migration_window = 30;
+        p.initial_target = p.target_max;
+        p
+    }
+
+    pub fn mainnet_draft() -> Self {
+        let mut p = Self::draft(MAINNET_ID, "mainnet", false);
+        p.target_spacing_ms = 120_000;
+        p.coinbase_maturity = 100;
+        p.initial_dimension = 8;
+        p.dim_min = 8;
+        p.dim_max = 32;
+        p.initial_f_millis = 1_500;
+        p.migration_window = 10_080;
+        p.initial_target = p.target_max;
+        p
+    }
+
+    fn draft(network_id: u32, name: &'static str, launchable: bool) -> Self {
+        let target_max = Hash([0xff; 32]);
+        let mut target_min = Hash([0xff; 32]);
+        target_min.0[0] = 0x00;
+        target_min.0[1] = 0x00;
+        target_min.0[2] = 0x0f;
+        let dims = SchemeId::all().map(SchemeId::default_param_dimension);
+        Self {
+            network_id,
+            name,
+            launchable,
+            target_spacing_ms: 120_000,
+            max_block_bytes: 4_000_000,
+            coinbase_maturity: 100,
+            initial_dimension: 8,
+            dim_min: 8,
+            dim_max: 8,
+            initial_f_millis: 1_600,
+            f_min: 1_050,
+            f_max: 1_600,
+            f_step: 50,
+            initial_target: target_max,
+            target_min,
+            target_max,
+            retarget_window: 6,
+            max_future_ms: 2 * 60 * 60 * 1000,
+            genesis_time: 1_735_689_600_000,
+            red_num: 1,
+            red_den: 2,
+            amber_num: 1,
+            amber_den: 4,
+            migration_window: 10_080,
+            param_dim: dims,
+            prune_witness_depth: 144,
+            relay_fee_feathers_per_byte: canary_primitives::DEFAULT_FEE_FEATHERS_PER_BYTE,
+        }
+    }
+
+    pub fn subsidy(&self, height: u64) -> u64 {
+        subsidy(height)
+    }
+
+    pub fn genesis_block(&self) -> Block {
+        let tx = Tx {
+            version: 1,
+            inputs: vec![TxIn::coinbase()],
+            outputs: vec![TxOut {
+                value: self.subsidy(0),
+                script: Script::Null,
+            }],
+            lock_time: 0,
+            extra: 0,
+        };
+        let merkle = crate::types::merkle_root(&[tx.txid()]);
+        Block {
+            header: Header {
+                version: 1,
+                network_id: self.network_id,
+                prev: Hash::zero(),
+                merkle,
+                tx_count: 1,
+                time: self.genesis_time,
+                dimension: self.initial_dimension,
+                f_millis: self.initial_f_millis,
+                lottery_target: self.initial_target,
+                nonce: 0,
+                aux: Hash::zero(),
+                vector: Vec::new(),
+            },
+            txs: vec![tx],
+        }
+    }
+}
+
+pub fn subsidy(height: u64) -> u64 {
+    let era = height / HALVING_INTERVAL;
+    let halved = if era >= 63 {
+        0
+    } else {
+        INITIAL_SUBSIDY >> era
+    };
+    if halved < TAIL_SUBSIDY {
+        TAIL_SUBSIDY
+    } else {
+        halved
+    }
+}
+
+/// Winner, bounty pool, canary ladder. Any remainder from the integer split
+/// goes to the winner. Fees are not included here; they are added to the winner.
+pub fn split_subsidy(amount: u64) -> (u64, u64, u64) {
+    let winner = amount * 85 / 100;
+    let bounty = amount * 10 / 100;
+    let ladder = amount * 5 / 100;
+    let winner = winner + (amount - winner - bounty - ladder);
+    (winner, bounty, ladder)
+}
+
+pub fn canary_status(max_solved: u16, active: SchemeId, params: &NetworkParams) -> CanaryStatus {
+    let dim = params.param_dim[active as u8 as usize];
+    if dim == u16::MAX {
+        return CanaryStatus::Green;
+    }
+    if crossed(max_solved, dim, params.red_num, params.red_den) {
+        CanaryStatus::Red
+    } else if crossed(max_solved, dim, params.amber_num, params.amber_den) {
+        CanaryStatus::Amber
+    } else {
+        CanaryStatus::Green
+    }
+}
+
+fn crossed(max_solved: u16, dim: u16, num: u32, den: u32) -> bool {
+    if den == 0 {
+        return false;
+    }
+    (max_solved as u128) * (den as u128) >= (dim as u128) * (num as u128)
+}
+
+/// State after `block_height` is applied. Transactions in that block were
+/// checked against `before`.
+pub fn advance_canary(
+    before: &CanaryState,
+    block_height: u64,
+    dimension: u16,
+    params: &NetworkParams,
+) -> CanaryState {
+    let mut s = before.clone();
+    if block_height > 0 {
+        s.max_solved = s.max_solved.max(dimension);
+    }
+    if let Some(deadline) = s.migration_deadline {
+        if block_height >= deadline {
+            if s.active != SchemeId::SlhDsaShake128s {
+                s.disabled[s.active as u8 as usize] = true;
+                s.active = s.active.next().unwrap_or(SchemeId::SlhDsaShake128s);
+            }
+            s.migration_deadline = None;
+        }
+    }
+    let status = s.status(params);
+    if status == CanaryStatus::Red
+        && s.migration_deadline.is_none()
+        && s.active != SchemeId::SlhDsaShake128s
+    {
+        s.migration_deadline = Some(block_height.saturating_add(params.migration_window));
+    }
+    s
+}
+
+fn hash_int(h: &Hash) -> BigUint {
+    BigUint::from_bytes_be(&h.0).max(BigUint::from(1u32))
+}
+
+fn int_hash(n: &BigUint) -> Hash {
+    let bytes = n.to_bytes_be();
+    let mut out = [0u8; 32];
+    if bytes.len() >= 32 {
+        out.copy_from_slice(&bytes[bytes.len() - 32..]);
+    } else {
+        out[32 - bytes.len()..].copy_from_slice(&bytes);
+    }
+    Hash(out)
+}
+
+/// Scale a target by num/den, then clamp. Returns (target, hit_easy_cap, hit_hard_cap).
+fn scale_target(target: &Hash, num: u64, den: u64, min: &Hash, max: &Hash) -> (Hash, bool, bool) {
+    let old = hash_int(target);
+    let den = BigUint::from(den.max(1));
+    let mut scaled = old * num / den;
+    if scaled == BigUint::from(0u32) {
+        scaled = BigUint::from(1u32);
+    }
+    let min_i = hash_int(min);
+    let max_i = hash_int(max);
+    let hit_hard = scaled < min_i;
+    let hit_easy = scaled > max_i;
+    if hit_hard {
+        scaled = min_i;
+    }
+    if hit_easy {
+        scaled = max_i;
+    }
+    (int_hash(&scaled), hit_easy, hit_hard)
+}
+
+fn clamped_ratio(dt: u64, spacing: u64) -> (u64, u64) {
+    let den = spacing.max(1);
+    let mut num = dt.max(1);
+    if num > den.saturating_mul(4) {
+        num = den.saturating_mul(4);
+    }
+    if num.saturating_mul(4) < den {
+        return (1, 4);
+    }
+    (num, den)
+}
+
+/// Work parameters required of the child of `ancestors.last()`.
+/// `ancestors` starts at genesis and ends at the parent. Genesis's own child
+/// uses the initial parameters; there is no interval before the genesis.
+pub fn required_work(params: &NetworkParams, ancestors: &[Header]) -> Result<WorkParams, Error> {
+    if ancestors.is_empty() {
+        return Err(Error::BadParent);
+    }
+    if ancestors.len() == 1 {
+        return Ok(WorkParams {
+            dimension: params.initial_dimension,
+            f_millis: params.initial_f_millis,
+            lottery_target: params.initial_target,
+        });
+    }
+    let parent = ancestors.last().unwrap();
+    let grand = &ancestors[ancestors.len() - 2];
+    let dt = parent.time.saturating_sub(grand.time).max(1);
+    let (num, den) = clamped_ratio(dt, params.target_spacing_ms);
+    let (lottery_target, hit_easy, hit_hard) = scale_target(
+        &parent.lottery_target,
+        num,
+        den,
+        &params.target_min,
+        &params.target_max,
+    );
+    let mut f = parent.f_millis;
+    if hit_easy {
+        f = f.saturating_add(params.f_step).min(params.f_max);
+    } else if hit_hard {
+        f = f.saturating_sub(params.f_step).max(params.f_min);
+    }
+    let mut dimension = parent.dimension;
+    let mut easy_run = 0usize;
+    let mut hard_run = 0usize;
+    for i in (1..ancestors.len()).rev() {
+        let h = &ancestors[i];
+        let prev = &ancestors[i - 1];
+        let dti = h.time.saturating_sub(prev.time).max(1);
+        let easy = h.f_millis == params.f_max && dti > params.target_spacing_ms;
+        let hard = h.f_millis == params.f_min && dti < params.target_spacing_ms;
+        if easy && hard_run == 0 {
+            easy_run += 1;
+        } else if hard && easy_run == 0 {
+            hard_run += 1;
+        } else {
+            break;
+        }
+        if easy_run >= params.retarget_window || hard_run >= params.retarget_window {
+            break;
+        }
+    }
+    if easy_run >= params.retarget_window {
+        dimension = dimension.saturating_sub(2).max(params.dim_min);
+        if dimension % 2 == 1 {
+            dimension = dimension.saturating_sub(1).max(params.dim_min);
+        }
+    } else if hard_run >= params.retarget_window {
+        dimension = dimension.saturating_add(2).min(params.dim_max);
+        if dimension % 2 == 1 {
+            dimension = dimension.saturating_add(1).min(params.dim_max);
+        }
+    }
+    Ok(WorkParams {
+        dimension,
+        f_millis: f,
+        lottery_target,
+    })
+}
+
+/// Approximate cumulative weight. Higher dimension and a harder lottery both
+/// count. Ties in the chain are broken by the lower header hash.
+pub fn block_work(header: &Header) -> BigUint {
+    let f = u128::from(header.f_millis.max(1));
+    let dim = u128::from(header.dimension.max(2));
+    let fine = (1_600u128 * 1_000) / f;
+    let target = hash_int(&header.lottery_target);
+    let two = BigUint::from(1u8) << 256;
+    BigUint::from(dim * dim * dim * fine) * two / target
+}

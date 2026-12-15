@@ -1,0 +1,829 @@
+//! In-memory chain. Storage replays blocks through [`Chain::consider`].
+//!
+//! Fork choice is cumulative work, with the lower header hash as the tie
+//! break. A failed reorg rolls back to the ancestor and reconnects the
+//! previous canonical blocks.
+
+use crate::error::Error;
+use crate::rules::{
+    advance_canary, block_work, required_work, split_subsidy, CanaryState, CanaryStatus,
+    NetworkParams,
+};
+use crate::types::{
+    is_coinbase, merkle_root, sighash, Block, Header, OutPoint, Script, TreasuryKind, Tx, TxIn,
+    TxOut, Witness,
+};
+use canary_pow::verify;
+use canary_primitives::{Hash, SchemeId};
+use num_bigint::BigUint;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UtxoEntry {
+    pub value: u64,
+    pub script: Script,
+    pub height: u64,
+    pub coinbase: bool,
+}
+
+struct Undo {
+    spent: Vec<(OutPoint, UtxoEntry)>,
+    inserted: Vec<OutPoint>,
+    canary_before: CanaryState,
+}
+
+struct Delta {
+    fee: u64,
+    spent: Vec<(OutPoint, UtxoEntry)>,
+    inserted: Vec<(OutPoint, UtxoEntry)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplyResult {
+    Extended,
+    Reorg,
+    Side,
+    Duplicate,
+    Orphan,
+}
+
+#[derive(Debug)]
+pub struct Apply {
+    pub result: ApplyResult,
+    /// Non-coinbase transactions removed from the canonical chain by a reorg.
+    pub disconnected: Vec<Tx>,
+}
+
+pub struct Chain {
+    params: NetworkParams,
+    genesis: Hash,
+    blocks: HashMap<Hash, Block>,
+    work: HashMap<Hash, BigUint>,
+    height_of: HashMap<Hash, u64>,
+    canon: Vec<Hash>,
+    tip: Hash,
+    height: u64,
+    utxo: HashMap<OutPoint, UtxoEntry>,
+    by_script: HashMap<Script, HashSet<OutPoint>>,
+    undo: HashMap<Hash, Undo>,
+    tx_loc: HashMap<Hash, Hash>,
+    canary: CanaryState,
+    orphans: HashMap<Hash, Block>,
+}
+
+impl Chain {
+    pub fn open(params: NetworkParams) -> Self {
+        let block = params.genesis_block();
+        let hash = block.hash();
+        let tx = block.txs[0].clone();
+        let mut chain = Self {
+            params,
+            genesis: hash,
+            blocks: HashMap::new(),
+            work: HashMap::new(),
+            height_of: HashMap::new(),
+            canon: Vec::new(),
+            tip: hash,
+            height: 0,
+            utxo: HashMap::new(),
+            by_script: HashMap::new(),
+            undo: HashMap::new(),
+            tx_loc: HashMap::new(),
+            canary: CanaryState::launch(),
+            orphans: HashMap::new(),
+        };
+        chain.blocks.insert(hash, block);
+        chain.work.insert(hash, BigUint::from(0u32));
+        chain.height_of.insert(hash, 0);
+        chain.canon.push(hash);
+        chain.tx_loc.insert(tx.txid(), hash);
+        chain.insert_utxo(
+            OutPoint {
+                txid: tx.txid(),
+                vout: 0,
+            },
+            UtxoEntry {
+                value: tx.outputs[0].value,
+                script: Script::Null,
+                height: 0,
+                coinbase: true,
+            },
+        );
+        chain
+    }
+
+    pub fn params(&self) -> &NetworkParams {
+        &self.params
+    }
+
+    pub fn genesis(&self) -> Hash {
+        self.genesis
+    }
+
+    pub fn tip(&self) -> Hash {
+        self.tip
+    }
+
+    pub fn canon_hashes(&self) -> &[Hash] {
+        &self.canon
+    }
+
+    pub fn height(&self) -> u64 {
+        self.height
+    }
+
+    pub fn tip_time(&self) -> u64 {
+        self.blocks.get(&self.tip).map(|b| b.header.time).unwrap_or(0)
+    }
+
+    pub fn canary(&self) -> &CanaryState {
+        &self.canary
+    }
+
+    pub fn block(&self, hash: &Hash) -> Option<&Block> {
+        self.blocks.get(hash)
+    }
+
+    pub fn height_of_hash(&self, hash: &Hash) -> Option<u64> {
+        self.height_of.get(hash).copied()
+    }
+
+    pub fn header_at(&self, height: u64) -> Option<&Header> {
+        self.canon
+            .get(height as usize)
+            .and_then(|h| self.blocks.get(h))
+            .map(|b| &b.header)
+    }
+
+    pub fn tx_block(&self, txid: &Hash) -> Option<Hash> {
+        self.tx_loc.get(txid).copied()
+    }
+
+    pub fn utxo(&self, op: &OutPoint) -> Option<&UtxoEntry> {
+        self.utxo.get(op)
+    }
+
+    pub fn balance(&self, script: &Script) -> u64 {
+        self.unspent(script)
+            .into_iter()
+            .fold(0u64, |acc, (_, e)| acc.saturating_add(e.value))
+    }
+
+    pub fn unspent(&self, script: &Script) -> Vec<(OutPoint, UtxoEntry)> {
+        let Some(set) = self.by_script.get(script) else {
+            return Vec::new();
+        };
+        let mut out: Vec<_> = set
+            .iter()
+            .filter_map(|op| self.utxo.get(op).map(|e| (op.clone(), e.clone())))
+            .collect();
+        out.sort_by(|a, b| a.0.txid.cmp(&b.0.txid).then(a.0.vout.cmp(&b.0.vout)));
+        out
+    }
+
+    pub fn mine(
+        &self,
+        payout: Script,
+        extra: u64,
+        time: u64,
+        txs: Vec<Tx>,
+        max_nonces: u64,
+    ) -> Result<Block, Error> {
+        self.mine_on(&self.tip, payout, extra, time, txs, max_nonces)
+    }
+
+    pub fn mine_on(
+        &self,
+        parent: &Hash,
+        payout: Script,
+        extra: u64,
+        time: u64,
+        txs: Vec<Tx>,
+        max_nonces: u64,
+    ) -> Result<Block, Error> {
+        if !matches!(payout, Script::PayToKey { .. } | Script::Vault { .. }) {
+            return Err(Error::Coinbase);
+        }
+        let ancestors = self.ancestors_through(parent)?;
+        let work = required_work(&self.params, &ancestors)?;
+        let height = self.block_height(parent)? + 1;
+        let fee = if txs.is_empty() {
+            0
+        } else if *parent != self.tip {
+            return Err(Error::Message(
+                "fork templates that include transactions are not built yet",
+            ));
+        } else {
+            self.simulate(&txs, height, true)?.fee
+        };
+        let (winner, bounty, ladder) = split_subsidy(self.params.subsidy(height));
+        let coinbase = Tx {
+            version: 1,
+            inputs: vec![TxIn::coinbase()],
+            outputs: vec![
+                TxOut {
+                    value: winner.checked_add(fee).ok_or(Error::Coinbase)?,
+                    script: payout,
+                },
+                TxOut {
+                    value: bounty,
+                    script: Script::Treasury {
+                        kind: TreasuryKind::Bounty,
+                    },
+                },
+                TxOut {
+                    value: ladder,
+                    script: Script::Treasury {
+                        kind: TreasuryKind::Ladder,
+                    },
+                },
+            ],
+            lock_time: 0,
+            extra,
+        };
+        let mut all = Vec::with_capacity(1 + txs.len());
+        all.push(coinbase);
+        all.extend(txs);
+        let txids: Vec<Hash> = all.iter().map(Tx::txid).collect();
+        let mut header = Header {
+            version: 1,
+            network_id: self.params.network_id,
+            prev: *parent,
+            merkle: merkle_root(&txids),
+            tx_count: all.len() as u32,
+            time,
+            dimension: work.dimension,
+            f_millis: work.f_millis,
+            lottery_target: work.lottery_target,
+            nonce: 0,
+            aux: Hash::zero(),
+            vector: Vec::new(),
+        };
+        if !header.try_seal(max_nonces) {
+            return Err(Error::NoProof);
+        }
+        Ok(Block { header, txs: all })
+    }
+
+    pub fn consider(&mut self, block: Block, now: u64) -> Result<Apply, Error> {
+        self.consider_inner(block, now, true)
+    }
+
+    /// Replay a block this node previously stored. If the witnesses were
+    /// pruned, signature checks are skipped. A database that is not this
+    /// node's own is not authenticated. See docs/SECURITY.md.
+    pub fn consider_stored(&mut self, block: Block, now: u64) -> Result<Apply, Error> {
+        let pruned = block.txs.iter().skip(1).all(|tx| {
+            tx.inputs
+                .iter()
+                .all(|input| matches!(input.witness, Witness::Empty))
+        });
+        self.consider_inner(block, now, !pruned)
+    }
+
+    fn consider_inner(&mut self, block: Block, now: u64, check_sigs: bool) -> Result<Apply, Error> {
+        let hash = block.hash();
+        if self.blocks.contains_key(&hash) {
+            return Ok(Apply {
+                result: ApplyResult::Duplicate,
+                disconnected: Vec::new(),
+            });
+        }
+        if block.header.prev.is_zero() || !self.blocks.contains_key(&block.header.prev) {
+            if block.header.prev.is_zero() {
+                return Err(Error::BadParent);
+            }
+            if self.orphans.len() >= 32 {
+                self.orphans.clear();
+            }
+            self.orphans.insert(hash, block);
+            return Ok(Apply {
+                result: ApplyResult::Orphan,
+                disconnected: Vec::new(),
+            });
+        }
+        let ancestors = self.ancestors_through(&block.header.prev)?;
+        self.precheck(&block, &ancestors, now)?;
+        if block.header.prev == self.tip {
+            self.connect_on_tip(block, now, check_sigs)?;
+            let disconnected = self.drain_orphans(now, check_sigs);
+            return Ok(Apply {
+                result: ApplyResult::Extended,
+                disconnected,
+            });
+        }
+        let parent_work = self
+            .work
+            .get(&block.header.prev)
+            .cloned()
+            .ok_or(Error::BadParent)?;
+        let new_work = parent_work + block_work(&block.header);
+        let tip_work = self.work.get(&self.tip).cloned().unwrap_or(BigUint::from(0u32));
+        let better = new_work > tip_work || (new_work == tip_work && hash < self.tip);
+        self.blocks.insert(hash, block);
+        self.work.insert(hash, new_work);
+        if !better {
+            return Ok(Apply {
+                result: ApplyResult::Side,
+                disconnected: Vec::new(),
+            });
+        }
+        let disconnected = self.reorg_to(hash, now, check_sigs)?;
+        Ok(Apply {
+            result: ApplyResult::Reorg,
+            disconnected,
+        })
+    }
+
+    fn drain_orphans(&mut self, now: u64, check_sigs: bool) -> Vec<Tx> {
+        let mut out = Vec::new();
+        for _ in 0..32 {
+            let ready: Vec<Block> = self
+                .orphans
+                .values()
+                .filter(|b| self.blocks.contains_key(&b.header.prev))
+                .cloned()
+                .collect();
+            if ready.is_empty() {
+                break;
+            }
+            for block in ready {
+                self.orphans.remove(&block.hash());
+                if let Ok(apply) = self.consider_inner(block, now, check_sigs) {
+                    out.extend(apply.disconnected);
+                }
+            }
+        }
+        out
+    }
+
+    fn reorg_to(&mut self, new_tip: Hash, now: u64, check_sigs: bool) -> Result<Vec<Tx>, Error> {
+        let fork = self.collect_fork(new_tip)?;
+        let ancestor = fork[0].header.prev;
+        if !self.height_of.contains_key(&ancestor) {
+            return Err(Error::BadParent);
+        }
+        let mut old = Vec::new();
+        while self.tip != ancestor {
+            if old.len() > 10_000 {
+                return Err(Error::Depth);
+            }
+            old.push(self.disconnect_tip()?);
+        }
+        let mut disconnected = Vec::new();
+        for block in &old {
+            for tx in block.txs.iter().skip(1) {
+                disconnected.push(tx.clone());
+            }
+        }
+        for block in &fork {
+            if let Err(e) = self.connect_on_tip(block.clone(), now, check_sigs) {
+                let failed = block.hash();
+                while self.tip != ancestor {
+                    let _ = self.disconnect_tip();
+                }
+                for block in old.iter().rev() {
+                    self.connect_on_tip(block.clone(), now, true)
+                        .map_err(|_| Error::Message("reorg rollback failed"))?;
+                }
+                self.blocks.remove(&failed);
+                self.work.remove(&failed);
+                return Err(e);
+            }
+        }
+        Ok(disconnected)
+    }
+
+    fn collect_fork(&self, tip: Hash) -> Result<Vec<Block>, Error> {
+        let mut seq = Vec::new();
+        let mut hash = tip;
+        loop {
+            if self.height_of.contains_key(&hash) {
+                break;
+            }
+            let block = self.blocks.get(&hash).cloned().ok_or(Error::BadParent)?;
+            let prev = block.header.prev;
+            seq.push(block);
+            hash = prev;
+            if seq.len() > 10_000 {
+                return Err(Error::Depth);
+            }
+        }
+        if seq.is_empty() {
+            return Err(Error::BadParent);
+        }
+        seq.reverse();
+        Ok(seq)
+    }
+
+    fn connect_on_tip(&mut self, block: Block, now: u64, check_sigs: bool) -> Result<(), Error> {
+        if block.header.prev != self.tip {
+            return Err(Error::BadParent);
+        }
+        let ancestors = self.ancestors_through(&block.header.prev)?;
+        self.precheck(&block, &ancestors, now)?;
+        let height = self.height + 1;
+        let delta = self.assess(&block, height, check_sigs)?;
+        self.commit(block, height, delta);
+        Ok(())
+    }
+
+    fn disconnect_tip(&mut self) -> Result<Block, Error> {
+        if self.height == 0 {
+            return Err(Error::BadParent);
+        }
+        let hash = self.tip;
+        let undo = self.undo.remove(&hash).ok_or(Error::BadParent)?;
+        let block = self.blocks.get(&hash).cloned().ok_or(Error::BadParent)?;
+        for op in &undo.inserted {
+            self.remove_utxo(op);
+        }
+        for (op, entry) in undo.spent {
+            self.insert_utxo(op, entry);
+        }
+        for tx in &block.txs {
+            self.tx_loc.remove(&tx.txid());
+        }
+        self.canary = undo.canary_before;
+        self.canon.pop();
+        self.height_of.remove(&hash);
+        self.height -= 1;
+        self.tip = *self.canon.last().ok_or(Error::BadParent)?;
+        Ok(block)
+    }
+
+    fn commit(&mut self, block: Block, height: u64, delta: Delta) {
+        let hash = block.hash();
+        let parent_work = self
+            .work
+            .get(&block.header.prev)
+            .cloned()
+            .unwrap_or(BigUint::from(0u32));
+        let canary_before = self.canary.clone();
+        self.canary = advance_canary(
+            &canary_before,
+            height,
+            block.header.dimension,
+            &self.params,
+        );
+        for (op, _) in &delta.spent {
+            self.remove_utxo(op);
+        }
+        for (op, entry) in &delta.inserted {
+            self.insert_utxo(op.clone(), entry.clone());
+        }
+        for tx in &block.txs {
+            self.tx_loc.insert(tx.txid(), hash);
+        }
+        self.undo.insert(
+            hash,
+            Undo {
+                spent: delta.spent,
+                inserted: delta.inserted.into_iter().map(|(op, _)| op).collect(),
+                canary_before,
+            },
+        );
+        self.work.insert(hash, parent_work + block_work(&block.header));
+        self.height_of.insert(hash, height);
+        self.canon.push(hash);
+        self.tip = hash;
+        self.height = height;
+        self.blocks.insert(hash, block);
+    }
+
+    fn precheck(&self, block: &Block, ancestors: &[Header], now: u64) -> Result<(), Error> {
+        let header = &block.header;
+        if header.version != 1 || header.network_id != self.params.network_id {
+            return Err(Error::Message("version or network"));
+        }
+        if !header.aux.is_zero() {
+            return Err(Error::Message("aux is reserved and must be zero"));
+        }
+        if block.encode().len() > self.params.max_block_bytes as usize {
+            return Err(Error::Size);
+        }
+        if block.txs.is_empty()
+            || block.txs.len() > 50_000
+            || header.tx_count as usize != block.txs.len()
+        {
+            return Err(Error::Tx);
+        }
+        if !is_coinbase(&block.txs[0]) || block.txs.iter().skip(1).any(is_coinbase) {
+            return Err(Error::Coinbase);
+        }
+        let txids: Vec<Hash> = block.txs.iter().map(Tx::txid).collect();
+        if header.merkle != merkle_root(&txids) {
+            return Err(Error::Merkle);
+        }
+        let parent = ancestors.last().ok_or(Error::BadParent)?;
+        if header.time <= parent.time || header.time <= median_time(ancestors) {
+            return Err(Error::Time);
+        }
+        if header.time > now.saturating_add(self.params.max_future_ms) {
+            return Err(Error::Time);
+        }
+        let expect = required_work(&self.params, ancestors)?;
+        if header.dimension != expect.dimension
+            || header.f_millis != expect.f_millis
+            || header.lottery_target != expect.lottery_target
+        {
+            return Err(Error::Message("unexpected work parameters"));
+        }
+        let seed = header.lattice_seed();
+        verify(
+            &seed.0,
+            header.dimension,
+            header.f_millis,
+            &header.vector,
+            &header.hash(),
+            &header.lottery_target,
+        )
+        .map_err(|_| Error::Pow)?;
+        Ok(())
+    }
+
+    fn assess(&self, block: &Block, height: u64, check_sigs: bool) -> Result<Delta, Error> {
+        let mut seen = HashSet::new();
+        for tx in &block.txs {
+            if !seen.insert(tx.txid()) {
+                return Err(Error::Tx);
+            }
+        }
+        let mut delta = self.simulate(&block.txs[1..], height, check_sigs)?;
+        let (winner, bounty, ladder) = split_subsidy(self.params.subsidy(height));
+        let paid = winner.checked_add(delta.fee).ok_or(Error::Coinbase)?;
+        let cb = &block.txs[0];
+        if cb.version != 1 || cb.outputs.len() != 3 {
+            return Err(Error::Coinbase);
+        }
+        if cb.outputs[0].value != paid
+            || cb.outputs[1].value != bounty
+            || cb.outputs[2].value != ladder
+        {
+            return Err(Error::Coinbase);
+        }
+        if !matches!(
+            cb.outputs[0].script,
+            Script::PayToKey { .. } | Script::Vault { .. }
+        ) {
+            return Err(Error::Coinbase);
+        }
+        if cb.outputs[1].script
+            != (Script::Treasury {
+                kind: TreasuryKind::Bounty,
+            })
+            || cb.outputs[2].script
+                != (Script::Treasury {
+                    kind: TreasuryKind::Ladder,
+                })
+        {
+            return Err(Error::Coinbase);
+        }
+        let txid = cb.txid();
+        for (vout, out) in cb.outputs.iter().enumerate() {
+            delta.inserted.push((
+                OutPoint {
+                    txid,
+                    vout: vout as u32,
+                },
+                UtxoEntry {
+                    value: out.value,
+                    script: out.script.clone(),
+                    height,
+                    coinbase: true,
+                },
+            ));
+        }
+        Ok(delta)
+    }
+
+    fn simulate(&self, txs: &[Tx], height: u64, check_sigs: bool) -> Result<Delta, Error> {
+        let mut spent_mark = HashSet::new();
+        let mut created: HashMap<OutPoint, UtxoEntry> = HashMap::new();
+        let mut spent = Vec::new();
+        let mut fee: u64 = 0;
+        for tx in txs {
+            if tx.version != 1 || is_coinbase(tx) || tx.extra != 0 {
+                return Err(Error::Tx);
+            }
+            if tx.inputs.is_empty() || tx.outputs.is_empty() || tx.inputs.len() > 4_096 {
+                return Err(Error::Tx);
+            }
+            if tx.lock_time != 0 && u64::from(tx.lock_time) > height {
+                return Err(Error::Tx);
+            }
+            let mut input_sum: u64 = 0;
+            let mut resolved = Vec::new();
+            for (index, input) in tx.inputs.iter().enumerate() {
+                if !spent_mark.insert(input.prev.clone()) {
+                    return Err(Error::Tx);
+                }
+                let entry = if let Some(entry) = created.get(&input.prev) {
+                    entry.clone()
+                } else if let Some(entry) = self.utxo.get(&input.prev) {
+                    entry.clone()
+                } else {
+                    return Err(Error::Tx);
+                };
+                if entry.height > height {
+                    return Err(Error::Tx);
+                }
+                if entry.coinbase && height - entry.height < self.params.coinbase_maturity {
+                    return Err(Error::Immature);
+                }
+                let msg = sighash(
+                    &self.genesis,
+                    tx,
+                    index,
+                    entry.value,
+                    &entry.script,
+                );
+                if check_sigs {
+                    check_witness(&entry.script, &input.witness, &msg, &self.canary, &self.params)?;
+                }
+                input_sum = input_sum.checked_add(entry.value).ok_or(Error::Tx)?;
+                resolved.push((input.prev.clone(), entry));
+            }
+            let mut output_sum: u64 = 0;
+            for out in &tx.outputs {
+                if out.value == 0 {
+                    return Err(Error::Tx);
+                }
+                output_sum = output_sum.checked_add(out.value).ok_or(Error::Tx)?;
+            }
+            if input_sum < output_sum {
+                return Err(Error::Tx);
+            }
+            // Fee is feathers destroyed by this transaction (inputs minus
+            // outputs). Relay policy prices it per byte; consensus only
+            // requires that the transaction does not create feathers.
+            fee = fee
+                .checked_add(input_sum - output_sum)
+                .ok_or(Error::Tx)?;
+            let txid = tx.txid();
+            for (op, entry) in resolved {
+                if created.remove(&op).is_none() {
+                    spent.push((op.clone(), entry));
+                }
+                let _ = op;
+            }
+            for (vout, out) in tx.outputs.iter().enumerate() {
+                let op = OutPoint {
+                    txid,
+                    vout: vout as u32,
+                };
+                if self.utxo.contains_key(&op) || created.contains_key(&op) {
+                    return Err(Error::Tx);
+                }
+                created.insert(
+                    op,
+                    UtxoEntry {
+                        value: out.value,
+                        script: out.script.clone(),
+                        height,
+                        coinbase: false,
+                    },
+                );
+            }
+        }
+        Ok(Delta {
+            fee,
+            spent,
+            inserted: created.into_iter().collect(),
+        })
+    }
+
+    fn ancestors_through(&self, parent: &Hash) -> Result<Vec<Header>, Error> {
+        let mut out = Vec::new();
+        let mut hash = *parent;
+        loop {
+            let block = self.blocks.get(&hash).ok_or(Error::BadParent)?;
+            let prev = block.header.prev;
+            out.push(block.header.clone());
+            if prev.is_zero() {
+                break;
+            }
+            hash = prev;
+            if out.len() > 1_000_000 {
+                return Err(Error::Depth);
+            }
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    fn block_height(&self, hash: &Hash) -> Result<u64, Error> {
+        if let Some(h) = self.height_of.get(hash) {
+            return Ok(*h);
+        }
+        let mut hash = *hash;
+        let mut steps = 0u64;
+        loop {
+            let block = self.blocks.get(&hash).ok_or(Error::BadParent)?;
+            if block.header.prev.is_zero() {
+                return Ok(steps);
+            }
+            hash = block.header.prev;
+            steps += 1;
+            if steps > 1_000_000 {
+                return Err(Error::Depth);
+            }
+        }
+    }
+
+    fn insert_utxo(&mut self, op: OutPoint, entry: UtxoEntry) {
+        self.by_script
+            .entry(entry.script.clone())
+            .or_default()
+            .insert(op.clone());
+        self.utxo.insert(op, entry);
+    }
+
+    fn remove_utxo(&mut self, op: &OutPoint) {
+        if let Some(entry) = self.utxo.remove(op) {
+            if let Some(set) = self.by_script.get_mut(&entry.script) {
+                set.remove(op);
+                if set.is_empty() {
+                    self.by_script.remove(&entry.script);
+                }
+            }
+        }
+    }
+}
+
+fn median_time(ancestors: &[Header]) -> u64 {
+    let start = ancestors.len().saturating_sub(11);
+    let mut times: Vec<u64> = ancestors[start..].iter().map(|h| h.time).collect();
+    times.sort_unstable();
+    times[times.len() / 2]
+}
+
+fn check_witness(
+    script: &Script,
+    witness: &Witness,
+    sighash: &Hash,
+    canary: &CanaryState,
+    params: &NetworkParams,
+) -> Result<(), Error> {
+    let status = canary.status(params);
+    match (script, witness) {
+        (
+            Script::PayToKey {
+                scheme,
+                pk_hash,
+                backup_hash: _,
+            },
+            Witness::Standard {
+                scheme: got,
+                public,
+                signature,
+            },
+        ) => {
+            if got != scheme || canary.disabled[*scheme as u8 as usize] {
+                return Err(Error::Witness);
+            }
+            if canary_crypto::pk_hash(*scheme, public) != *pk_hash {
+                return Err(Error::Witness);
+            }
+            canary_crypto::verify(*scheme, public, &sighash.0, signature).map_err(|_| Error::Witness)
+        }
+        (
+            Script::PayToKey {
+                scheme,
+                pk_hash: _,
+                backup_hash,
+            },
+            Witness::Emergency { public, signature },
+        ) => {
+            let allowed =
+                status == CanaryStatus::Red || canary.disabled[*scheme as u8 as usize];
+            if !allowed || canary_crypto::backup_hash(public) != *backup_hash {
+                return Err(Error::Witness);
+            }
+            canary_crypto::verify(
+                SchemeId::SlhDsaShake128s,
+                public,
+                &sighash.0,
+                signature,
+            )
+            .map_err(|_| Error::Witness)
+        }
+        (
+            Script::Vault { pk_hash },
+            Witness::Standard {
+                scheme,
+                public,
+                signature,
+            },
+        ) => {
+            if *scheme != SchemeId::SlhDsaShake128s {
+                return Err(Error::Witness);
+            }
+            if canary_crypto::pk_hash(SchemeId::SlhDsaShake128s, public) != *pk_hash {
+                return Err(Error::Witness);
+            }
+            canary_crypto::verify(*scheme, public, &sighash.0, signature).map_err(|_| Error::Witness)
+        }
+        _ => Err(Error::Witness),
+    }
+}

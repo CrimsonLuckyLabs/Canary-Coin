@@ -1,0 +1,523 @@
+use super::*;
+use canary_crypto::{keygen, mnemonic_from_phrase, sign, subseed};
+use canary_primitives::{Hash, SchemeId, FEATHERS_PER_CANARY};
+
+/// Filled in after the first deterministic run. A change here means the
+/// devnet genesis commitment moved.
+const DEVNET_GENESIS: &str = "1591c67673c485fc11e689158caf53ee00164320be040897a9ba19f3c089fb73";
+
+fn keys_at(master: &[u8; 64], scheme: SchemeId, index: u32) -> canary_crypto::Keypair {
+    let seed = subseed(master, scheme, index);
+    keygen(scheme, &seed).expect("seeded keygen")
+}
+
+struct Wallet {
+    falcon: canary_crypto::Keypair,
+    backup: canary_crypto::Keypair,
+    mldsa: canary_crypto::Keypair,
+}
+
+impl Wallet {
+    fn new(index: u32) -> Self {
+        let parsed = mnemonic_from_phrase(TEST_PHRASE).unwrap();
+        let master = parsed.to_seed("");
+        Self {
+            falcon: keys_at(&master, SchemeId::Falcon512, index),
+            backup: keys_at(&master, SchemeId::SlhDsaShake128s, index),
+            mldsa: keys_at(&master, SchemeId::MlDsa65, index),
+        }
+    }
+
+    fn script(&self) -> Script {
+        Script::PayToKey {
+            scheme: self.falcon.scheme,
+            pk_hash: canary_crypto::pk_hash(self.falcon.scheme, &self.falcon.public),
+            backup_hash: canary_crypto::backup_hash(&self.backup.public),
+        }
+    }
+
+    fn mldsa_script(&self) -> Script {
+        Script::PayToKey {
+            scheme: self.mldsa.scheme,
+            pk_hash: canary_crypto::pk_hash(self.mldsa.scheme, &self.mldsa.public),
+            backup_hash: canary_crypto::backup_hash(&self.backup.public),
+        }
+    }
+}
+
+const TEST_PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+
+fn stamp(chain: &Chain) -> u64 {
+    chain.tip_time() + chain.params().target_spacing_ms
+}
+
+fn mine_to(chain: &Chain, payout: Script, extra: u64, txs: Vec<Tx>) -> Block {
+    let time = stamp(chain);
+    chain
+        .mine(payout, extra, time, txs, 48)
+        .expect("devnet seal")
+}
+
+fn apply(chain: &mut Chain, block: Block) -> Apply {
+    let now = block.header.time;
+    chain.consider(block, now).expect("block should connect")
+}
+
+fn pay(
+    chain: &Chain,
+    from: &canary_crypto::Keypair,
+    prev: OutPoint,
+    entry: &UtxoEntry,
+    outputs: Vec<TxOut>,
+    emergency: bool,
+) -> Tx {
+    let mut tx = Tx {
+        version: 1,
+        inputs: vec![TxIn {
+            prev,
+            sequence: 0,
+            witness: Witness::Empty,
+        }],
+        outputs,
+        lock_time: 0,
+        extra: 0,
+    };
+    let msg = sighash(&chain.genesis(), &tx, 0, entry.value, &entry.script);
+    if emergency {
+        let sig = sign(SchemeId::SlhDsaShake128s, &from.secret, &msg.0).unwrap();
+        tx.inputs[0].witness = Witness::Emergency {
+            public: from.public.clone(),
+            signature: sig,
+        };
+    } else {
+        let sig = sign(from.scheme, &from.secret, &msg.0).unwrap();
+        tx.inputs[0].witness = Witness::Standard {
+            scheme: from.scheme,
+            public: from.public.clone(),
+            signature: sig,
+        };
+    }
+    tx
+}
+
+#[test]
+fn emission_matches_the_published_schedule() {
+    assert_eq!(subsidy(0), INITIAL_SUBSIDY);
+    assert_eq!(subsidy(HALVING_INTERVAL - 1), INITIAL_SUBSIDY);
+    assert_eq!(subsidy(HALVING_INTERVAL), INITIAL_SUBSIDY / 2);
+    assert_eq!(subsidy(5 * HALVING_INTERVAL), 31_250_000);
+    assert_eq!(subsidy(6 * HALVING_INTERVAL), TAIL_SUBSIDY);
+    assert_eq!(subsidy(100 * HALVING_INTERVAL), TAIL_SUBSIDY);
+    let mut total: u128 = 0;
+    for era in 0..6u64 {
+        let height = era * HALVING_INTERVAL;
+        let reward = subsidy(height);
+        assert!(reward >= TAIL_SUBSIDY);
+        total += reward as u128 * HALVING_INTERVAL as u128;
+    }
+    assert_eq!(total, 20_695_500 * FEATHERS_PER_CANARY as u128);
+    for height in [0u64, 1, HALVING_INTERVAL, 6 * HALVING_INTERVAL] {
+        let amount = subsidy(height);
+        let (winner, bounty, ladder) = split_subsidy(amount);
+        assert_eq!(winner + bounty + ladder, amount);
+        assert_eq!(bounty, amount * 10 / 100);
+        assert_eq!(ladder, amount * 5 / 100);
+    }
+}
+
+#[test]
+fn devnet_genesis_is_stable_and_mainnet_is_not_launchable() {
+    let genesis = NetworkParams::devnet().genesis_block();
+    assert!(genesis.header.vector.is_empty());
+    assert!(genesis.header.aux.is_zero());
+    assert_eq!(genesis.txs[0].outputs[0].script, Script::Null);
+    assert_eq!(genesis.txs[0].outputs[0].value, INITIAL_SUBSIDY);
+    let encoded = genesis.encode();
+    assert_eq!(Block::decode(&encoded).unwrap().hash(), genesis.hash());
+    if DEVNET_GENESIS == "unpinned" {
+        panic!("pin devnet genesis {}", genesis.hash());
+    }
+    assert_eq!(genesis.hash().to_string(), DEVNET_GENESIS);
+    assert!(!NetworkParams::mainnet_draft().launchable);
+    assert!(NetworkParams::devnet().launchable);
+}
+
+#[test]
+fn retarget_moves_the_fine_dial_and_steps_dimension() {
+    let mut params = NetworkParams::devnet();
+    params.target_spacing_ms = 1_000;
+    params.retarget_window = 3;
+    params.dim_min = 8;
+    params.dim_max = 20;
+    params.initial_dimension = 12;
+    params.initial_f_millis = 1_500;
+
+    let genesis = Header {
+        time: 0,
+        dimension: 12,
+        f_millis: 1_600,
+        lottery_target: params.target_max,
+        ..empty_header()
+    };
+    let slow = |time| Header {
+        time,
+        dimension: 12,
+        f_millis: 1_600,
+        lottery_target: params.target_max,
+        ..empty_header()
+    };
+    let next = required_work(
+        &params,
+        &[genesis.clone(), slow(3_000), slow(6_000), slow(9_000)],
+    )
+    .unwrap();
+    assert_eq!(next.dimension, 10, "saturated easy window steps dimension down");
+    assert_eq!(next.f_millis, 1_600);
+
+    let one = required_work(
+        &params,
+        &[
+            Header {
+                f_millis: 1_500,
+                ..genesis.clone()
+            },
+            Header {
+                time: 3_000,
+                dimension: 12,
+                f_millis: 1_500,
+                lottery_target: params.target_max,
+                ..empty_header()
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(one.f_millis, 1_550);
+    assert_eq!(one.dimension, 12);
+
+    let mut mid = Hash::zero();
+    mid.0[0] = 0x10;
+    let scaled = required_work(
+        &params,
+        &[
+            Header {
+                lottery_target: mid,
+                f_millis: 1_300,
+                ..genesis.clone()
+            },
+            Header {
+                time: 100_000,
+                dimension: 12,
+                f_millis: 1_300,
+                lottery_target: mid,
+                ..empty_header()
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(scaled.lottery_target.0[0], 0x40, "ratio clamps at 4x");
+    assert_eq!(scaled.f_millis, 1_300);
+
+    let hard = |time| Header {
+        time,
+        dimension: 12,
+        f_millis: params.f_min,
+        lottery_target: params.target_min,
+        ..empty_header()
+    };
+    let up = required_work(&params, &[hard(0), hard(100), hard(200), hard(300)]).unwrap();
+    assert_eq!(up.dimension, 14, "saturated hard window steps dimension up");
+    assert_eq!(up.f_millis, params.f_min);
+
+    let child = required_work(&params, &[genesis]).unwrap();
+    assert_eq!(child.dimension, params.initial_dimension);
+    assert_eq!(child.f_millis, params.initial_f_millis);
+}
+
+fn empty_header() -> Header {
+    Header {
+        version: 1,
+        network_id: 0,
+        prev: Hash::zero(),
+        merkle: Hash::zero(),
+        tx_count: 0,
+        time: 0,
+        dimension: 8,
+        f_millis: 1_600,
+        lottery_target: Hash::zero(),
+        nonce: 0,
+        aux: Hash::zero(),
+        vector: Vec::new(),
+    }
+}
+
+#[test]
+fn txid_ignores_the_witness() {
+    let mut tx = Tx {
+        version: 1,
+        inputs: vec![TxIn {
+            prev: OutPoint {
+                txid: Hash::zero(),
+                vout: 1,
+            },
+            sequence: 7,
+            witness: Witness::Standard {
+                scheme: SchemeId::Falcon512,
+                public: vec![1, 2, 3],
+                signature: vec![4, 5],
+            },
+        }],
+        outputs: vec![TxOut {
+            value: 5,
+            script: Script::Null,
+        }],
+        lock_time: 0,
+        extra: 0,
+    };
+    let id = tx.txid();
+    tx.inputs[0].witness = Witness::Empty;
+    assert_eq!(tx.txid(), id);
+}
+
+#[test]
+fn payment_confirms_and_a_heavier_fork_replaces_it() {
+    let wallet = Wallet::new(0);
+    let alice = Wallet::new(1);
+    let miner = wallet.script();
+    let mut chain = Chain::open(NetworkParams::devnet());
+    let b1 = mine_to(&chain, miner.clone(), 0, vec![]);
+    apply(&mut chain, b1);
+    let (prev, entry) = chain.unspent(&miner)[0].clone();
+    assert!(entry.coinbase);
+    let tx = pay(
+        &chain,
+        &wallet.falcon,
+        prev.clone(),
+        &entry,
+        vec![TxOut {
+            value: entry.value,
+            script: alice.script(),
+        }],
+        false,
+    );
+    let b2 = mine_to(&chain, miner.clone(), 1, vec![tx.clone()]);
+    let applied = apply(&mut chain, b2.clone());
+    assert_eq!(applied.result, ApplyResult::Extended);
+    assert_eq!(chain.balance(&alice.script()), entry.value);
+    assert_eq!(chain.balance(&miner), split_subsidy(subsidy(2)).0);
+    assert_eq!(chain.tx_block(&tx.txid()), Some(b2.hash()));
+
+    let b1_saved = chain.block(&chain.canon_hashes()[1]).unwrap().clone();
+    let mut stripped = b2.clone();
+    stripped.strip_witnesses();
+    assert_eq!(stripped.txs[1].txid(), tx.txid());
+    let mut replay = Chain::open(NetworkParams::devnet());
+    replay
+        .consider_stored(b1_saved.clone(), b1_saved.header.time)
+        .unwrap();
+    replay
+        .consider_stored(stripped.clone(), stripped.header.time)
+        .unwrap();
+    assert_eq!(replay.balance(&alice.script()), entry.value);
+    let mut reject = Chain::open(NetworkParams::devnet());
+    let b1_time = b1_saved.header.time;
+    reject.consider(b1_saved, b1_time).unwrap();
+    let stripped_time = stripped.header.time;
+    assert!(matches!(
+        reject.consider(stripped, stripped_time),
+        Err(Error::Witness)
+    ));
+
+    let parent = chain.header_at(1).unwrap().clone();
+    let parent_hash = parent.hash();
+    let b2b = chain
+        .mine_on(
+            &parent_hash,
+            miner.clone(),
+            9,
+            parent.time + chain.params().target_spacing_ms,
+            vec![],
+            48,
+        )
+        .unwrap();
+    let side = chain
+        .consider(b2b.clone(), b2b.header.time)
+        .unwrap();
+    let b3b = chain
+        .mine_on(
+            &b2b.hash(),
+            miner.clone(),
+            10,
+            b2b.header.time + chain.params().target_spacing_ms,
+            vec![],
+            48,
+        )
+        .unwrap();
+    let reorg = chain.consider(b3b.clone(), b3b.header.time).unwrap();
+    assert!(
+        matches!(
+            (side.result, reorg.result),
+            (ApplyResult::Side, ApplyResult::Reorg)
+                | (ApplyResult::Reorg, ApplyResult::Extended)
+                | (ApplyResult::Reorg, ApplyResult::Reorg)
+        ),
+        "side {:?}, reorg {:?}",
+        side.result,
+        reorg.result
+    );
+    assert_eq!(chain.tip(), b3b.hash());
+    assert_eq!(chain.height(), 3);
+    assert_eq!(chain.balance(&alice.script()), 0);
+    assert!(chain.tx_block(&tx.txid()).is_none());
+    assert!(chain.utxo(&prev).is_some(), "spent input returns on reorg");
+    assert_eq!(chain.canary().max_solved, 8);
+    assert_eq!(chain.canary().status(chain.params()), CanaryStatus::Green);
+}
+
+#[test]
+fn red_canary_opens_a_migration_window_then_disables_falcon() {
+    let mut params = NetworkParams::devnet();
+    params.param_dim[SchemeId::Falcon512 as u8 as usize] = 16;
+    params.migration_window = 2;
+    let wallet = Wallet::new(2);
+    let next = Wallet::new(3);
+    let mut chain = Chain::open(params);
+    let b1 = mine_to(&chain, wallet.script(), 0, vec![]);
+    apply(&mut chain, b1);
+    assert_eq!(chain.canary().status(chain.params()), CanaryStatus::Red);
+    assert_eq!(chain.canary().migration_deadline, Some(3));
+
+    let notes = chain.unspent(&wallet.script());
+    let (prev, entry) = notes[0].clone();
+    let half = entry.value / 2;
+    let split = pay(
+        &chain,
+        &wallet.falcon,
+        prev,
+        &entry,
+        vec![
+            TxOut {
+                value: half,
+                script: wallet.script(),
+            },
+            TxOut {
+                value: entry.value - half,
+                script: wallet.script(),
+            },
+        ],
+        false,
+    );
+    let block = mine_to(&chain, wallet.script(), 1, vec![split]);
+    apply(&mut chain, block);
+    assert!(!chain.canary().disabled[0]);
+
+    let mut outs = chain.unspent(&wallet.script());
+    outs.retain(|(_, e)| !e.coinbase);
+    assert_eq!(outs.len(), 2);
+    let (e_prev, e_entry) = outs[0].clone();
+    let (p_prev, p_entry) = outs[1].clone();
+    let emergency = pay(
+        &chain,
+        &wallet.backup,
+        e_prev,
+        &e_entry,
+        vec![TxOut {
+            value: e_entry.value,
+            script: next.mldsa_script(),
+        }],
+        true,
+    );
+    let block = mine_to(&chain, wallet.script(), 2, vec![emergency]);
+    apply(&mut chain, block);
+    assert!(chain.canary().disabled[SchemeId::Falcon512 as u8 as usize]);
+    assert_eq!(chain.canary().active, SchemeId::MlDsa65);
+    assert_eq!(chain.balance(&next.mldsa_script()), e_entry.value);
+
+    let rejected = pay(
+        &chain,
+        &wallet.falcon,
+        p_prev.clone(),
+        &p_entry,
+        vec![TxOut {
+            value: p_entry.value,
+            script: wallet.script(),
+        }],
+        false,
+    );
+    let err = chain.mine(
+        wallet.script(),
+        3,
+        stamp(&chain),
+        vec![rejected],
+        8,
+    );
+    assert_eq!(err, Err(Error::Witness));
+    assert_eq!(chain.height(), 3);
+
+    let saved = pay(
+        &chain,
+        &wallet.backup,
+        p_prev,
+        &p_entry,
+        vec![TxOut {
+            value: p_entry.value,
+            script: next.mldsa_script(),
+        }],
+        true,
+    );
+    let block = mine_to(&chain, next.mldsa_script(), 4, vec![saved]);
+    apply(&mut chain, block);
+    assert!(chain.balance(&next.mldsa_script()) > e_entry.value);
+}
+
+#[test]
+fn emergency_spend_is_rejected_while_the_canary_is_green() {
+    let wallet = Wallet::new(4);
+    let mut chain = Chain::open(NetworkParams::devnet());
+    let block = mine_to(&chain, wallet.script(), 0, vec![]);
+    apply(&mut chain, block);
+    let (prev, entry) = chain.unspent(&wallet.script())[0].clone();
+    let tx = pay(
+        &chain,
+        &wallet.backup,
+        prev,
+        &entry,
+        vec![TxOut {
+            value: entry.value,
+            script: wallet.script(),
+        }],
+        true,
+    );
+    assert_eq!(
+        chain.mine(wallet.script(), 1, stamp(&chain), vec![tx], 8),
+        Err(Error::Witness)
+    );
+}
+
+#[test]
+fn null_genesis_output_cannot_be_spent() {
+    let wallet = Wallet::new(5);
+    let chain = Chain::open(NetworkParams::devnet());
+    let genesis_script = Script::Null;
+    let (prev, entry) = chain.unspent(&genesis_script)[0].clone();
+    let tx = Tx {
+        version: 1,
+        inputs: vec![TxIn {
+            prev,
+            sequence: 0,
+            witness: Witness::Empty,
+        }],
+        outputs: vec![TxOut {
+            value: entry.value,
+            script: wallet.script(),
+        }],
+        lock_time: 0,
+        extra: 0,
+    };
+    let _ = tx.txid();
+    let block = {
+        let time = stamp(&chain);
+        // The coinbase is valid; the null spend is not. mine() simulates first.
+        chain.mine(wallet.script(), 0, time, vec![tx], 8)
+    };
+    assert_eq!(block, Err(Error::Witness));
+}

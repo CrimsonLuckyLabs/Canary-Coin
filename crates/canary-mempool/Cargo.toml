@@ -1,0 +1,12 @@
+[package]
+name = "canary-mempool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Canary mempool. Relay fees are feathers per byte."
+
+[dependencies]
+canary-primitives = { workspace = true }
+canary-consensus = { workspace = true }
+canary-crypto = { workspace = true }
