@@ -401,10 +401,10 @@ mod tests {
 
     #[test]
     fn a_pooled_honeypot_spend_evicts_primary_spends() {
-        let mut params = NetworkParams::devnet();
-        let pot = keygen(SchemeId::Falcon512, &[7u8; 32]).unwrap();
+        let params = NetworkParams::devnet();
+        let pot = canary_crypto::honeypot_test_keypair(params.network_id, SchemeId::Falcon512)
+            .unwrap();
         let user = keygen(SchemeId::Falcon512, &[8u8; 32]).unwrap();
-        params.honeypot_override[0] = Some(pot.public.clone());
         let mut chain = Chain::open(params);
         let script = Script::PayToKey {
             scheme: SchemeId::Falcon512,

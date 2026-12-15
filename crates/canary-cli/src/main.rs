@@ -1,11 +1,15 @@
 //! `canary node` runs a node. `canary devnet` runs the three-node payment and exits.
 //! `canary genesis` prints a genesis hash and does not start a network.
-//! Mainnet refuses to start while the headline still contains PLACEHOLDER.
+//! `canary honeypot keygen` writes an encrypted secret file and prints public keys.
+//! Mainnet refuses to start while the headline contains PLACEHOLDER or the
+//! honeypot public keys are missing.
 
 use canary_consensus::NetworkParams;
+use canary_crypto::{seal_honeypot_keys, KdfParams};
 use canary_node::{resolve_seed, Node, NodeConfig};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
+use zeroize::Zeroizing;
 
 #[derive(Parser)]
 #[command(name = "canary", about = "Canary node")]
@@ -58,6 +62,27 @@ enum Command {
         #[arg(long)]
         eco: bool,
     },
+    /// Generate honeypot keypairs. Prints public keys. Writes secrets only to an encrypted file.
+    Honeypot {
+        #[command(subcommand)]
+        command: HoneypotCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum HoneypotCommand {
+    /// OS-random Falcon-512, ML-DSA-65, Falcon-1024, and SLH-DSA keypairs.
+    Keygen {
+        /// devnet, testnet, or mainnet. The name is stored in the file. It does not select the binary's keys.
+        #[arg(long)]
+        network: String,
+        /// Password file. One line. It is not stored in the key file and it is not printed.
+        #[arg(long)]
+        password_file: PathBuf,
+        /// Encrypted secret file. Created with mode 0600. Refuses to overwrite.
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 fn main() {
@@ -93,8 +118,19 @@ fn run(cli: Cli) -> Result<(), String> {
             );
             println!("to this headline, pinning this genesis hash in the consensus test, and rebuilding.");
             println!("Until that constant drops the word PLACEHOLDER, `canary node --network mainnet` refuses to start.");
+            println!(
+                "Mainnet also refuses to start until MAINNET_HONEYPOT_PUBLIC holds the four public keys"
+            );
+            println!("from `canary honeypot keygen --network mainnet --password-file <path> --out <path>`.");
             Ok(())
         }
+        Command::Honeypot { command } => match command {
+            HoneypotCommand::Keygen {
+                network,
+                password_file,
+                out,
+            } => honeypot_keygen(&network, &password_file, &out),
+        },
         Command::Node {
             network,
             datadir,
@@ -147,6 +183,75 @@ fn run(cli: Cli) -> Result<(), String> {
             }
         }
     }
+}
+
+fn honeypot_keygen(network: &str, password_file: &PathBuf, out: &PathBuf) -> Result<(), String> {
+    match network {
+        "devnet" | "testnet" | "mainnet" => {}
+        other => return Err(format!("unknown network {other}")),
+    }
+    let password = read_password(password_file)?;
+    let (public, file) = seal_honeypot_keys(network, password.as_ref(), KdfParams::recommended())
+        .map_err(|e| e.to_string())?;
+    write_secret_file(out, &file)?;
+    println!("OFFLINE BACKUP WARNING");
+    println!("The file {} holds the honeypot secret keys.", out.display());
+    println!("Whoever has this file and its password can spend the bounty and turn that scheme red.");
+    println!("A stolen key lets an attacker do the same. Keep the file offline. This command does not print or log the secrets.");
+    if network != "mainnet" {
+        println!("Devnet and testnet in this binary already use published TEST-ONLY keys.");
+        println!("These new keys are not the consensus keys unless you pin the public keys and rebuild.");
+    } else {
+        println!("Pin these public keys in MAINNET_HONEYPOT_PUBLIC and rebuild. Empty keys are not accepted.");
+    }
+    println!("network: {network}");
+    for (scheme, key) in public {
+        println!("{scheme}: {}", hex_encode(&key));
+    }
+    println!("file: {}", out.display());
+    Ok(())
+}
+
+fn read_password(path: &PathBuf) -> Result<Zeroizing<Vec<u8>>, String> {
+    let mut bytes = std::fs::read(path).map_err(|e| format!("password file: {e}"))?;
+    while bytes.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+        bytes.pop();
+    }
+    if bytes.is_empty() {
+        return Err("password file is empty".into());
+    }
+    Ok(Zeroizing::new(bytes))
+}
+
+fn write_secret_file(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("refusing to write {}: {e}", path.display()))?;
+    file.write_all(bytes).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn params_for(network: &str) -> Result<NetworkParams, String> {

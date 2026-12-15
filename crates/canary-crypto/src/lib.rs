@@ -8,13 +8,13 @@
 
 mod address;
 mod falcon;
+mod honeypot;
 mod kdf;
 mod mldsa;
 mod seal;
 mod slh;
 
 use canary_primitives::SchemeId;
-use fips204::traits::SerDes;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -22,6 +22,10 @@ pub use address::{
     address_for, address_hrp, backup_hash, decode_address, pk_hash, Address, AddressKind,
 };
 pub use kdf::{mnemonic_from_phrase, new_mnemonic, subseed, Mnemonic};
+pub use honeypot::{
+    honeypot_test_keypair, honeypot_test_public, honeypot_test_subseed, open_honeypot_keys,
+    seal_honeypot_keys, HONEYPOT_TEST_DOMAIN,
+};
 pub use seal::{decrypt_blob, encrypt_blob, EncryptedBlob, KdfParams};
 
 pub const SIGN_CONTEXT: &[u8] = b"canary";
@@ -84,55 +88,6 @@ pub fn max_sig_len(scheme: SchemeId) -> usize {
         SchemeId::MlDsa65 => mldsa::SIG,
         SchemeId::SlhDsaShake128s => slh::SIG,
     }
-}
-
-/// Consensus honeypot public key. No private key is produced.
-///
-/// Falcon uses [`falcon::nums_public`]: a uniform polynomial, not keygen.
-/// ML-DSA and SLH-DSA public keys are SHAKE256(`canary-honeypot-v1` || scheme)
-/// bytes of the scheme's public length. ML-DSA's decoder rejects some
-/// encodings; those are replaced by the same stream with the `t1` half
-/// cleared, which is a valid encoding and still has no known secret.
-/// SLH-DSA's public key is an unstructured byte string of the right length.
-/// Spending any of these requires a signature the verifier accepts. See
-/// `docs/SECURITY.md`.
-pub fn honeypot_public(scheme: SchemeId) -> Vec<u8> {
-    match scheme {
-        SchemeId::Falcon512 => falcon::nums_public(9),
-        SchemeId::Falcon1024 => falcon::nums_public(10),
-        SchemeId::MlDsa65 => mldsa_nums(),
-        SchemeId::SlhDsaShake128s => shake_public(scheme),
-    }
-}
-
-fn shake_public(scheme: SchemeId) -> Vec<u8> {
-    let mut out = vec![0u8; public_len(scheme)];
-    canary_primitives::shake256(
-        b"canary-honeypot-v1",
-        &[&[scheme as u8]],
-        &mut out,
-    );
-    out
-}
-
-fn mldsa_nums() -> Vec<u8> {
-    let mut pk = shake_public(SchemeId::MlDsa65);
-    if mldsa_bytes_ok(&pk) {
-        return pk;
-    }
-    for byte in pk.iter_mut().skip(32) {
-        *byte = 0;
-    }
-    pk
-}
-
-fn mldsa_bytes_ok(pk: &[u8]) -> bool {
-    if pk.len() != mldsa::PK {
-        return false;
-    }
-    let mut arr = [0u8; mldsa::PK];
-    arr.copy_from_slice(pk);
-    fips204::ml_dsa_65::PublicKey::try_from_bytes(arr).is_ok()
 }
 
 pub fn keygen(scheme: SchemeId, subseed: &[u8; 32]) -> Result<Keypair, Error> {

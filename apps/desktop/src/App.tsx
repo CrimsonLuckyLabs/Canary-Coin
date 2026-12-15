@@ -842,7 +842,7 @@ export default function App() {
           <div className="panel stack">
             <p className="capitalize">{status}</p>
             <p>{gaugeCopy(status, canary?.max_solved_dimension ?? 0, canary?.active_scheme ?? "falcon-512", canary?.migration_deadline ?? null, canary?.honeypot_tripped ?? false)}</p>
-            <p className="muted">Each block’s bounty is a honeypot for the active scheme. Its public key is published and has no known private key. A valid spend turns that scheme red and opens the backup window. The mempool then refuses further spends of the tripped scheme.</p>
+            <p className="muted">Each block’s bounty is a honeypot for the active scheme. The public key is a real key. Whoever holds the secret can spend it and turn that scheme red. On devnet and testnet that secret is a published test seed. The mempool then refuses further spends of the tripped scheme.</p>
             {canary?.next_scheme && <p className="muted">Next key: {canary.next_scheme}.</p>}
           </div>
           {migrateStep === 0 && (

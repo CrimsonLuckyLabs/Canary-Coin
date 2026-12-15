@@ -2,6 +2,22 @@
 
 Nothing here has been launched. `canary node --network mainnet` refuses to start while `MAINNET_HEADLINE` in `crates/canary-consensus/src/rules.rs` contains `PLACEHOLDER`. Do not remove that word to “try it”. The list below is what is still required.
 
+## Honeypot keys
+
+The bounty output is a real key, not a key with no private key. Generate the four ladder keys on an offline machine:
+
+```bash
+canary honeypot keygen --network mainnet --password-file ./honeypot.password --out ./honeypot-mainnet.keys
+```
+
+The command prints the public keys and writes the secrets to `honeypot-mainnet.keys` (mode 0600, Argon2id and XChaCha20-Poly1305). It refuses to overwrite that file. It does not print the secrets. Delete the password file after you have stored the password somewhere else. Keep `honeypot-mainnet.keys` offline.
+
+Paste the four public keys into `MAINNET_HONEYPOT_PUBLIC` in `crates/canary-consensus/src/rules.rs`, in ladder order: Falcon-512, ML-DSA-65, Falcon-1024, SLH-DSA-SHAKE-128s. Rebuild. Empty slices are not keys. `canary node --network mainnet` refuses to start until those keys have the right lengths and the headline no longer contains `PLACEHOLDER`.
+
+The holder of the secret can spend the honeypot and turn that scheme red at will. A stolen key lets an attacker do the same. That is the trade-off: the output is a real Falcon (or ML-DSA, or SLH-DSA) key, so a break of the scheme can spend it, and so can whoever kept the file.
+
+Devnet and testnet do not use this file. Their honeypot keys come from the public seed `canary-honeypot-TEST-ONLY-v1`. Anyone can re-derive the secrets. Do not copy that seed into mainnet.
+
 ## Finalise the genesis headline
 
 The owner picks a dated headline, at most 80 bytes. One command prints the hash and does not listen, mine, or write a chain:
@@ -12,7 +28,7 @@ cargo run -p canary-cli -- genesis --network mainnet --headline "YYYY-MM-DD The 
 
 Then set `MAINNET_HEADLINE` to that exact string, put the printed hash in `MAINNET_GENESIS` in `crates/canary-consensus/src/tests.rs`, and rebuild. Two binaries with different headlines are different networks. The node stays refused until the constant no longer contains `PLACEHOLDER`.
 
-Current placeholder genesis (do not ship it): `5d74532b52463d993ac57de5233925a597f16baa4e6aa35a9758d4cd3014e652`.
+Current placeholder genesis, with empty honeypot keys (do not ship it): `14de862f9928fc9edf3be566fc3f47b59644dcddf1150bc07ede9ea785bb2743`. Pinning real public keys changes this hash.
 
 ## Signing certificates
 
@@ -30,7 +46,7 @@ RPC stays on 127.0.0.1. `Dockerfile` builds that process. It has not been deploy
 
 ## Testnet period
 
-Run testnet, not mainnet, until several machines have mined through the retarget and the block interval is actually near 2 minutes. The launch lottery (1 in 2,791 at dimension 16) was measured on one 4-core Linux release build with the default three miner threads: 23.26 successful tickets per second. One such machine expects about 120 seconds. Two expect about 60 until the retarget moves. Other CPUs will differ. The retarget clamps at 4× per block. Keep the testnet up long enough to see that, with real wall-clock timestamps, and to fill the first checkpoints into `NetworkParams::checkpoints` from hashes you have actually seen.
+Run testnet, not mainnet, until several machines have mined and the block interval is actually near 2 minutes. The launch lottery (1 in 2,791 at dimension 16) was measured on one 4-core Linux release build with the default three miner threads: 23.26 successful tickets per second. One such machine expects about 120 seconds. Difficulty is ASERT with an 8-hour half-life, anchored at the first block. One fast block does not multiply the next target by 4. Other CPUs will differ. Keep the testnet up long enough to see the interval, with real wall-clock timestamps, and to fill the first checkpoints into `NetworkParams::checkpoints` from hashes you have actually seen.
 
 Devnet (`dcanary1…`, ports 18420/18421, 8-second header grid) is for local tests. Testnet is `tcanary1…`, ports 18520/18521. Mainnet is `canary1…`, ports 18620/18621.
 

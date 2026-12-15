@@ -1,4 +1,4 @@
-//! Emission, per-block retarget, and the canary ladder.
+//! Emission, ASERT difficulty, and the canary ladder.
 //!
 //! Amounts are integer feathers (1 CANARY = 100,000,000 feathers). The main
 //! subsidy starts at 10 CANARY and halves every 1,050,000 blocks by an integer
@@ -59,10 +59,22 @@ pub const MAINNET_HEADLINE: &str = "CANARY-GENESIS-HEADLINE-PLACEHOLDER";
 /// 8 of 8 seeds in 1,046 ms (7.65 tickets/s). Three threads, the default
 /// (physical cores minus one): 24 of 24 seeds in 1,032 ms (23.26 tickets/s).
 /// 2_791 tickets is about 120 seconds on that one machine with eco mode off.
-/// A network of k such machines expects about 120/k seconds until the
-/// retarget, which clamps at 4× per block. A different CPU will not match
-/// this number. Dimension 32 is not the launch dimension.
+/// A network of k such machines expects about 120/k seconds. ASERT then
+/// moves the lottery toward 120 seconds with an 8-hour half-life. A different
+/// CPU will not match this number. Dimension 32 is not the launch dimension.
 pub const LAUNCH_LOTTERY_ODDS: u64 = 2_791;
+
+/// ASERT half-life. One doubling or halving of hashrate is absorbed over
+/// 8 hours of wall time. Chosen for a small launch network and 2-minute
+/// blocks: short enough that a 10× change is mostly corrected within a day,
+/// long enough that one lucky block does not move the target.
+pub const ASERT_HALF_LIFE_MS: u64 = 8 * 60 * 60 * 1000;
+
+/// Mainnet honeypot public keys, ladder order: Falcon-512, ML-DSA-65,
+/// Falcon-1024, SLH-DSA-SHAKE-128s. Empty until the owner pastes the public
+/// keys printed by `canary honeypot keygen --network mainnet`. A placeholder
+/// is not a key. Devnet and testnet do not use these constants.
+pub const MAINNET_HONEYPOT_PUBLIC: [&[u8]; 4] = [&[], &[], &[], &[]];
 
 /// Amber when solved/scheme_dim >= 180/512.
 /// Red when solved/scheme_dim >= 210/512.
@@ -151,7 +163,7 @@ pub struct NetworkParams {
     pub initial_target: Hash,
     pub target_min: Hash,
     pub target_max: Hash,
-    pub retarget_window: usize,
+    /// A block timestamp more than this far ahead of the node's clock is rejected.
     pub max_future_ms: u64,
     pub genesis_time: u64,
     /// Red when `max_solved / param_dim >= red_num / red_den`.
@@ -178,9 +190,16 @@ pub struct NetworkParams {
     pub wall_clock: bool,
     /// Height and expected header hash. Empty until a public chain exists.
     pub checkpoints: Vec<(u64, Hash)>,
+    /// Real keygen public keys, one per ladder scheme. Mainnet starts empty.
+    /// Devnet and testnet hold keys from the published TEST-ONLY seed.
+    pub honeypot_public: [Vec<u8>; 4],
     /// Test-only replacement for a honeypot public key. Production networks
     /// leave every entry empty. A node refuses to start if any entry is set.
     pub honeypot_override: [Option<Vec<u8>>; 4],
+}
+
+fn test_honeypot_keys(network_id: u32) -> [Vec<u8>; 4] {
+    SchemeId::all().map(|scheme| canary_crypto::honeypot_test_public(network_id, scheme))
 }
 
 impl NetworkParams {
@@ -202,6 +221,7 @@ impl NetworkParams {
         p.rpc_port = DEVNET_RPC_PORT;
         p.headline = DEVNET_HEADLINE.to_string();
         p.wall_clock = false;
+        p.honeypot_public = test_honeypot_keys(DEVNET_ID);
         p
     }
 
@@ -209,6 +229,7 @@ impl NetworkParams {
         let mut p = Self::launch_family(TESTNET_ID, "testnet", TESTNET_HRP, TESTNET_HEADLINE);
         p.p2p_port = TESTNET_P2P_PORT;
         p.rpc_port = TESTNET_RPC_PORT;
+        p.honeypot_public = test_honeypot_keys(TESTNET_ID);
         p.launchable = true;
         p
     }
@@ -217,7 +238,9 @@ impl NetworkParams {
         let mut p = Self::launch_family(MAINNET_ID, "mainnet", MAINNET_HRP, MAINNET_HEADLINE);
         p.p2p_port = MAINNET_P2P_PORT;
         p.rpc_port = MAINNET_RPC_PORT;
-        p.launchable = !MAINNET_HEADLINE.contains("PLACEHOLDER");
+        p.honeypot_public = MAINNET_HONEYPOT_PUBLIC.map(|key| key.to_vec());
+        p.launchable =
+            !MAINNET_HEADLINE.contains("PLACEHOLDER") && p.honeypot_keys_configured();
         p
     }
 
@@ -269,7 +292,6 @@ impl NetworkParams {
             initial_target: target_max,
             target_min,
             target_max,
-            retarget_window: 6,
             max_future_ms: 2 * 60 * 60 * 1000,
             genesis_time: 1_735_689_600_000,
             red_num: SVP_RED_NUM,
@@ -286,15 +308,41 @@ impl NetworkParams {
             headline: DEVNET_HEADLINE.to_string(),
             wall_clock: false,
             checkpoints: Vec::new(),
+            honeypot_public: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             honeypot_override: [None, None, None, None],
         }
+    }
+
+    /// True when every ladder scheme has a public key of the scheme's length.
+    pub fn honeypot_keys_configured(&self) -> bool {
+        SchemeId::all().iter().all(|scheme| {
+            self.honeypot_public[*scheme as u8 as usize].len()
+                == canary_crypto::public_len(*scheme)
+        })
     }
 
     /// Published honeypot public key for `scheme`. The override is test-only.
     pub fn honeypot_key(&self, scheme: SchemeId) -> Vec<u8> {
         self.honeypot_override[scheme as u8 as usize]
             .clone()
-            .unwrap_or_else(|| canary_crypto::honeypot_public(scheme))
+            .unwrap_or_else(|| self.honeypot_public[scheme as u8 as usize].clone())
+    }
+
+    /// SHA3-256 of the four configured public keys. Committed in the genesis coinbase.
+    pub fn honeypot_commitment(&self) -> Hash {
+        let tagged: Vec<Vec<u8>> = self
+            .honeypot_public
+            .iter()
+            .enumerate()
+            .map(|(i, key)| {
+                let mut part = vec![i as u8];
+                part.extend_from_slice(&(key.len() as u32).to_le_bytes());
+                part.extend_from_slice(key);
+                part
+            })
+            .collect();
+        let refs: Vec<&[u8]> = tagged.iter().map(Vec::as_slice).collect();
+        Hash::sha3(b"canary-honeypot-keys-v1", &refs)
     }
 
     pub fn subsidy(&self, height: u64) -> u64 {
@@ -315,6 +363,10 @@ impl NetworkParams {
                 TxOut {
                     value: 0,
                     script: Script::Note(note.to_vec()),
+                },
+                TxOut {
+                    value: 0,
+                    script: Script::Note(self.honeypot_commitment().0.to_vec()),
                 },
             ],
             lock_time: 0,
@@ -460,105 +512,124 @@ fn int_hash(n: &BigUint) -> Hash {
     Hash(out)
 }
 
-/// Scale a target by num/den, then clamp. Returns (target, hit_easy_cap, hit_hard_cap).
-fn scale_target(target: &Hash, num: u64, den: u64, min: &Hash, max: &Hash) -> (Hash, bool, bool) {
-    let old = hash_int(target);
-    let den = BigUint::from(den.max(1));
-    let mut scaled = old * num / den;
-    if scaled == BigUint::from(0u32) {
-        scaled = BigUint::from(1u32);
+/// ASERT target for the child of a block at `height_diff` above the anchor.
+///
+/// The anchor is height 1. `anchor_time` is that block's timestamp. The
+/// schedule is defined so a chain that keeps producing blocks exactly
+/// `spacing_ms` apart stays on `anchor_target`. The exponent is the
+/// Bitcoin Cash aserti3-2d integer approximation of
+/// `2^((actual - ideal) / half_life)`, with a cubic on the fractional part.
+/// The relative error of that cubic is under 0.013%. The result is clamped
+/// to `[target_min, target_max]`.
+///
+/// `height_diff` is the parent's height minus 1. Zero means the parent is
+/// the anchor, and the next target equals `anchor_target`.
+pub fn asert_target(
+    anchor_target: &Hash,
+    parent_time: u64,
+    anchor_time: u64,
+    height_diff: u64,
+    spacing_ms: u64,
+    half_life_ms: u64,
+    target_min: &Hash,
+    target_max: &Hash,
+) -> Hash {
+    let spacing = spacing_ms.max(1) as i128;
+    let half_life = half_life_ms.max(1) as i128;
+    let time_diff = parent_time as i128 - anchor_time as i128 + spacing;
+    let ideal = spacing * (height_diff as i128 + 1);
+    let exponent = (time_diff - ideal).saturating_mul(65_536) / half_life;
+    let frac = exponent as u16 as u128;
+    let square = frac * frac;
+    let cube = square * frac;
+    let poly = 195_766_423_245_049u128 * frac
+        + 971_821_376u128 * square
+        + 5_127u128 * cube
+        + (1u128 << 47);
+    let factor = BigUint::from(65_536u128 + (poly >> 48));
+    let mut next = hash_int(anchor_target) * factor;
+    let shifts = (exponent >> 16) - 16;
+    if shifts > 4_096 {
+        return *target_max;
     }
-    let min_i = hash_int(min);
-    let max_i = hash_int(max);
-    let hit_hard = scaled < min_i;
-    let hit_easy = scaled > max_i;
-    if hit_hard {
-        scaled = min_i;
+    if shifts < -4_096 {
+        return *target_min;
     }
-    if hit_easy {
-        scaled = max_i;
+    if shifts >= 0 {
+        next <<= shifts as usize;
+    } else {
+        next >>= (-shifts) as usize;
     }
-    (int_hash(&scaled), hit_easy, hit_hard)
+    if next == BigUint::from(0u32) {
+        next = BigUint::from(1u32);
+    }
+    let min_i = hash_int(target_min);
+    let max_i = hash_int(target_max);
+    if next < min_i {
+        next = min_i;
+    }
+    if next > max_i {
+        next = max_i;
+    }
+    int_hash(&next)
 }
 
-fn clamped_ratio(dt: u64, spacing: u64) -> (u64, u64) {
-    let den = spacing.max(1);
-    let mut num = dt.max(1);
-    if num > den.saturating_mul(4) {
-        num = den.saturating_mul(4);
+/// Expected block interval for a constant hashrate, in milliseconds.
+/// `hashrate_num / hashrate_den` is relative to the hashrate that solves
+/// `reference` once per `spacing_ms`. Integer division, minimum 1.
+pub fn deterministic_interval_ms(
+    spacing_ms: u64,
+    reference: &Hash,
+    current: &Hash,
+    hashrate_num: u64,
+    hashrate_den: u64,
+) -> u64 {
+    let num = BigUint::from(spacing_ms.max(1))
+        * hash_int(reference)
+        * BigUint::from(hashrate_den.max(1));
+    let den = hash_int(current) * BigUint::from(hashrate_num.max(1));
+    let q = num / den;
+    let digits = q.to_u32_digits();
+    if digits.len() > 2 || digits.get(1).copied().unwrap_or(0) != 0 {
+        return u64::MAX;
     }
-    if num.saturating_mul(4) < den {
-        return (1, 4);
-    }
-    (num, den)
+    (digits.first().copied().unwrap_or(0) as u64).max(1)
 }
 
 /// Work parameters required of the child of `ancestors.last()`.
-/// `ancestors` starts at genesis and ends at the parent. Genesis's own child
-/// uses the initial parameters; there is no interval before the genesis.
+/// `ancestors` starts at genesis and ends at the parent.
+///
+/// Height 1 uses the launch target. Later heights use ASERT anchored at
+/// height 1, so a genesis timestamp in the past does not make the first
+/// blocks easiest. Dimension and `f` stay at the network's launch values.
 pub fn required_work(params: &NetworkParams, ancestors: &[Header]) -> Result<WorkParams, Error> {
     if ancestors.is_empty() {
         return Err(Error::BadParent);
     }
-    if ancestors.len() == 1 {
-        return Ok(WorkParams {
-            dimension: params.initial_dimension,
-            f_millis: params.initial_f_millis,
-            lottery_target: params.initial_target,
-        });
+    let fixed = WorkParams {
+        dimension: params.initial_dimension,
+        f_millis: params.initial_f_millis,
+        lottery_target: params.initial_target,
+    };
+    if ancestors.len() < 2 {
+        return Ok(fixed);
     }
+    let anchor = &ancestors[1];
     let parent = ancestors.last().unwrap();
-    let grand = &ancestors[ancestors.len() - 2];
-    let dt = parent.time.saturating_sub(grand.time).max(1);
-    let (num, den) = clamped_ratio(dt, params.target_spacing_ms);
-    let (lottery_target, hit_easy, hit_hard) = scale_target(
-        &parent.lottery_target,
-        num,
-        den,
-        &params.target_min,
-        &params.target_max,
-    );
-    let mut f = parent.f_millis;
-    if hit_easy {
-        f = f.saturating_add(params.f_step).min(params.f_max);
-    } else if hit_hard {
-        f = f.saturating_sub(params.f_step).max(params.f_min);
-    }
-    let mut dimension = parent.dimension;
-    let mut easy_run = 0usize;
-    let mut hard_run = 0usize;
-    for i in (1..ancestors.len()).rev() {
-        let h = &ancestors[i];
-        let prev = &ancestors[i - 1];
-        let dti = h.time.saturating_sub(prev.time).max(1);
-        let easy = h.f_millis == params.f_max && dti > params.target_spacing_ms;
-        let hard = h.f_millis == params.f_min && dti < params.target_spacing_ms;
-        if easy && hard_run == 0 {
-            easy_run += 1;
-        } else if hard && easy_run == 0 {
-            hard_run += 1;
-        } else {
-            break;
-        }
-        if easy_run >= params.retarget_window || hard_run >= params.retarget_window {
-            break;
-        }
-    }
-    if easy_run >= params.retarget_window {
-        dimension = dimension.saturating_sub(2).max(params.dim_min);
-        if dimension % 2 == 1 {
-            dimension = dimension.saturating_sub(1).max(params.dim_min);
-        }
-    } else if hard_run >= params.retarget_window {
-        dimension = dimension.saturating_add(2).min(params.dim_max);
-        if dimension % 2 == 1 {
-            dimension = dimension.saturating_add(1).min(params.dim_max);
-        }
-    }
+    let parent_height = ancestors.len() as u64 - 1;
+    let height_diff = parent_height - 1;
     Ok(WorkParams {
-        dimension,
-        f_millis: f,
-        lottery_target,
+        lottery_target: asert_target(
+            &params.initial_target,
+            parent.time,
+            anchor.time,
+            height_diff,
+            params.target_spacing_ms,
+            ASERT_HALF_LIFE_MS,
+            &params.target_min,
+            &params.target_max,
+        ),
+        ..fixed
     })
 }
 

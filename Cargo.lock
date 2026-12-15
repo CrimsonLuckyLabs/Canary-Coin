@@ -533,8 +533,10 @@ name = "canary-cli"
 version = "0.1.0"
 dependencies = [
  "canary-consensus",
+ "canary-crypto",
  "canary-node",
  "clap",
+ "zeroize",
 ]
 
 [[package]]

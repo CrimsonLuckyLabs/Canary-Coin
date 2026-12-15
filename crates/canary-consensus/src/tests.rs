@@ -4,9 +4,9 @@ use canary_primitives::{Hash, SchemeId, FEATHERS_PER_CANARY};
 
 /// Filled in after the first deterministic run. A change here means the
 /// devnet genesis commitment moved.
-const DEVNET_GENESIS: &str = "1b56401bccda561d3db854fc1334d229606b1ceeeeb4f697869e9aaed8b1aea1";
-const TESTNET_GENESIS: &str = "3274bcdb7bcb6efd0248fa9b6e25d65a2d8c854b272e3b69525e1bcfa975b087";
-const MAINNET_GENESIS: &str = "e2429f468cbf4720254dfc946e9ce6f10af735555ab0f337b2d7e1a68803a15d";
+const DEVNET_GENESIS: &str = "211831479b14bbe451a6e56317fc3e4b61956105f794dd444026482cb9d2fb08";
+const TESTNET_GENESIS: &str = "234d281f21f1ae73262946f87d591a7b2a294d4d41fbf1c2327551ad4ab3c78f";
+const MAINNET_GENESIS: &str = "14de862f9928fc9edf3be566fc3f47b59644dcddf1150bc07ede9ea785bb2743";
 
 fn keys_at(master: &[u8; 64], scheme: SchemeId, index: u32) -> canary_crypto::Keypair {
     let seed = subseed(master, scheme, index);
@@ -153,14 +153,18 @@ fn devnet_genesis_is_stable_and_mainnet_is_not_launchable() {
     assert_eq!(genesis.txs[0].outputs[0].value, subsidy(0));
     let encoded = genesis.encode();
     assert_eq!(Block::decode(&encoded).unwrap().hash(), genesis.hash());
-    if DEVNET_GENESIS == "unpinned" {
-        panic!("pin devnet genesis {}", genesis.hash());
-    }
-    assert_eq!(genesis.hash().to_string(), DEVNET_GENESIS);
     let testnet = NetworkParams::testnet().genesis_block();
     let mainnet = NetworkParams::mainnet_draft().genesis_block();
-    if TESTNET_GENESIS == "unpinned" || MAINNET_GENESIS == "unpinned" {
-        panic!("pin testnet {} mainnet {}", testnet.hash(), mainnet.hash());
+    if DEVNET_GENESIS == "unpinned"
+        || TESTNET_GENESIS == "unpinned"
+        || MAINNET_GENESIS == "unpinned"
+    {
+        panic!(
+            "pin devnet {} testnet {} mainnet {}",
+            genesis.hash(),
+            testnet.hash(),
+            mainnet.hash()
+        );
     }
     assert_eq!(testnet.hash().to_string(), TESTNET_GENESIS);
     assert_eq!(mainnet.hash().to_string(), MAINNET_GENESIS);
@@ -170,6 +174,15 @@ fn devnet_genesis_is_stable_and_mainnet_is_not_launchable() {
         genesis.txs[0].outputs[1].script,
         Script::Note(ref bytes) if bytes == b"canary-devnet-1"
     ));
+    let commitment = NetworkParams::devnet().honeypot_commitment();
+    assert!(matches!(
+        genesis.txs[0].outputs[2].script,
+        Script::Note(ref bytes) if bytes.as_slice() == commitment.0
+    ));
+    assert!(NetworkParams::devnet().honeypot_keys_configured());
+    assert!(NetworkParams::testnet().honeypot_keys_configured());
+    assert!(!NetworkParams::mainnet_draft().honeypot_keys_configured());
+    assert!(MAINNET_HONEYPOT_PUBLIC.iter().all(|key| key.is_empty()));
     assert!(!NetworkParams::mainnet_draft().launchable);
     assert!(NetworkParams::mainnet_draft()
         .headline
@@ -187,97 +200,260 @@ fn devnet_genesis_is_stable_and_mainnet_is_not_launchable() {
 }
 
 #[test]
-fn retarget_moves_the_fine_dial_and_steps_dimension() {
-    let mut params = NetworkParams::devnet();
-    params.target_spacing_ms = 1_000;
-    params.retarget_window = 3;
-    params.dim_min = 8;
-    params.dim_max = 20;
-    params.initial_dimension = 12;
-    params.initial_f_millis = 1_500;
-
-    let genesis = Header {
-        time: 0,
-        dimension: 12,
-        f_millis: 1_600,
-        lottery_target: params.target_max,
-        ..empty_header()
-    };
-    let slow = |time| Header {
-        time,
-        dimension: 12,
-        f_millis: 1_600,
-        lottery_target: params.target_max,
-        ..empty_header()
-    };
-    let next = required_work(
+fn asert_stays_on_schedule_and_ignores_one_fast_block() {
+    let params = NetworkParams::testnet();
+    let spacing = params.target_spacing_ms;
+    let anchor_target = params.initial_target;
+    let anchor_time = 1_000_000u64;
+    let child = required_work(
         &params,
-        &[genesis.clone(), slow(3_000), slow(6_000), slow(9_000)],
+        &[header_at(0, params.genesis_time)],
     )
     .unwrap();
-    assert_eq!(
-        next.dimension, 10,
-        "saturated easy window steps dimension down"
-    );
-    assert_eq!(next.f_millis, 1_600);
-
-    let one = required_work(
-        &params,
-        &[
-            Header {
-                f_millis: 1_500,
-                ..genesis.clone()
-            },
-            Header {
-                time: 3_000,
-                dimension: 12,
-                f_millis: 1_500,
-                lottery_target: params.target_max,
-                ..empty_header()
-            },
-        ],
-    )
-    .unwrap();
-    assert_eq!(one.f_millis, 1_550);
-    assert_eq!(one.dimension, 12);
-
-    let mut mid = Hash::zero();
-    mid.0[0] = 0x10;
-    let scaled = required_work(
-        &params,
-        &[
-            Header {
-                lottery_target: mid,
-                f_millis: 1_300,
-                ..genesis.clone()
-            },
-            Header {
-                time: 100_000,
-                dimension: 12,
-                f_millis: 1_300,
-                lottery_target: mid,
-                ..empty_header()
-            },
-        ],
-    )
-    .unwrap();
-    assert_eq!(scaled.lottery_target.0[0], 0x40, "ratio clamps at 4x");
-    assert_eq!(scaled.f_millis, 1_300);
-
-    let hard = |time| Header {
-        time,
-        dimension: 12,
-        f_millis: params.f_min,
-        lottery_target: params.target_min,
-        ..empty_header()
-    };
-    let up = required_work(&params, &[hard(0), hard(100), hard(200), hard(300)]).unwrap();
-    assert_eq!(up.dimension, 14, "saturated hard window steps dimension up");
-    assert_eq!(up.f_millis, params.f_min);
-
-    let child = required_work(&params, &[genesis]).unwrap();
+    assert_eq!(child.lottery_target, anchor_target);
     assert_eq!(child.dimension, params.initial_dimension);
     assert_eq!(child.f_millis, params.initial_f_millis);
+
+    let on_schedule = asert_target(
+        &anchor_target,
+        anchor_time,
+        anchor_time,
+        0,
+        spacing,
+        ASERT_HALF_LIFE_MS,
+        &params.target_min,
+        &params.target_max,
+    );
+    assert_eq!(on_schedule, anchor_target);
+
+    let mut time = anchor_time;
+    let mut headers = vec![header_at(0, params.genesis_time), header_at(time, time)];
+    for _ in 0..20 {
+        time += spacing;
+        let next = required_work(&params, &headers).unwrap();
+        assert_eq!(next.lottery_target, anchor_target);
+        headers.push(header_at(time, time));
+    }
+
+    let fast = asert_target(
+        &anchor_target,
+        anchor_time + spacing / 5,
+        anchor_time,
+        1,
+        spacing,
+        ASERT_HALF_LIFE_MS,
+        &params.target_min,
+        &params.target_max,
+    );
+    let per_mille = target_ratio_permille(&fast, &anchor_target);
+    assert!(
+        (990..1_010).contains(&per_mille),
+        "one fast block moved the target by {per_mille} permille"
+    );
+    let long = asert_target(
+        &anchor_target,
+        anchor_time + spacing * 4,
+        anchor_time,
+        1,
+        spacing,
+        ASERT_HALF_LIFE_MS,
+        &params.target_min,
+        &params.target_max,
+    );
+    let eased = target_ratio_permille(&long, &anchor_target);
+    assert!(
+        eased < 1_100,
+        "a 4x long interval eased the target to {eased} permille"
+    );
+}
+
+fn header_at(time: u64, _tag: u64) -> Header {
+    Header {
+        time,
+        ..empty_header()
+    }
+}
+
+fn target_ratio_permille(left: &Hash, right: &Hash) -> u64 {
+    use num_bigint::BigUint;
+    let l = BigUint::from_bytes_be(&left.0).max(BigUint::from(1u32));
+    let r = BigUint::from_bytes_be(&right.0).max(BigUint::from(1u32));
+    let q = l * 1_000u32 / r;
+    q.to_u32_digits().first().copied().unwrap_or(0) as u64
+}
+
+#[test]
+fn asert_simulation_reports_block_times() {
+    let params = NetworkParams::testnet();
+    let spacing = params.target_spacing_ms;
+    let anchor = params.initial_target;
+    let steady = simulate(&params, &anchor, spacing, &[(500, 1, 1)], 0);
+    let steady_stats = sample_stats(&steady);
+    eprintln!(
+        "asert steady n={} mean_ms={} stdev_ms={} p10={} p50={} p90={}",
+        steady.len(),
+        steady_stats.mean,
+        steady_stats.stdev,
+        steady_stats.p10,
+        steady_stats.p50,
+        steady_stats.p90
+    );
+    assert_eq!(steady_stats.mean, spacing);
+    assert_eq!(steady_stats.stdev, 0);
+
+    let mut jump = simulate(&params, &anchor, spacing, &[(100, 1, 1), (2_000, 10, 1)], 0);
+    let jump_tail = sample_stats(&jump.split_off(jump.len() - 200));
+    let jump_head = sample_stats(&jump[100..130]);
+    eprintln!(
+        "asert jump10x first30 mean_ms={} stdev_ms={} p10={} p50={} p90={} last200 mean_ms={} stdev_ms={} p10={} p50={} p90={}",
+        jump_head.mean, jump_head.stdev, jump_head.p10, jump_head.p50, jump_head.p90,
+        jump_tail.mean, jump_tail.stdev, jump_tail.p10, jump_tail.p50, jump_tail.p90
+    );
+    assert!(jump_head.mean < spacing / 4, "first intervals after 10x: {}", jump_head.mean);
+    assert!(jump_tail.mean > spacing * 8 / 10 && jump_tail.mean < spacing * 12 / 10);
+
+    let mut drop = simulate(&params, &anchor, spacing, &[(100, 1, 1), (800, 1, 10)], 0);
+    let drop_tail = sample_stats(&drop.split_off(drop.len() - 100));
+    let drop_head = sample_stats(&drop[100..120]);
+    eprintln!(
+        "asert drop10x first20 mean_ms={} stdev_ms={} p10={} p50={} p90={} last100 mean_ms={} stdev_ms={} p10={} p50={} p90={}",
+        drop_head.mean, drop_head.stdev, drop_head.p10, drop_head.p50, drop_head.p90,
+        drop_tail.mean, drop_tail.stdev, drop_tail.p10, drop_tail.p50, drop_tail.p90
+    );
+    assert!(drop_head.mean > spacing * 5, "first intervals after 10x drop: {}", drop_head.mean);
+    assert!(drop_tail.mean < spacing * 3, "tail after 10x drop: {}", drop_tail.mean);
+
+    let switched = simulate_on_off(&params, &anchor, spacing, 40, 10 * 60 * 1000, 10 * 60 * 1000);
+    let switched_stats = sample_stats(&switched);
+    eprintln!(
+        "asert onoff n={} mean_ms={} stdev_ms={} p10={} p50={} p90={} max_ms={}",
+        switched.len(),
+        switched_stats.mean,
+        switched_stats.stdev,
+        switched_stats.p10,
+        switched_stats.p50,
+        switched_stats.p90,
+        switched.iter().copied().max().unwrap_or(0)
+    );
+    assert!(switched.iter().any(|dt| *dt > 10 * 60 * 1000));
+    assert!(switched.iter().any(|dt| *dt < spacing));
+}
+
+struct SampleStats {
+    mean: u64,
+    stdev: u64,
+    p10: u64,
+    p50: u64,
+    p90: u64,
+}
+
+fn sample_stats(samples: &[u64]) -> SampleStats {
+    assert!(!samples.is_empty());
+    let n = samples.len() as u128;
+    let sum: u128 = samples.iter().map(|v| *v as u128).sum();
+    let mean = (sum / n) as u64;
+    let mut sq: u128 = 0;
+    for v in samples {
+        let d = *v as i128 - mean as i128;
+        sq += (d * d) as u128;
+    }
+    let stdev = (sq / n).isqrt() as u64;
+    let mut ordered = samples.to_vec();
+    ordered.sort_unstable();
+    let at = |p: usize| ordered[(ordered.len() - 1) * p / 100];
+    SampleStats {
+        mean,
+        stdev,
+        p10: at(10),
+        p50: at(50),
+        p90: at(90),
+    }
+}
+
+fn simulate(
+    params: &NetworkParams,
+    anchor: &Hash,
+    spacing: u64,
+    phases: &[(u64, u64, u64)],
+    _pad: u64,
+) -> Vec<u64> {
+    let mut parent_time = 5_000_000u64;
+    let anchor_time = parent_time;
+    let mut height_diff = 0u64;
+    let mut out = Vec::new();
+    for &(count, hr_num, hr_den) in phases {
+        for _ in 0..count {
+            let target = asert_target(
+                anchor,
+                parent_time,
+                anchor_time,
+                height_diff,
+                spacing,
+                ASERT_HALF_LIFE_MS,
+                &params.target_min,
+                &params.target_max,
+            );
+            let dt = deterministic_interval_ms(spacing, anchor, &target, hr_num, hr_den);
+            parent_time = parent_time.saturating_add(dt);
+            out.push(dt);
+            height_diff += 1;
+        }
+    }
+    out
+}
+
+fn simulate_on_off(
+    params: &NetworkParams,
+    anchor: &Hash,
+    spacing: u64,
+    cycles: u64,
+    on_ms: u64,
+    off_ms: u64,
+) -> Vec<u64> {
+    let mut parent_time = 5_000_000u64;
+    let anchor_time = parent_time;
+    let mut height_diff = 0u64;
+    let mut out = Vec::new();
+    for _ in 0..cycles {
+        let mut spent = 0u64;
+        while spent < on_ms {
+            let target = asert_target(
+                anchor,
+                parent_time,
+                anchor_time,
+                height_diff,
+                spacing,
+                ASERT_HALF_LIFE_MS,
+                &params.target_min,
+                &params.target_max,
+            );
+            let dt = deterministic_interval_ms(spacing, anchor, &target, 1, 1);
+            if spent > 0 && spent.saturating_add(dt) > on_ms {
+                break;
+            }
+            parent_time = parent_time.saturating_add(dt);
+            out.push(dt);
+            height_diff += 1;
+            spent = spent.saturating_add(dt);
+        }
+        parent_time = parent_time.saturating_add(off_ms);
+        let target = asert_target(
+            anchor,
+            parent_time,
+            anchor_time,
+            height_diff,
+            spacing,
+            ASERT_HALF_LIFE_MS,
+            &params.target_min,
+            &params.target_max,
+        );
+        let dt = deterministic_interval_ms(spacing, anchor, &target, 1, 1);
+        let gap = off_ms.saturating_add(dt);
+        parent_time = parent_time.saturating_add(dt);
+        out.push(gap);
+        height_diff += 1;
+    }
+    out
 }
 
 fn empty_header() -> Header {
@@ -568,16 +744,30 @@ fn null_genesis_output_cannot_be_spent() {
 }
 
 #[test]
+fn a_timestamp_past_the_future_limit_is_rejected() {
+    let mut chain = Chain::open(NetworkParams::devnet());
+    let payout = Script::PayToKey {
+        scheme: SchemeId::Falcon512,
+        pk_hash: Hash::zero(),
+        backup_hash: Hash::zero(),
+    };
+    let time = chain.tip_time() + chain.params().target_spacing_ms;
+    let block = chain.mine(payout, 1, time, vec![], 48).unwrap();
+    let now = time - chain.params().max_future_ms - 1;
+    assert_eq!(chain.consider(block, now).unwrap_err(), Error::Time);
+}
+
+#[test]
 fn honeypot_spend_turns_falcon_red_and_opens_the_backup() {
     let wallet = Wallet::new(6);
-    let seed = subseed(
-        &mnemonic_from_phrase(TEST_PHRASE).unwrap().to_seed(""),
-        SchemeId::Falcon512,
-        90,
+    let params = NetworkParams::devnet();
+    let honeypot = canary_crypto::honeypot_test_keypair(params.network_id, SchemeId::Falcon512)
+        .unwrap();
+    assert_eq!(
+        honeypot.public,
+        params.honeypot_key(SchemeId::Falcon512),
+        "the devnet honeypot is the published test key"
     );
-    let honeypot = keygen(SchemeId::Falcon512, &seed).unwrap();
-    let mut params = NetworkParams::devnet();
-    params.honeypot_override[SchemeId::Falcon512 as u8 as usize] = Some(honeypot.public.clone());
     let mut chain = Chain::open(params);
     let b1 = mine_to(&chain, wallet.script(), 0, vec![]);
     apply(&mut chain, b1);

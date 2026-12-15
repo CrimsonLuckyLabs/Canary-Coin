@@ -89,12 +89,6 @@ pub struct Node {
 
 impl Node {
     pub fn start(config: NodeConfig) -> Result<Self, String> {
-        if !config.params.launchable {
-            return Err(format!(
-                "{} is not launchable. Parameters are unaudited and uncalibrated.",
-                config.params.name
-            ));
-        }
         if config
             .params
             .honeypot_override
@@ -102,6 +96,20 @@ impl Node {
             .any(|key| key.is_some())
         {
             return Err("a honeypot override is test-only and cannot start a node".into());
+        }
+        if config.params.network_id == canary_consensus::MAINNET_ID
+            && !config.params.honeypot_keys_configured()
+        {
+            return Err(
+                "mainnet genesis is missing honeypot public keys. Run `canary honeypot keygen --network mainnet --password-file <path>`, pin the printed public keys in MAINNET_HONEYPOT_PUBLIC, and rebuild."
+                    .into(),
+            );
+        }
+        if !config.params.launchable {
+            return Err(format!(
+                "{} is not launchable. Parameters are unaudited and uncalibrated.",
+                config.params.name
+            ));
         }
         std::fs::create_dir_all(&config.datadir).map_err(|e| e.to_string())?;
         let store = Store::open(&config.datadir.join("chain.redb")).map_err(|e| e.to_string())?;
@@ -821,7 +829,7 @@ pub fn run_devnet() -> Result<String, String> {
 }
 
 /// Two testnet nodes mine with the default thread count. Reports the wall-clock
-/// mark of each of the first ten blocks. The lottery is set for one machine.
+/// mark of each of the first twenty blocks. The lottery is set for one machine.
 pub fn run_testnet_sample() -> Result<String, String> {
     let root = std::env::temp_dir().join(format!("canary-testnet-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -851,7 +859,7 @@ pub fn run_testnet_sample() -> Result<String, String> {
     b.set_mining(true)?;
     let mut marks = Vec::new();
     let mut seen = 0u64;
-    while started.elapsed() < Duration::from_secs(45 * 60) && marks.len() < 10 {
+    while started.elapsed() < Duration::from_secs(80 * 60) && marks.len() < 20 {
         let height = a.height();
         if height > seen {
             marks.push(started.elapsed().as_millis() as u64);
@@ -893,7 +901,7 @@ pub fn run_testnet_sample() -> Result<String, String> {
     drop(a);
     drop(b);
     let _ = std::fs::remove_dir_all(&root);
-    if marks.len() < 10 {
+    if marks.len() < 20 {
         return Err(report);
     }
     Ok(report)
@@ -923,8 +931,9 @@ mod tests {
     #[test]
     fn testnet_two_blocks_report_wall_time() {
         if cfg!(debug_assertions) {
-            // Dimension-16 tickets are about 95 ms in release and much slower
-            // unoptimized. The 1,270-in-1 lottery was set from the release timing.
+            // Dimension-16 tickets take about a tenth of a second in release
+            // and much longer unoptimized. The launch lottery was measured
+            // on a release build.
             eprintln!("testnet sample skipped in debug; run this test in release");
             return;
         }
@@ -948,8 +957,32 @@ mod tests {
             eco: false,
         });
         match started {
-            Err(err) => assert!(err.contains("not launchable"), "{err}"),
+            Err(err) => assert!(err.contains("missing honeypot"), "{err}"),
             Ok(_) => panic!("mainnet started"),
+        }
+    }
+
+    #[test]
+    fn mainnet_refuses_a_launchable_flag_when_honeypot_keys_are_missing() {
+        let dir = std::env::temp_dir().join(format!("canary-mainnet-keys-{}", std::process::id()));
+        let mut params = NetworkParams::mainnet_draft();
+        params.headline = "Canary launch headline".into();
+        params.launchable = true;
+        assert!(!params.honeypot_keys_configured());
+        let started = Node::start(NodeConfig {
+            datadir: dir,
+            rpc_port: 0,
+            params,
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 0,
+            eco: false,
+        });
+        match started {
+            Err(err) => assert!(err.contains("missing honeypot"), "{err}"),
+            Ok(_) => panic!("mainnet started without honeypot keys"),
         }
     }
 }

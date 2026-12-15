@@ -13,4 +13,6 @@ path = "src/main.rs"
 [dependencies]
 canary-node = { workspace = true }
 canary-consensus = { workspace = true }
+canary-crypto = { workspace = true }
 clap = { version = "4", features = ["derive"] }
+zeroize = { workspace = true }
