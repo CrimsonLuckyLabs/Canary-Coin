@@ -14,8 +14,8 @@ mod types;
 pub use chain::{Apply, ApplyResult, Chain, UtxoEntry};
 pub use error::Error;
 pub use explorer::{
-    coinbase_is_mature, lottery_odds, AddressBalance, BlockRow, DifficultyPoint, ExplorerView,
-    HoneypotRow, RankedAddress, Supply,
+    coinbase_is_mature, lottery_odds, script_address, AddressBalance, AddressFollow, AddressMove,
+    AddressView, BlockRow, DifficultyPoint, ExplorerView, HoneypotRow, RankedAddress, Supply,
 };
 pub use rules::{
     asert_target, block_work, canary_status, deterministic_interval_ms, main_subsidy,

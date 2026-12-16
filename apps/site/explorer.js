@@ -203,9 +203,13 @@ function show(data) {
       row.className = "pill";
       const rank = document.createElement("b");
       rank.textContent = String(index + 1);
-      const addr = document.createElement("span");
+      const addr = document.createElement("button");
+      addr.type = "button";
+      addr.className = "addr";
+      addr.dataset.address = item.address;
       addr.textContent = shortHash(item.address);
       addr.title = item.address;
+      addr.setAttribute("aria-label", "Address " + shortHash(item.address));
       const amount = document.createElement("strong");
       amount.textContent = item.amount;
       row.append(rank, addr, amount);
@@ -214,50 +218,310 @@ function show(data) {
   }
 }
 
-async function load() {
-  try {
-    const response = await fetch("/api/explorer");
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "The explorer is not connected to a node.");
-    show(data);
-  } catch (err) {
-    note.textContent = err instanceof Error ? err.message : "The explorer is not connected to a node.";
+// Two-minute blocks. Ten seconds shows a new one soon after it lands.
+const REFRESH_MS = 10000;
+let snapshot = "";
+let addressSnapshot = "";
+let mempoolSnapshot = "";
+let activeQuery = "";
+let lookupSerial = 0;
+let timer = 0;
+let loading = false;
+let hashReady = false;
+
+function activitySignature(data) {
+  const rows = (data.activity || []).map((row) =>
+    [row.kind, row.pending, row.height, row.amount, row.txid, row.counterparty || "", row.fee || ""].join("|")
+  );
+  return [data.amount, data.spendable, data.outputs, data.truncated, rows.join(";")].join("\n");
+}
+
+function moveLabel(row) {
+  if (row.pending && row.kind === "sent") return "Sending";
+  if (row.pending && row.kind === "received") return "Receiving";
+  if (row.kind === "mined") return "Mined";
+  if (row.kind === "sent") return "Sent";
+  return "Received";
+}
+
+function moveClass(row) {
+  if (row.pending) return "kind kind-pending";
+  if (row.kind === "sent") return "kind kind-sent";
+  if (row.kind === "mined") return "kind kind-mined";
+  return "kind kind-received";
+}
+
+function partyButton(address, prefix) {
+  const wrap = document.createElement("span");
+  wrap.append(document.createTextNode(prefix));
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "addr";
+  button.dataset.address = address;
+  button.textContent = shortHash(address);
+  button.title = address;
+  wrap.append(button);
+  return wrap;
+}
+
+function paintMove(row) {
+  const card = document.createElement("article");
+  card.className = "move";
+  const kind = document.createElement("b");
+  kind.className = moveClass(row);
+  kind.textContent = moveLabel(row);
+  const amount = document.createElement("strong");
+  amount.textContent = row.amount;
+  const meta = document.createElement("em");
+  const bits = [];
+  if (row.pending) bits.push("pending");
+  else if (row.height != null) bits.push("height " + row.height);
+  if (row.time_ms) bits.push(new Date(row.time_ms).toISOString().slice(5, 16).replace("T", " "));
+  if (row.fee) bits.push("fee " + row.fee);
+  if (row.txid) bits.push(shortHash(row.txid));
+  meta.textContent = bits.join(" · ");
+  if (row.counterparty) {
+    meta.append(document.createTextNode(" · "));
+    meta.append(partyButton(row.counterparty, row.kind === "sent" ? "to " : "from "));
+  }
+  card.append(kind, amount, meta);
+  return card;
+}
+
+function paintAddress(data, fromClick) {
+  const out = document.querySelector("#ex-addr");
+  const signature = activitySignature(data);
+  if (signature === addressSnapshot && out.querySelector(".hero")) {
+    if (fromClick) out.scrollIntoView({ block: "nearest" });
+    return;
+  }
+  addressSnapshot = signature;
+  out.replaceChildren();
+  const card = document.createElement("section");
+  card.className = "hero";
+  const eye = document.createElement("p");
+  eye.className = "eyebrow";
+  eye.textContent = "Address";
+  const amount = document.createElement("p");
+  amount.className = "balance balance-sm";
+  amount.textContent = data.amount;
+  const who = document.createElement("p");
+  who.className = "mono";
+  who.textContent = data.address;
+  const foot = document.createElement("p");
+  foot.className = "hero-foot";
+  let extra = data.outputs + (data.outputs === 1 ? " output" : " outputs");
+  if (data.spendable_feathers !== data.feathers) extra += " · spendable " + data.spendable;
+  foot.textContent = extra;
+  card.append(eye, amount, who, foot);
+  out.append(card);
+
+  if (!Object.prototype.hasOwnProperty.call(data, "activity")) {
+    const missing = document.createElement("p");
+    missing.className = "moves-note";
+    missing.textContent = "Activity is not available from this node.";
+    out.append(missing);
+  } else if (data.activity.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "moves-note";
+    empty.textContent = "No sends or receives yet.";
+    out.append(empty);
+  } else {
+    const list = document.createElement("div");
+    list.className = "moves";
+    data.activity.forEach((row) => list.append(paintMove(row)));
+    out.append(list);
+    if (data.truncated) {
+      const note = document.createElement("p");
+      note.className = "moves-note";
+      note.textContent = "Latest " + data.activity.length + " movements.";
+      out.append(note);
+    }
+  }
+  if (fromClick) out.scrollIntoView({ block: "nearest" });
+}
+
+function paintMempool(data, error) {
+  const root = document.querySelector("#ex-mempool");
+  root.replaceChildren();
+  if (!data) {
+    const line = document.createElement("p");
+    line.className = "pool-note";
+    line.textContent = error || "Mempool is not available from this node.";
+    root.append(line);
+    return;
+  }
+  if (!data.txs || data.txs.length === 0) {
+    const line = document.createElement("p");
+    line.className = "pool-note";
+    line.textContent = "Nothing pending.";
+    root.append(line);
+    return;
+  }
+  const list = document.createElement("div");
+  list.className = "moves";
+  data.txs.forEach((tx) => {
+    const card = document.createElement("article");
+    card.className = "move";
+    const id = document.createElement("b");
+    id.className = "kind kind-pending";
+    id.textContent = shortHash(tx.txid);
+    id.title = tx.txid;
+    const fee = document.createElement("strong");
+    fee.textContent = tx.fee ? "fee " + tx.fee : "no fee";
+    const meta = document.createElement("em");
+    const outs = tx.outputs || [];
+    meta.textContent = tx.inputs + (tx.inputs === 1 ? " input" : " inputs") + " · " + outs.length + (outs.length === 1 ? " output" : " outputs");
+    outs.forEach((output) => {
+      meta.append(document.createTextNode(" · "));
+      if (output.address) meta.append(partyButton(output.address, ""));
+      else meta.append(document.createTextNode(output.kind || "output"));
+      meta.append(document.createTextNode(" " + output.amount));
+    });
+    card.append(id, fee, meta);
+    list.append(card);
+  });
+  root.append(list);
+  if (data.truncated) {
+    const more = document.createElement("p");
+    more.className = "pool-note";
+    more.textContent = "Showing " + data.txs.length + " of " + data.count + ".";
+    root.append(more);
   }
 }
 
-document.querySelector("#ex-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const q = document.querySelector("#ex-q").value.trim();
-  const out = document.querySelector("#ex-addr");
-  if (!q) return;
-  out.replaceChildren();
-  const pending = document.createElement("p");
-  pending.className = "hero-foot";
-  pending.textContent = "Looking up…";
-  out.append(pending);
+function hashQuery() {
+  const raw = location.hash.startsWith("#") ? location.hash.slice(1) : "";
+  if (!raw) return "";
   try {
-    const response = await fetch("/api/address?q=" + encodeURIComponent(q));
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "Lookup failed.");
-    out.replaceChildren();
-    const card = document.createElement("section");
-    card.className = "hero";
-    const eye = document.createElement("p");
-    eye.className = "eyebrow";
-    eye.textContent = "Address";
-    const amount = document.createElement("p");
-    amount.className = "balance balance-sm";
-    amount.textContent = data.amount;
-    const foot = document.createElement("p");
-    foot.className = "hero-foot";
-    let extra = data.outputs + (data.outputs === 1 ? " output" : " outputs");
-    if (data.spendable_feathers !== data.feathers) extra += " · spendable " + data.spendable;
-    foot.textContent = extra;
-    card.append(eye, amount, foot);
-    out.append(card);
-  } catch (err) {
-    pending.textContent = err instanceof Error ? err.message : "Lookup failed.";
+    return decodeURIComponent(raw).trim();
+  } catch {
+    return "";
   }
+}
+
+function syncFromHash() {
+  const q = hashQuery();
+  if (q === activeQuery) return;
+  activeQuery = q;
+  addressSnapshot = "";
+  lookupSerial += 1;
+  document.querySelector("#ex-q").value = q;
+  document.querySelector("#ex-addr").replaceChildren();
+}
+
+function selectAddress(q, fromClick) {
+  const next = "#" + encodeURIComponent(q);
+  if (location.hash !== next) history.pushState(null, "", next);
+  activeQuery = q;
+  addressSnapshot = "";
+  lookupSerial += 1;
+  document.querySelector("#ex-q").value = q;
+  document.querySelector("#ex-addr").replaceChildren();
+  return loadAddress(q, lookupSerial, fromClick);
+}
+
+document.querySelector("#ex-live").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-address]");
+  if (!button || !button.dataset.address) return;
+  selectAddress(button.dataset.address, true);
 });
 
-load();
+document.querySelector("#ex-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const q = document.querySelector("#ex-q").value.trim();
+  if (!q) return;
+  selectAddress(q, true);
+});
+
+async function loadAddress(q, serial, fromClick) {
+  const out = document.querySelector("#ex-addr");
+  const showPending = !out.querySelector(".hero");
+  let pending = null;
+  if (showPending) {
+    out.replaceChildren();
+    pending = document.createElement("p");
+    pending.className = "hero-foot";
+    pending.textContent = "Looking up…";
+    out.append(pending);
+  }
+  try {
+    const response = await fetch("/api/address?q=" + encodeURIComponent(q), { cache: "no-store" });
+    const data = await response.json();
+    if (serial !== lookupSerial) return;
+    if (!response.ok) throw new Error(data.error || "Lookup failed.");
+    paintAddress(data, fromClick);
+  } catch (err) {
+    if (serial !== lookupSerial) return;
+    if (pending) pending.textContent = err instanceof Error ? err.message : "Lookup failed.";
+  }
+}
+
+async function refreshLookup() {
+  const q = activeQuery;
+  if (!q) return;
+  await loadAddress(q, lookupSerial, false);
+}
+
+async function refreshMempool() {
+  try {
+    const response = await fetch("/api/mempool", { cache: "no-store" });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Mempool is not available from this node.");
+    const next = JSON.stringify(data);
+    if (next === mempoolSnapshot) return;
+    mempoolSnapshot = next;
+    paintMempool(data);
+  } catch (err) {
+    if (mempoolSnapshot) return;
+    paintMempool(null, err instanceof Error ? err.message : "Mempool is not available from this node.");
+  }
+}
+
+async function load() {
+  if (loading) return;
+  loading = true;
+  try {
+    const response = await fetch("/api/explorer", { cache: "no-store" });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "The explorer is not connected to a node.");
+    const next = JSON.stringify(data);
+    if (next !== snapshot) {
+      show(data);
+      snapshot = next;
+    }
+    if (!hashReady) {
+      hashReady = true;
+      syncFromHash();
+    }
+    await refreshLookup();
+    await refreshMempool();
+  } catch (err) {
+    if (live.hidden) {
+      note.textContent = err instanceof Error ? err.message : "The explorer is not connected to a node.";
+    }
+  } finally {
+    loading = false;
+  }
+}
+
+function schedule() {
+  window.clearTimeout(timer);
+  timer = window.setTimeout(async () => {
+    if (!document.hidden) await load();
+    schedule();
+  }, REFRESH_MS);
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  window.clearTimeout(timer);
+  load().finally(schedule);
+});
+
+window.addEventListener("popstate", () => {
+  syncFromHash();
+  refreshLookup();
+});
+
+load().finally(schedule);

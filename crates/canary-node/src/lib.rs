@@ -1064,6 +1064,12 @@ mod tests {
         assert!(!body.contains("wallet"));
         let denied = http_get(&bound, "POST", "/api/explorer");
         assert!(denied.contains("read requests"), "{denied}");
+        let pool = http_get(&bound, "GET", "/api/mempool");
+        assert!(pool.contains("\"count\":0"), "{pool}");
+        assert!(pool.contains("\"txs\":[]"), "{pool}");
+        assert!(!pool.to_lowercase().contains("cookie"));
+        let denied_pool = http_get(&bound, "POST", "/api/mempool");
+        assert!(denied_pool.contains("read requests"), "{denied_pool}");
         let missing = http_get(&bound, "GET", "/api/sendtoaddress");
         assert!(missing.contains("Not found"), "{missing}");
         drop(node);

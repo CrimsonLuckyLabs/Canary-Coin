@@ -7,12 +7,16 @@
 //! score: the status is the existing green / amber / red state.
 
 use crate::rules::CanaryStatus;
-use crate::types::{Script, TreasuryKind};
+use crate::types::{is_coinbase, OutPoint, Script, TreasuryKind, Tx};
 use crate::Chain;
 use crate::UtxoEntry;
 use canary_crypto::{address_for, address_hrp, decode_address, pk_hash, AddressKind};
 use canary_primitives::{Hash, SchemeId};
 use num_bigint::BigUint;
+use std::collections::HashMap;
+
+/// Confirmed movements returned for one address. Older rows are dropped.
+const ACTIVITY_LIMIT: usize = 40;
 
 /// A coinbase output can be spent in a block at `next_height` once this many
 /// blocks have been built on top of it. `next_height` is the height of the
@@ -98,6 +102,38 @@ pub struct AddressBalance {
     pub feathers: u64,
     pub spendable: u64,
     pub outputs: u32,
+}
+
+/// One confirmed or pending movement for an address.
+///
+/// `mined` is a coinbase payout. `received` is an output from someone else.
+/// `sent` is value that left the address, not counting change that came back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddressMove {
+    pub kind: String,
+    pub pending: bool,
+    pub height: Option<u64>,
+    pub time_ms: u64,
+    pub txid: String,
+    pub feathers: u64,
+    pub fee: Option<u64>,
+    pub counterparty: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddressView {
+    pub balance: AddressBalance,
+    pub moves: Vec<AddressMove>,
+    pub truncated: bool,
+}
+
+/// In-progress scan. The node appends mempool transactions before [`newest`](Self::newest).
+pub struct AddressFollow {
+    pub balance: AddressBalance,
+    script: Script,
+    hrp: String,
+    owned: HashMap<(Hash, u32), u64>,
+    moves: Vec<AddressMove>,
 }
 
 impl Chain {
@@ -196,6 +232,103 @@ impl Chain {
             outputs,
         })
     }
+
+    /// Confirmed sends, receives, and coinbase payouts for `raw`.
+    ///
+    /// The scan walks the canonical chain in memory. It does not build an index.
+    /// [`AddressFollow::newest`] keeps the latest [`ACTIVITY_LIMIT`] rows.
+    pub fn follow_address(&self, raw: &str) -> Result<AddressFollow, String> {
+        let balance = self.lookup_address(raw)?;
+        let decoded =
+            decode_address(&balance.address).map_err(|_| "That is not an address.".to_string())?;
+        let script = match decoded.kind {
+            AddressKind::Standard => Script::PayToKey {
+                scheme: decoded.scheme,
+                pk_hash: decoded.pk_hash,
+                backup_hash: decoded.backup_hash,
+            },
+            AddressKind::Vault => Script::Vault {
+                pk_hash: decoded.pk_hash,
+            },
+        };
+        let mut follow = AddressFollow {
+            balance,
+            script,
+            hrp: self.params().hrp.to_string(),
+            owned: HashMap::new(),
+            moves: Vec::new(),
+        };
+        for hash in self.canon_hashes() {
+            let Some(block) = self.block(hash) else {
+                continue;
+            };
+            let height = self.height_of_hash(hash).unwrap_or(0);
+            for tx in &block.txs {
+                follow.observe(
+                    tx,
+                    &|txid, vout| self.script_of(txid, vout),
+                    Some(height),
+                    block.header.time,
+                    false,
+                );
+            }
+        }
+        Ok(follow)
+    }
+
+    /// Script of a confirmed output, spent or not.
+    pub fn script_of(&self, txid: &Hash, vout: u32) -> Option<Script> {
+        let op = OutPoint { txid: *txid, vout };
+        if let Some(entry) = self.utxo(&op) {
+            return Some(entry.script.clone());
+        }
+        let hash = self.tx_block(txid)?;
+        let block = self.block(&hash)?;
+        block
+            .txs
+            .iter()
+            .find(|tx| tx.txid() == *txid)
+            .and_then(|tx| tx.outputs.get(vout as usize))
+            .map(|output| output.script.clone())
+    }
+}
+
+impl AddressFollow {
+    pub fn observe(
+        &mut self,
+        tx: &Tx,
+        resolve: &dyn Fn(&Hash, u32) -> Option<Script>,
+        height: Option<u64>,
+        time_ms: u64,
+        pending: bool,
+    ) {
+        if let Some(row) = classify_move(
+            &self.hrp,
+            &self.script,
+            tx,
+            resolve,
+            &mut self.owned,
+            height,
+            time_ms,
+            pending,
+        ) {
+            self.moves.push(row);
+        }
+    }
+
+    pub fn newest(self) -> AddressView {
+        let truncated = self.moves.len() > ACTIVITY_LIMIT;
+        let mut moves = self.moves;
+        if truncated {
+            moves = moves.split_off(moves.len() - ACTIVITY_LIMIT);
+        }
+        moves.reverse();
+        AddressView {
+            balance: self.balance,
+            moves,
+            truncated,
+        }
+    }
 }
 
 fn classify(
@@ -279,7 +412,99 @@ fn honeypot_row(chain: &Chain, scheme: SchemeId, next: u64, maturity: u64) -> Ho
     }
 }
 
-fn script_address(hrp: &str, script: &Script) -> Option<String> {
+fn classify_move(
+    hrp: &str,
+    ours: &Script,
+    tx: &Tx,
+    resolve: &dyn Fn(&Hash, u32) -> Option<Script>,
+    owned: &mut HashMap<(Hash, u32), u64>,
+    height: Option<u64>,
+    time_ms: u64,
+    pending: bool,
+) -> Option<AddressMove> {
+    let our_address = script_address(hrp, ours);
+    let coinbase = is_coinbase(tx);
+    let mut spent = 0u64;
+    let mut our_inputs = !coinbase;
+    let mut any_input = false;
+    if !coinbase {
+        for input in &tx.inputs {
+            any_input = true;
+            if let Some(value) = owned.remove(&(input.prev.txid, input.prev.vout)) {
+                spent = spent.saturating_add(value);
+            } else {
+                our_inputs = false;
+            }
+        }
+    }
+    let mut output_sum = 0u64;
+    let mut got = 0u64;
+    let mut paid_out = 0u64;
+    for (vout, output) in tx.outputs.iter().enumerate() {
+        output_sum = output_sum.saturating_add(output.value);
+        if &output.script == ours {
+            got = got.saturating_add(output.value);
+            owned.insert((tx.txid(), vout as u32), output.value);
+        } else {
+            paid_out = paid_out.saturating_add(output.value);
+        }
+    }
+    let kind = if coinbase {
+        if got == 0 {
+            return None;
+        }
+        "mined"
+    } else if any_input && our_inputs && spent > 0 {
+        "sent"
+    } else if got > 0 {
+        "received"
+    } else {
+        return None;
+    };
+    let feathers = match kind {
+        "sent" if paid_out > 0 => paid_out,
+        "sent" => spent.saturating_sub(got),
+        _ => got,
+    };
+    if feathers == 0 {
+        return None;
+    }
+    let fee = if kind == "sent" && our_inputs {
+        let fee = spent.saturating_sub(output_sum);
+        if fee > 0 {
+            Some(fee)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let counterparty = if kind == "sent" {
+        tx.outputs.iter().find_map(|output| {
+            script_address(hrp, &output.script)
+                .filter(|address| Some(address) != our_address.as_ref())
+        })
+    } else if kind == "received" {
+        tx.inputs.iter().find_map(|input| {
+            let script = resolve(&input.prev.txid, input.prev.vout)?;
+            script_address(hrp, &script).filter(|address| Some(address) != our_address.as_ref())
+        })
+    } else {
+        None
+    };
+    Some(AddressMove {
+        kind: kind.to_string(),
+        pending,
+        height,
+        time_ms,
+        txid: hex_hash(&tx.txid()),
+        feathers,
+        fee,
+        counterparty,
+    })
+}
+
+pub fn script_address(hrp: &str, script: &Script) -> Option<String> {
     match script {
         Script::PayToKey {
             scheme,
