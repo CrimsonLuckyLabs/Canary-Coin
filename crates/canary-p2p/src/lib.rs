@@ -291,6 +291,7 @@ async fn run(
     let mut announced = false;
     let mut self_listen: Option<String> = None;
     let mut known: Vec<String> = Vec::new();
+    let mut header_wait: HashMap<PeerId, Instant> = HashMap::new();
     let mut next_peers = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
         tokio::select! {
@@ -323,6 +324,7 @@ async fn run(
                     SwarmEvent::ConnectionClosed { peer_id, .. } => {
                         remember(&peers, peer_id, false);
                         book.heights.remove(&peer_id);
+                        header_wait.remove(&peer_id);
                     }
                     SwarmEvent::Behaviour(NetBehaviourEvent::Proto(request_response::Event::Message { peer, message, .. })) => {
                         if !book.note(peer) {
@@ -336,7 +338,14 @@ async fn run(
                                 let _ = swarm.behaviour_mut().proto.send_response(channel, resp);
                             }
                             request_response::Message::Response { response, .. } => {
-                                if !handle_response(&hooks, &mut swarm, &mut book, peer, response) {
+                                if !handle_response(
+                                    &hooks,
+                                    &mut swarm,
+                                    &mut book,
+                                    &mut header_wait,
+                                    peer,
+                                    response,
+                                ) {
                                     let _ = swarm.disconnect_peer_id(peer);
                                 }
                             }
@@ -404,10 +413,7 @@ async fn run(
                     }
                     let remote = book.heights.get(&peer).copied().unwrap_or(0);
                     if remote > local.height.saturating_add(1) {
-                        swarm.behaviour_mut().proto.send_request(&peer, Req::GetHeaders {
-                            from: local.height + 1,
-                            count: 32,
-                        });
+                        request_headers(&mut swarm, &mut header_wait, peer, local.height + 1);
                     } else if remote > local.height {
                         swarm.behaviour_mut().proto.send_request(&peer, Req::GetBlock { height: local.height + 1 });
                     } else {
@@ -701,10 +707,32 @@ fn answer(hooks: &Hooks, request: Req) -> Resp {
     }
 }
 
+fn request_headers(
+    swarm: &mut libp2p::Swarm<NetBehaviour>,
+    waiting: &mut HashMap<PeerId, Instant>,
+    peer: PeerId,
+    from: u64,
+) {
+    if let Some(sent) = waiting.get(&peer) {
+        if sent.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+    }
+    swarm.behaviour_mut().proto.send_request(
+        &peer,
+        Req::GetHeaders {
+            from,
+            count: 32,
+        },
+    );
+    waiting.insert(peer, Instant::now());
+}
+
 fn handle_response(
     hooks: &Hooks,
     swarm: &mut libp2p::Swarm<NetBehaviour>,
     book: &mut PeerBook,
+    header_wait: &mut HashMap<PeerId, Instant>,
     peer: PeerId,
     response: Resp,
 ) -> bool {
@@ -722,13 +750,7 @@ fn handle_response(
             }
             book.heights.insert(peer, height);
             if height > local.height.saturating_add(1) {
-                swarm.behaviour_mut().proto.send_request(
-                    &peer,
-                    Req::GetHeaders {
-                        from: local.height + 1,
-                        count: 32,
-                    },
-                );
+                request_headers(swarm, header_wait, peer, local.height + 1);
             } else if height > local.height {
                 swarm.behaviour_mut().proto.send_request(
                     &peer,
@@ -740,6 +762,7 @@ fn handle_response(
             true
         }
         Resp::Headers { items } => {
+            header_wait.remove(&peer);
             if items.len() > 32 || !(hooks.check_headers)(&items) {
                 book.punish(peer, 100);
                 return false;

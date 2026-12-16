@@ -79,6 +79,8 @@ struct Shared {
     eco: AtomicBool,
     listen: Mutex<String>,
     banned: Arc<AtomicU64>,
+    /// Last failed chain save. Cleared after a save succeeds.
+    save_error: Mutex<Option<String>>,
 }
 
 pub struct Node {
@@ -166,6 +168,7 @@ impl Node {
             eco: AtomicBool::new(config.eco),
             listen: Mutex::new(String::new()),
             banned: Arc::new(AtomicU64::new(0)),
+            save_error: Mutex::new(None),
         });
         let p2p_port = shared.params.p2p_port;
         let identity = config.datadir.join("p2p.key");
@@ -357,12 +360,30 @@ fn hooks(shared: Arc<Shared>) -> Hooks {
 }
 
 fn headers_link(shared: &Shared, items: &[Vec<u8>]) -> bool {
+    let chain = shared.chain.lock().unwrap();
+    headers_link_chain(&chain, items)
+}
+
+/// A header batch may arrive after this node has already moved forward.
+/// Headers that still match the chain are a stale reply, not a bad peer.
+/// A header that disagrees with a block we already have is rejected.
+fn headers_link_chain(chain: &Chain, items: &[Vec<u8>]) -> bool {
     if items.is_empty() {
         return true;
     }
-    let chain = shared.chain.lock().unwrap();
-    let mut prev = chain.tip();
-    let mut height = chain.height();
+    let Ok(first) = Block::decode_header(&items[0]) else {
+        return false;
+    };
+    if first.network_id != chain.params().network_id {
+        return false;
+    }
+    let (mut height, mut prev) = if let Some(parent_height) = chain.height_of_hash(&first.prev) {
+        (parent_height, first.prev)
+    } else if first.prev == chain.tip() {
+        (chain.height(), chain.tip())
+    } else {
+        return false;
+    };
     for raw in items {
         let Ok(header) = Block::decode_header(raw) else {
             return false;
@@ -378,6 +399,14 @@ fn headers_link(shared: &Shared, items: &[Vec<u8>]) -> bool {
             .find(|(at, _)| *at == height)
         {
             if &header.hash() != expect {
+                return false;
+            }
+        }
+        if height <= chain.height() {
+            let Some(have) = chain.header_at(height) else {
+                return false;
+            };
+            if have.hash() != header.hash() {
                 return false;
             }
         }
@@ -481,8 +510,17 @@ impl Shared {
         let mut chain = self.chain.lock().unwrap();
         let apply = chain.consider(block, now).map_err(|e| e.to_string())?;
         if matches!(apply.result, ApplyResult::Extended | ApplyResult::Reorg) {
-            if let Err(err) = self.store.write_canon(&chain) {
-                eprintln!("chain save failed: {err}");
+            let mut saved = self.store.write_canon(&chain);
+            if saved.is_err() {
+                saved = self.store.write_canon(&chain);
+            }
+            match saved {
+                Ok(()) => *self.save_error.lock().unwrap() = None,
+                Err(err) => {
+                    let msg = format!("chain save failed: {err}");
+                    eprintln!("{msg}");
+                    *self.save_error.lock().unwrap() = Some(msg);
+                }
             }
             let _ = self
                 .store
@@ -577,9 +615,42 @@ impl Shared {
         wallet
             .unlock_with_passphrase(password, passphrase)
             .map_err(|e| e.to_string())?;
+        let needs_scan = wallet.known_len() == 0 && !wallet.scanned();
         drop(slot);
+        if needs_scan && self.chain.lock().unwrap().height() > 0 {
+            let seen = self.output_scripts();
+            let mut slot = self.wallet.lock().unwrap();
+            if let Some(wallet) = slot.as_mut() {
+                wallet.rescan_scripts(&seen).map_err(|e| e.to_string())?;
+                Self::save_wallet(wallet, &self.wallet_path)?;
+            }
+        }
         self.touch();
         Ok(())
+    }
+
+    fn output_scripts(&self) -> HashSet<Script> {
+        let mut seen = HashSet::new();
+        {
+            let chain = self.chain.lock().unwrap();
+            for hash in chain.canon_hashes() {
+                let Some(block) = chain.block(hash) else {
+                    continue;
+                };
+                for tx in &block.txs {
+                    for output in &tx.outputs {
+                        seen.insert(output.script.clone());
+                    }
+                }
+            }
+        }
+        let pool = self.mempool.lock().unwrap();
+        for tx in pool.iter() {
+            for output in &tx.outputs {
+                seen.insert(output.script.clone());
+            }
+        }
+        seen
     }
 
     fn migrate(&self) -> Result<(String, String), String> {
@@ -1207,6 +1278,40 @@ mod tests {
             Err(err) => assert!(err.contains("missing honeypot"), "{err}"),
             Ok(_) => panic!("mainnet started without honeypot keys"),
         }
+    }
+
+    #[test]
+    fn a_stale_header_batch_still_matches_and_a_fork_does_not() {
+        let params = NetworkParams::devnet();
+        let payout = Script::PayToKey {
+            scheme: canary_primitives::SchemeId::Falcon512,
+            pk_hash: canary_primitives::Hash::zero(),
+            backup_hash: canary_primitives::Hash::zero(),
+        };
+        let mut chain = Chain::open(params.clone());
+        for extra in 1..4 {
+            let time = chain.tip_time() + params.target_spacing_ms;
+            let block = chain.mine(payout.clone(), extra, time, vec![], 48).unwrap();
+            let now = block.header.time;
+            chain.consider(block, now).unwrap();
+        }
+        assert_eq!(chain.height(), 3);
+        let headers: Vec<Vec<u8>> = (1..=3)
+            .map(|height| {
+                chain
+                    .block(&chain.canon_hashes()[height])
+                    .unwrap()
+                    .encode_header()
+            })
+            .collect();
+        assert!(super::headers_link_chain(&chain, &headers));
+        assert!(super::headers_link_chain(&chain, &headers[..1]));
+        let parent = chain.canon_hashes()[1];
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let rival = chain
+            .mine_on(&parent, payout, 90, time, vec![], 64)
+            .unwrap();
+        assert!(!super::headers_link_chain(&chain, &[rival.encode_header()]));
     }
 
     #[test]
