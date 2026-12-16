@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { clearRpcSecret, hasRpcSecret, rpc, setRpcSecret } from "./rpc";
 
@@ -92,6 +92,42 @@ function loadBook(): BookEntry[] {
   }
 }
 
+function messageOf(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : fallback;
+  if (!raw || raw.includes("__cookie__:")) return fallback;
+  return raw;
+}
+
+type ShellInvoke = (cmd: string) => Promise<unknown>;
+
+function shellInvoke(): ShellInvoke | null {
+  const internals = (window as Window & { __TAURI_INTERNALS__?: { invoke?: ShellInvoke } }).__TAURI_INTERNALS__;
+  return internals?.invoke ?? null;
+}
+
+/** Ask the desktop shell for the local node cookie. The value is never shown. */
+async function readShellCookie(): Promise<string> {
+  const invoke = shellInvoke();
+  if (!invoke) {
+    throw new Error("The desktop shell is not available, so Canary could not read the node cookie.");
+  }
+  let last = "The local node cookie is not ready.";
+  for (let attempt = 0; attempt < 8; attempt++) {
+    try {
+      const secret = await invoke("read_rpc_cookie");
+      if (typeof secret !== "string" || secret.length === 0) {
+        throw new Error("The local node cookie was empty.");
+      }
+      return secret;
+    } catch (err) {
+      last = messageOf(err, last);
+      if (!/not ready|not available|data directory/i.test(last)) break;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  }
+  throw new Error(last);
+}
+
 function gaugeCopy(
   status: string,
   solved: number,
@@ -110,6 +146,12 @@ function gaugeCopy(
     return `Solved lattice dimension ${solved} is in the warning band under the published record, compared with ${scheme}. You can move to the next key. Spending on the current key still works. The bounty output is a published ${scheme} honeypot: a valid spend of it turns the scheme red.`;
   }
   return `Solved lattice dimension ${solved} is still small next to ${scheme}. The gauge is green. Spending stays on the current key. The backup key cannot spend while the gauge is green. The bounty output is a published ${scheme} honeypot. A valid spend of it turns this scheme red from the next block.`;
+}
+
+function ladder(status: string): "green" | "amber" | "red" {
+  if (status === "red") return "red";
+  if (status === "amber") return "amber";
+  return "green";
 }
 
 export default function App() {
@@ -146,10 +188,10 @@ export default function App() {
   const [backupWords, setBackupWords] = useState("");
   const [backupPass, setBackupPass] = useState("");
   const [backupOk, setBackupOk] = useState<boolean | null>(null);
-  const [theme, setTheme] = useState(localStorage.getItem(THEME_KEY) || "dark");
+  const [theme, setTheme] = useState(localStorage.getItem(THEME_KEY) || "light");
   const [units, setUnits] = useState(localStorage.getItem(UNITS_KEY) === "feathers" ? "feathers" : "canary");
   const [autolock, setAutolock] = useState(600);
-  const [rpcUser, setRpcUser] = useState("__cookie__");
+  const [rpcUser, setRpcUser] = useState("canary");
   const [rpcPass, setRpcPass] = useState("");
   const [peer, setPeer] = useState("");
   const addressRef = useRef("");
@@ -168,7 +210,9 @@ export default function App() {
 
   async function refresh() {
     if (!hasRpcSecret()) {
-      go("rpc");
+      screenRef.current = "rpc";
+      setScreen("rpc");
+      setError("Canary could not sign in to the local node.");
       return;
     }
     const chain = await rpc<Info>("getblockchaininfo");
@@ -181,7 +225,15 @@ export default function App() {
       return;
     }
     if (!status.unlocked) {
-      if (screenRef.current === "boot" || screenRef.current === "home" || screenRef.current === "locked") go("locked");
+      if (
+        screenRef.current === "boot" ||
+        screenRef.current === "home" ||
+        screenRef.current === "locked" ||
+        screenRef.current === "offline" ||
+        screenRef.current === "rpc"
+      ) {
+        go("locked");
+      }
       return;
     }
     const bal = await rpc<Balance>("getbalance");
@@ -208,7 +260,15 @@ export default function App() {
         setAddress(existing);
       }
     }
-    if (screenRef.current === "boot" || screenRef.current === "locked" || screenRef.current === "explain") go("home");
+    if (
+      screenRef.current === "boot" ||
+      screenRef.current === "locked" ||
+      screenRef.current === "explain" ||
+      screenRef.current === "offline" ||
+      screenRef.current === "rpc"
+    ) {
+      go("home");
+    }
   }
 
   useEffect(() => {
@@ -226,13 +286,24 @@ export default function App() {
       if (refreshing.current) return;
       refreshing.current = true;
       try {
+        if (!hasRpcSecret()) {
+          if (screenRef.current === "rpc") return;
+          const secret = await readShellCookie();
+          if (stop) return;
+          setRpcSecret("__cookie__", secret);
+        }
         await refresh();
-        if (!stop && screenRef.current === "offline") go("boot");
       } catch (err) {
-        const message = err instanceof Error ? err.message : "";
+        const message = messageOf(err, "");
         if (message === "unauthorized") {
-          if (!stop) go("rpc");
-        } else if (!stop && screenRef.current !== "seed" && screenRef.current !== "verify") {
+          clearRpcSecret();
+          if (!stop) {
+            screenRef.current = "rpc";
+            setScreen("rpc");
+            setNotice("");
+            setError("The node refused that sign-in. Try the cookie again, or use a password only if this node was started with one.");
+          }
+        } else if (!stop && screenRef.current !== "seed" && screenRef.current !== "verify" && screenRef.current !== "rpc") {
           go("offline");
         }
       } finally {
@@ -279,9 +350,8 @@ export default function App() {
 
   useEffect(() => {
     if (!address) return;
-    const dark = theme === "dark" ? "#12261c" : "#1b241c";
-    const light = theme === "dark" ? "#f6f3e8" : "#fffdf8";
-    void QRCode.toDataURL(address, { margin: 1, width: 220, color: { dark, light } }).then(setQr);
+    const paper = theme === "dark" ? "#f6f4ea" : "#fbfbf8";
+    void QRCode.toDataURL(address, { margin: 1, width: 240, color: { dark: "#111111", light: paper } }).then(setQr);
   }, [address, theme]);
 
   useEffect(() => {
@@ -302,8 +372,8 @@ export default function App() {
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
       if (event.key !== "Escape") return;
-      const sub: Screen[] = ["receive", "send", "review", "activity", "detail", "mining", "network", "security", "settings", "book", "backup"];
-      if (sub.includes(screenRef.current)) go("home");
+      const back = backTarget(screenRef.current);
+      if (back) go(back);
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -486,6 +556,26 @@ export default function App() {
     window.setTimeout(() => setCopied(false), 2000);
   }
 
+  async function retryCookie() {
+    setError("");
+    setStage("Reading the local node cookie…");
+    clearRpcSecret();
+    try {
+      const secret = await readShellCookie();
+      setRpcSecret("__cookie__", secret);
+      setStage("");
+      go("boot");
+      await refresh();
+    } catch (err) {
+      setStage("");
+      const message = messageOf(err, "Could not read the local node cookie.");
+      if (message === "unauthorized") clearRpcSecret();
+      screenRef.current = "rpc";
+      setScreen("rpc");
+      setError(message === "unauthorized" ? "The node refused the local cookie." : message);
+    }
+  }
+
   function saveBook(next: BookEntry[]) {
     setBook(next);
     localStorage.setItem(BOOK_KEY, JSON.stringify(next));
@@ -493,73 +583,105 @@ export default function App() {
 
   const words = phrase.trim().split(/\s+/).filter(Boolean);
   const status = canary?.status ?? info?.canary ?? "green";
+  const back = backTarget(screen);
+  const threadCount = mine?.threads ?? 1;
+  const threadChoices = [1, 2, 3, 4, 6, 8, 12, 16];
+  if (!threadChoices.includes(threadCount)) threadChoices.unshift(threadCount);
 
   return (
-    <main className="shell">
-      <header className="mb-6 flex items-start justify-between gap-3">
-        <div>
-          <p className="kicker">Canary</p>
-          <h1 className="display">{titleFor(screen)}</h1>
+    <main className="app" data-screen={screen}>
+      <header className="topbar">
+        {back ? (
+          <button className="icon-btn" type="button" aria-label="Back" onClick={() => go(back)}>
+            ←
+          </button>
+        ) : (
+          <div className="mark" title="Canary" aria-hidden="true">
+            🐦
+          </div>
+        )}
+        <div className="topbar-copy">
+          <p className="brand">Canary</p>
+          <h1>{titleFor(screen)}</h1>
         </div>
-        <div className="flex items-center gap-3">
-          {screen === "home" && (
-            <button className="linkish" type="button" onClick={() => void onLock()}>
-              Lock
-            </button>
-          )}
-          <span className="pill" title="Canary gauge">
-            <span className={`dot ${status === "green" ? "" : status}`} />
-            {status}
-          </span>
-        </div>
+        {screen === "home" && (
+          <button className="lock" type="button" onClick={() => void onLock()}>
+            Lock
+          </button>
+        )}
       </header>
 
-      {screen === "boot" && <p className="muted">Looking for the local node…</p>}
+      {screen === "boot" && (
+        <section className="card stack">
+          <p>Connecting to the local node…</p>
+        </section>
+      )}
 
       {screen === "offline" && (
-        <section className="panel stack">
+        <section className="card stack">
           <p>The wallet talks only to a Canary node on this computer.</p>
-          <p className="muted">This app starts a mainnet node on 127.0.0.1:18621. Mining stays off until you turn it on. Mainnet has not been launched on a public network.</p>
+          <p className="muted">This app starts a mainnet node on 127.0.0.1:18621. Mining stays off until you turn it on.</p>
         </section>
       )}
 
       {screen === "rpc" && (
-        <form
-          className="panel stack"
-          onSubmit={(event) => {
-            event.preventDefault();
-            setRpcSecret(rpcUser.trim(), rpcPass);
-            go("boot");
-            void refresh();
-          }}
-        >
-          <p>This node checks a cookie file, or a password you set for the user <code>canary</code>.</p>
-          <label className="stack">
-            <span className="muted">User</span>
-            <input className="field" value={rpcUser} onChange={(event) => setRpcUser(event.target.value)} autoComplete="username" />
-          </label>
-          <label className="stack">
-            <span className="muted">Password or cookie</span>
-            <input className="field" type="password" value={rpcPass} onChange={(event) => setRpcPass(event.target.value)} autoComplete="current-password" />
-          </label>
-          <button className="btn btn-primary" type="submit" disabled={rpcPass.length < 4}>
-            Connect
+        <section className="card stack">
+          <p>Canary signs in to the node on this computer with its cookie. That did not work, so the usual screen is waiting.</p>
+          {error && (
+            <p className="error" role="alert">
+              {error}
+            </p>
+          )}
+          <button className="btn btn-primary" type="button" onClick={() => void retryCookie()}>
+            {stage || "Try the cookie again"}
           </button>
-          <button
-            className="linkish"
-            type="button"
-            onClick={() => {
-              clearRpcSecret();
-              setRpcPass("");
-            }}
-          >
-            Clear saved secret
-          </button>
-        </form>
+          <details className="disclosure">
+            <summary>Use a node password instead</summary>
+            <form
+              className="stack"
+              onSubmit={(event) => {
+                event.preventDefault();
+                setRpcSecret(rpcUser.trim(), rpcPass);
+                setError("");
+                go("boot");
+                void refresh().catch((err: unknown) => {
+                  const message = messageOf(err, "Could not reach the node.");
+                  if (message === "unauthorized") clearRpcSecret();
+                  screenRef.current = "rpc";
+                  setScreen("rpc");
+                  setError(message === "unauthorized" ? "That password was refused." : message);
+                });
+              }}
+            >
+              <p className="muted">Only for a node you started yourself with --rpc-password. Leave this closed for the app’s own node.</p>
+              <label className="stack">
+                <span className="menu-label">User</span>
+                <input className="field" value={rpcUser} onChange={(event) => setRpcUser(event.target.value)} autoComplete="username" />
+              </label>
+              <label className="stack">
+                <span className="menu-label">Password</span>
+                <input className="field" type="password" value={rpcPass} onChange={(event) => setRpcPass(event.target.value)} autoComplete="current-password" />
+              </label>
+              <button className="btn btn-quiet" type="submit" disabled={rpcPass.length < 4}>
+                Sign in
+              </button>
+              <button
+                className="text-btn"
+                type="button"
+                onClick={() => {
+                  clearRpcSecret();
+                  setRpcPass("");
+                }}
+              >
+                Clear saved secret
+              </button>
+            </form>
+          </details>
+        </section>
       )}
 
       {screen === "explain" && (
-        <section className="panel stack">
+        <section className="card stack">
           <p>Canary spends with Falcon-512, a signature meant to stay sound if a large quantum computer arrives.</p>
           <p className="muted">You will write down 24 words. They are the wallet. The password only encrypts the copy on this computer.</p>
           <button className="btn btn-primary" type="button" onClick={() => go("setup")}>
@@ -570,7 +692,7 @@ export default function App() {
 
       {screen === "setup" && (
         <form
-          className="panel stack"
+          className="card stack"
           onSubmit={(event) => {
             event.preventDefault();
             void onCreate();
@@ -578,26 +700,26 @@ export default function App() {
         >
           <p className="muted">{restore ? "Enter the 24 words. Add the BIP39 passphrase only if you set one." : "Choose a password. The 24 words appear once."}</p>
           {restore && (
-            <textarea className="field h-28" value={phrase} onChange={(event) => setPhrase(event.target.value)} placeholder="24 words" autoComplete="off" />
+            <textarea className="area" value={phrase} onChange={(event) => setPhrase(event.target.value)} placeholder="24 words" autoComplete="off" />
           )}
           <input className="field" type="password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Password" autoComplete="new-password" />
-          <details>
-            <summary className="muted">Optional BIP39 passphrase</summary>
-            <input className="field mt-2" type="password" value={bip39} onChange={(event) => setBip39(event.target.value)} placeholder="Leave empty if you did not set one" autoComplete="off" />
+          <details className="disclosure">
+            <summary>Optional BIP39 passphrase</summary>
+            <input className="field" type="password" value={bip39} onChange={(event) => setBip39(event.target.value)} placeholder="Leave empty if you did not set one" autoComplete="off" />
           </details>
           <button className="btn btn-primary" disabled={busy || password.length < 4} type="submit">
             {busy ? stage || "Working…" : restore ? "Restore" : "Create wallet"}
           </button>
           {busy && stage && <p className="ok">{stage}</p>}
           {error && <p className="error">{error}</p>}
-          <button className="linkish" type="button" onClick={() => setRestore((value) => !value)}>
+          <button className="text-btn" type="button" onClick={() => setRestore((value) => !value)}>
             {restore ? "Create a new wallet" : "I already have words"}
           </button>
         </form>
       )}
 
       {screen === "seed" && (
-        <section className="panel stack">
+        <section className="card stack">
           <p>Write these 24 words down. They are shown only this once.</p>
           <ol className="words">
             {words.map((word, index) => (
@@ -615,11 +737,11 @@ export default function App() {
       )}
 
       {screen === "verify" && (
-        <form className="panel stack" onSubmit={onVerify}>
+        <form className="card stack" onSubmit={onVerify}>
           <p>Type three of the words to confirm the backup.</p>
           {checks.map((index, i) => (
             <label className="stack" key={index}>
-              <span className="muted">Word {index + 1}</span>
+              <span className="menu-label">Word {index + 1}</span>
               <input
                 className="field"
                 value={typed[i]}
@@ -636,7 +758,7 @@ export default function App() {
           <button className="btn btn-primary" type="submit">
             Confirm backup
           </button>
-          <button className="linkish" type="button" onClick={() => go("seed")}>
+          <button className="text-btn" type="button" onClick={() => go("seed")}>
             Show the words again
           </button>
         </form>
@@ -644,17 +766,17 @@ export default function App() {
 
       {screen === "locked" && (
         <form
-          className="panel stack"
+          className="card stack"
           onSubmit={(event) => {
             event.preventDefault();
             void onUnlock();
           }}
         >
           <p className="muted">The seed is encrypted. Unlock to see the balance or send.</p>
-          <input className="field" type="password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Password" autoComplete="current-password" />
-          <details>
-            <summary className="muted">BIP39 passphrase, if this wallet has one</summary>
-            <input className="field mt-2" type="password" value={bip39} onChange={(event) => setBip39(event.target.value)} autoComplete="off" />
+          <input className="field" type="password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Wallet password" autoComplete="current-password" />
+          <details className="disclosure">
+            <summary>BIP39 passphrase, if this wallet has one</summary>
+            <input className="field" type="password" value={bip39} onChange={(event) => setBip39(event.target.value)} autoComplete="off" />
           </details>
           <button className="btn btn-primary" type="submit" disabled={busy || password.length < 1}>
             {busy ? stage || "Unlocking…" : "Unlock"}
@@ -665,65 +787,67 @@ export default function App() {
 
       {screen === "home" && (
         <section className="stack">
-          <div className="panel">
-            <p className="muted">{info?.network ?? "mainnet"} · height {info?.blocks ?? 0}</p>
+          <div className="hero">
+            <p className="eyebrow">{info?.network ?? "mainnet"}</p>
             <p className="balance">{balance ? show(balance.amount, balance.feathers) : "…"}</p>
+            <Dial status={status} />
+            <div className="hero-row">
+              <p className="hero-foot">Height {info?.blocks ?? 0}</p>
+              <button className="fab" type="button" aria-label="Send" onClick={() => go("send")}>
+                <span aria-hidden="true">→</span>
+              </button>
+            </div>
           </div>
-          <div className="grid grid-cols-2 gap-3">
-            <button className="btn btn-primary" type="button" onClick={() => go("receive")}>Receive</button>
-            <button className="btn btn-quiet" type="button" onClick={() => go("send")}>Send</button>
-          </div>
-          <nav>
-            <Nav label="Activity" hint={rows[0] ? rows[0].category : "No payments yet"} onClick={() => go("activity")} />
-            <Nav label="Mining" hint="Threads and rate" onClick={() => { go("mining"); void loadMine(); }} />
-            <Nav label="Network" hint="Peers and height" onClick={() => { go("network"); void loadNet(); }} />
-            <Nav label="Security" hint={gaugeCopy(status, canary?.max_solved_dimension ?? 0, canary?.active_scheme ?? "falcon-512", canary?.migration_deadline ?? null, canary?.honeypot_tripped ?? false).slice(0, 42) + "…"} onClick={() => go("security")} />
-            <Nav label="Address book" hint={`${book.length} saved`} onClick={() => go("book")} />
-            <Nav label="Settings" hint="Lock, theme, units" onClick={() => go("settings")} />
+          <nav className="pills">
+            <Pill title="Receive" hint="Your address" onClick={() => go("receive")} />
+            <Pill title="Activity" hint={rows[0] ? rows[0].category : "No payments yet"} onClick={() => go("activity")} />
+            <Pill title="Mining" hint="Threads and rate" onClick={() => { go("mining"); void loadMine(); }} />
+            <Pill title="Network" hint="Peers and seeds" onClick={() => { go("network"); void loadNet(); }} />
+            <Pill title="Canary" hint={ladderName(status)} onClick={() => go("security")} />
+            <Pill title="Addresses" hint={`${book.length} saved`} onClick={() => go("book")} />
+            <Pill title="Settings" hint="Lock, theme, units" onClick={() => go("settings")} />
           </nav>
           {error && <p className="error">{error}</p>}
         </section>
       )}
 
       {screen === "receive" && (
-        <section className="panel stack">
-          {qr && <img src={qr} alt="" className="mx-auto w-52 rounded-xl" />}
-          <p className="break-all text-sm">{address || "Deriving an address…"}</p>
+        <section className="card stack">
+          {qr && <img src={qr} alt="" className="qr" />}
+          <p className="break">{address || "Deriving an address…"}</p>
           <button className="btn btn-primary" type="button" onClick={() => void copyAddress()} disabled={!address}>
             {copied ? "Copied" : "Copy address"}
           </button>
-          <button className="linkish" type="button" onClick={() => go("home")}>Back</button>
         </section>
       )}
 
       {screen === "send" && (
         <form
-          className="panel stack"
+          className="card stack"
           onSubmit={(event) => {
             event.preventDefault();
             if (preview) go("review");
           }}
         >
           <label className="stack">
-            <span className="muted">To</span>
+            <span className="menu-label">To</span>
             <input className="field" value={to} onChange={(event) => setTo(event.target.value)} autoComplete="off" spellCheck={false} />
           </label>
           {book.length > 0 && (
-            <label className="stack">
-              <span className="muted">Address book</span>
-              <select className="field" value="" onChange={(event) => setTo(event.target.value)}>
-                <option value="">Choose</option>
-                {book.map((entry) => (
-                  <option key={entry.address} value={entry.address}>{entry.label}</option>
-                ))}
-              </select>
-            </label>
+            <Menu
+              label="Address book"
+              value={book.some((entry) => entry.address === to) ? to : ""}
+              options={[{ value: "", label: "Choose a saved address" }, ...book.map((entry) => ({ value: entry.address, label: entry.label }))]}
+              onChange={(value) => {
+                if (value) setTo(value);
+              }}
+            />
           )}
           <label className="stack">
-            <span className="muted">Amount</span>
+            <span className="menu-label">Amount</span>
             <input className="field" inputMode="decimal" value={amount} onChange={(event) => setAmount(event.target.value)} placeholder="0.00" />
           </label>
-          <button className="linkish" type="button" onClick={() => setAmount("max")}>
+          <button className="text-btn" type="button" onClick={() => setAmount("max")}>
             Use the spendable balance
           </button>
           {preview && (
@@ -736,193 +860,204 @@ export default function App() {
           <button className="btn btn-primary" type="submit" disabled={!preview || !to.trim()}>
             Review
           </button>
-          <button className="linkish" type="button" onClick={() => go("home")}>Back</button>
         </form>
       )}
 
       {screen === "review" && preview && (
-        <section className="panel stack">
+        <section className="card stack">
           <p>Send {preview.amount} to</p>
-          <p className="break-all text-sm">{to}</p>
+          <p className="break">{to}</p>
           <p className="muted">Fee {preview.fee_feathers.toLocaleString()} feathers ({preview.fee}). Change {show(preview.change, preview.change_feathers)}.</p>
           <button className="btn btn-primary" type="button" disabled={busy} onClick={() => void onSend()}>
             {busy ? "Sending…" : "Confirm send"}
           </button>
           {error && <p className="error">{error}</p>}
-          <button className="linkish" type="button" onClick={() => go("send")}>Back</button>
         </section>
       )}
 
       {screen === "activity" && (
         <section className="stack">
           {notice && <p className="ok">{notice}</p>}
-          {rows.length === 0 && <p className="panel muted">No payments yet. Mining or a receive will show up here with confirmations.</p>}
-          {rows.map((row) => (
-            <button
-              className="nav-row"
-              type="button"
-              key={`${row.txid}-${row.category}-${row.height}`}
-              onClick={() => {
-                setSelected(row);
-                go("detail");
-              }}
-            >
-              <span>
-                <span className="block capitalize">{row.category}</span>
-                <span className="muted text-sm">{row.to_self ? "To this wallet · " : ""}{row.mempool ? "Unconfirmed" : `${row.confirmations} confirmation${row.confirmations === 1 ? "" : "s"}`}</span>
-              </span>
-              <span>{show(row.amount, row.feathers)}</span>
-            </button>
-          ))}
-          <button className="linkish" type="button" onClick={() => go("home")}>Back</button>
+          {rows.length === 0 && <p className="card muted">No payments yet. Mining or a receive will show up here with confirmations.</p>}
+          <div className="pills">
+            {rows.map((row) => (
+              <button
+                className="pill-row"
+                type="button"
+                key={`${row.txid}-${row.category}-${row.height}`}
+                onClick={() => {
+                  setSelected(row);
+                  go("detail");
+                }}
+              >
+                <span>
+                  <span className="pill-title capitalize">{row.category}</span>
+                  <span className="pill-hint">
+                    {row.to_self ? "To this wallet · " : ""}
+                    {row.mempool ? "Unconfirmed" : `${row.confirmations} confirmation${row.confirmations === 1 ? "" : "s"}`}
+                  </span>
+                </span>
+                <span className="pill-amount">{show(row.amount, row.feathers)}</span>
+              </button>
+            ))}
+          </div>
         </section>
       )}
 
       {screen === "detail" && selected && (
-        <section className="panel stack">
+        <section className="card stack">
           <p className="capitalize">{selected.category}</p>
-          <p className="balance text-3xl">{show(selected.amount, selected.feathers)}</p>
+          <p className="balance">{show(selected.amount, selected.feathers)}</p>
           <p className="muted">{selected.mempool ? "In the mempool, unconfirmed." : `${selected.confirmations} confirmation${selected.confirmations === 1 ? "" : "s"} at height ${selected.height}.`}</p>
           {selected.to_self && <p className="muted">This payment came back to this wallet. The figure is the fee.</p>}
           {selected.fee_feathers !== null && <p className="muted">Fee {selected.fee_feathers.toLocaleString()} feathers{selected.fee ? ` (${selected.fee})` : ""}.</p>}
-          <p className="break-all text-sm">{selected.txid}</p>
-          <button className="linkish" type="button" onClick={() => go("activity")}>Back</button>
+          <p className="break">{selected.txid}</p>
         </section>
       )}
 
       {screen === "mining" && (
-        <section className="panel stack">
-          <p>Threads: {mine?.threads ?? 1}. Nonces are split across those threads. Each thread runs at low priority.</p>
-          <label className="stack">
-            Threads
-            <input
-              className="field"
-              type="number"
-              min={1}
-              max={64}
-              value={mine?.threads ?? 1}
-              onChange={(event) => {
-                const threads = Number(event.target.value);
+        <section className="stack">
+          <div className="hero">
+            <p className="eyebrow">{mine?.mining ? "Mining" : "Idle"}</p>
+            <p className="balance">{mine ? mine.tickets_per_second.toFixed(2) : "…"}</p>
+            <p className="hero-meta">Tickets per second</p>
+          </div>
+          <div className="card stack">
+            <Menu
+              label="Threads"
+              value={String(threadCount)}
+              options={threadChoices.map((count) => ({
+                value: String(count),
+                label: count === 1 ? "1 thread" : `${count} threads`,
+              }))}
+              onChange={(value) => {
+                const threads = Number(value);
                 if (!Number.isFinite(threads) || threads < 1 || threads > 64) return;
                 void applyMiner(threads, mineCfg.current.eco);
               }}
             />
-          </label>
-          <label className="row">
-            <input
-              type="checkbox"
-              checked={mine?.eco ?? false}
-              onChange={(event) => {
-                void applyMiner(mineCfg.current.threads, event.target.checked);
-              }}
-            />
-            Eco mode, about a quarter of one core
-          </label>
-          <p>Nonces tried: {mine?.attempts ?? 0}. Successful tickets: {mine?.tickets ?? 0}.</p>
-          <p>Tickets per second: {mine ? mine.tickets_per_second.toFixed(2) : "…"} (successful vectors, wall clock)</p>
-          <p>Blocks found this session: {mine?.blocks_found ?? 0}</p>
-          <p className="muted">
-            {mine?.last_interval_ms != null
-              ? mine.last_interval_ms < 1000
-                ? `Last block interval ${mine.last_interval_ms} ms.`
-                : `Last block interval ${(mine.last_interval_ms / 1000).toFixed(1)} seconds.`
-              : "No interval yet. An estimate appears after the second block of this session."}
-          </p>
-          <button className="btn btn-primary" type="button" onClick={() => void onMine(!(mine?.mining ?? false))}>
-            {mine?.mining ? "Stop mining" : "Start mining"}
-          </button>
-          {error && <p className="error">{error}</p>}
-          <button className="linkish" type="button" onClick={() => go("home")}>Back</button>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={mine?.eco ?? false}
+                onChange={(event) => {
+                  void applyMiner(mineCfg.current.threads, event.target.checked);
+                }}
+              />
+              Eco mode, about a quarter of one core
+            </label>
+            <p>Nonces tried: {(mine?.attempts ?? 0).toLocaleString()}. Successful tickets: {(mine?.tickets ?? 0).toLocaleString()}.</p>
+            <p>Blocks found this session: {mine?.blocks_found ?? 0}</p>
+            <p className="muted">
+              {mine?.last_interval_ms != null
+                ? mine.last_interval_ms < 1000
+                  ? `Last block interval ${mine.last_interval_ms} ms.`
+                  : `Last block interval ${(mine.last_interval_ms / 1000).toFixed(1)} seconds.`
+                : "No interval yet. An estimate appears after the second block of this session."}
+            </p>
+            <button className="btn btn-primary" type="button" onClick={() => void onMine(!(mine?.mining ?? false))}>
+              {mine?.mining ? "Stop mining" : "Start mining"}
+            </button>
+            {error && <p className="error">{error}</p>}
+          </div>
         </section>
       )}
 
       {screen === "network" && (
-        <section className="panel stack">
-          <p>{net?.network ?? info?.network} · height {net?.height ?? info?.blocks ?? 0}</p>
-          <p>Peers: {net?.peers ?? 0}</p>
-          <p>Banned this session: {net?.banned ?? 0}</p>
-          <p className="muted">{net?.sync ?? "Peer height is known. A sync percent is not computed."}</p>
-          <p className="break-all text-sm muted">{net?.listen}</p>
-          {net?.seeds && net.seeds.length > 0 && (
-            <p className="break-all text-sm">{net.seeds.join("\n")}</p>
-          )}
-          <form
-            className="stack"
-            onSubmit={(event) => {
-              event.preventDefault();
-              setError("");
-              setNotice("");
-              void rpc<{ dial: string; saved: boolean }>("addnode", [peer.trim()])
-                .then(async (added) => {
-                  setNotice(
-                    added.saved
-                      ? `Dialing ${added.dial}. Saved for the next start.`
-                      : `Dialing ${added.dial}. Already saved.`
-                  );
-                  setPeer("");
-                  setNet(await rpc<NetInfo>("getnetworkinfo"));
-                })
-                .catch((err: unknown) => {
-                  setError(err instanceof Error ? err.message : "Could not add that peer.");
-                });
-            }}
-          >
-            <label className="stack">
-              <span className="muted">Seed</span>
-              <input
-                className="field"
-                value={peer}
-                onChange={(event) => setPeer(event.target.value)}
-                placeholder="host:port"
-                autoComplete="off"
-                spellCheck={false}
-              />
-            </label>
-            <p className="muted">Paste the Railway TCP proxy as host:port. Its public port is not 18620. The address is saved in this computer’s data directory and dialed again on the next start.</p>
-            <button className="btn btn-primary" type="submit" disabled={!peer.trim()}>Add peer</button>
-          </form>
-          {error && <p className="error">{error}</p>}
-          {notice && <p className="ok">{notice}</p>}
-          <button className="linkish" type="button" onClick={() => go("home")}>Back</button>
+        <section className="stack">
+          <div className="hero">
+            <p className="eyebrow">{net?.network ?? info?.network ?? "mainnet"}</p>
+            <p className="balance">{net?.peers ?? 0}</p>
+            <p className="hero-meta">Peers · height {net?.height ?? info?.blocks ?? 0}</p>
+          </div>
+          <div className="card stack">
+            <p>Banned this session: {net?.banned ?? 0}</p>
+            <p className="muted">{net?.sync ?? "Peer height is known. A sync percent is not computed."}</p>
+            {net?.listen && <p className="break muted">{net.listen}</p>}
+            {net?.seeds && net.seeds.length > 0 && <p className="break">{net.seeds.join("\n")}</p>}
+            <form
+              className="stack"
+              onSubmit={(event) => {
+                event.preventDefault();
+                setError("");
+                setNotice("");
+                void rpc<{ dial: string; saved: boolean }>("addnode", [peer.trim()])
+                  .then(async (added) => {
+                    setNotice(added.saved ? `Dialing ${added.dial}. Saved for the next start.` : `Dialing ${added.dial}. Already saved.`);
+                    setPeer("");
+                    setNet(await rpc<NetInfo>("getnetworkinfo"));
+                  })
+                  .catch((err: unknown) => {
+                    setError(err instanceof Error ? err.message : "Could not add that peer.");
+                  });
+              }}
+            >
+              <label className="stack">
+                <span className="menu-label">Add a peer</span>
+                <input className="field" value={peer} onChange={(event) => setPeer(event.target.value)} placeholder="host:port" autoComplete="off" spellCheck={false} />
+              </label>
+              <p className="muted">Saved in this app’s data directory and dialed again on the next start.</p>
+              <button className="btn btn-primary" type="submit" disabled={!peer.trim()}>
+                Add peer
+              </button>
+            </form>
+            {error && <p className="error">{error}</p>}
+            {notice && <p className="ok">{notice}</p>}
+          </div>
         </section>
       )}
 
       {screen === "security" && (
         <section className="stack">
-          <div className="panel stack">
-            <p className="capitalize">{status}</p>
+          <div className="hero">
+            <p className="eyebrow">Ladder</p>
+            <Dial status={status} size="lg" />
+            <p className="hero-meta">
+              {canary?.active_scheme ?? "falcon-512"} · dimension {canary?.max_solved_dimension ?? 0}
+            </p>
+          </div>
+          <div className="card stack">
             <p>{gaugeCopy(status, canary?.max_solved_dimension ?? 0, canary?.active_scheme ?? "falcon-512", canary?.migration_deadline ?? null, canary?.honeypot_tripped ?? false)}</p>
             <p className="muted">Each block’s bounty is a honeypot for the active scheme. The public key is a real key. Whoever holds the secret can spend it and turn that scheme red. On mainnet that holder is the owner of the honeypot file. On devnet and testnet the secret is a published test seed. The mempool then refuses further spends of the tripped scheme.</p>
             {canary?.next_scheme && <p className="muted">Next key: {canary.next_scheme}.</p>}
           </div>
           {migrateStep === 0 && (
-            <button className="btn btn-quiet" type="button" onClick={() => setMigrateStep(1)}>Move coins to the next key</button>
+            <button className="btn btn-quiet" type="button" onClick={() => setMigrateStep(1)}>
+              Move coins to the next key
+            </button>
           )}
           {migrateStep === 1 && (
-            <div className="panel stack">
+            <div className="card stack">
               <p>This spends every unlocked output on {canary?.active_scheme}. The destination is a fresh {canary?.next_scheme} address. It cannot be undone.</p>
-              <button className="btn btn-primary" type="button" onClick={() => setMigrateStep(2)}>I understand</button>
-              <button className="linkish" type="button" onClick={() => setMigrateStep(0)}>Cancel</button>
+              <button className="btn btn-primary" type="button" onClick={() => setMigrateStep(2)}>
+                I understand
+              </button>
+              <button className="text-btn" type="button" onClick={() => setMigrateStep(0)}>
+                Cancel
+              </button>
             </div>
           )}
           {migrateStep === 2 && (
-            <div className="panel stack">
+            <div className="card stack">
               <button className="btn btn-primary" type="button" disabled={busy} onClick={() => void onMigrate()}>
                 {busy ? "Moving…" : "Confirm migration"}
               </button>
-              <button className="linkish" type="button" onClick={() => setMigrateStep(0)}>Cancel</button>
+              <button className="text-btn" type="button" onClick={() => setMigrateStep(0)}>
+                Cancel
+              </button>
             </div>
           )}
           {error && <p className="error">{error}</p>}
           {notice && <p className="ok">{notice}</p>}
-          <button className="btn btn-quiet" type="button" onClick={() => { setBackupOk(null); go("backup"); }}>Check the 24 words</button>
-          <button className="linkish" type="button" onClick={() => go("home")}>Back</button>
+          <button className="btn btn-quiet" type="button" onClick={() => { setBackupOk(null); go("backup"); }}>
+            Check the 24 words
+          </button>
         </section>
       )}
 
       {screen === "backup" && (
         <form
-          className="panel stack"
+          className="card stack"
           onSubmit={(event) => {
             event.preventDefault();
             setBusy(true);
@@ -933,28 +1068,31 @@ export default function App() {
           }}
         >
           <p>Type the 24 words. This checks them and does not show the stored seed.</p>
-          <textarea className="field h-28" value={backupWords} onChange={(event) => setBackupWords(event.target.value)} autoComplete="off" />
+          <textarea className="area" value={backupWords} onChange={(event) => setBackupWords(event.target.value)} autoComplete="off" />
           <input className="field" type="password" value={backupPass} onChange={(event) => setBackupPass(event.target.value)} placeholder="BIP39 passphrase, if any" />
-          <button className="btn btn-primary" type="submit" disabled={busy}>Check</button>
+          <button className="btn btn-primary" type="submit" disabled={busy}>
+            Check
+          </button>
           {backupOk === true && <p className="ok">Those words match this wallet.</p>}
           {backupOk === false && <p className="error">Those words do not match.</p>}
           {error && <p className="error">{error}</p>}
-          <button className="linkish" type="button" onClick={() => go("security")}>Back</button>
         </form>
       )}
 
       {screen === "book" && (
-        <section className="panel stack">
+        <section className="card stack">
           {book.length === 0 && <p className="muted">No saved addresses yet.</p>}
           {book.map((entry) => (
             <div key={entry.address} className="stack">
               <p>{entry.label}</p>
-              <p className="break-all text-sm muted">{entry.address}</p>
-              <button className="linkish" type="button" onClick={() => saveBook(book.filter((item) => item.address !== entry.address))}>Remove</button>
+              <p className="break muted">{entry.address}</p>
+              <button className="text-btn" type="button" onClick={() => saveBook(book.filter((item) => item.address !== entry.address))}>
+                Remove
+              </button>
             </div>
           ))}
           <input className="field" value={label} onChange={(event) => setLabel(event.target.value)} placeholder="Label" />
-          <input className="field" value={to} onChange={(event) => setTo(event.target.value)} placeholder="Address" />
+          <input className="field" value={to} onChange={(event) => setTo(event.target.value)} placeholder="Address" spellCheck={false} />
           <button
             className="btn btn-primary"
             type="button"
@@ -967,44 +1105,44 @@ export default function App() {
           >
             Save
           </button>
-          <button className="linkish" type="button" onClick={() => go("home")}>Back</button>
         </section>
       )}
 
       {screen === "settings" && (
-        <section className="panel stack">
-          <label className="stack">
-            <span>Theme</span>
-            <select className="field" value={theme} onChange={(event) => setTheme(event.target.value)}>
-              <option value="dark">Dark</option>
-              <option value="light">Light</option>
-            </select>
-          </label>
-          <label className="stack">
-            <span>Units</span>
-            <select className="field" value={units} onChange={(event) => setUnits(event.target.value)}>
-              <option value="canary">CANARY</option>
-              <option value="feathers">feathers</option>
-            </select>
-          </label>
-          <label className="stack">
-            <span>Auto-lock</span>
-            <select
-              className="field"
-              value={String(autolock)}
-              onChange={(event) => {
-                const seconds = Number(event.target.value);
-                setAutolock(seconds);
-                void rpc("setautolock", [seconds]);
-              }}
-            >
-              <option value="60">1 minute</option>
-              <option value="300">5 minutes</option>
-              <option value="600">10 minutes</option>
-              <option value="1800">30 minutes</option>
-            </select>
-          </label>
-          <button className="linkish" type="button" onClick={() => go("home")}>Back</button>
+        <section className="card stack">
+          <Menu
+            label="Theme"
+            value={theme}
+            options={[
+              { value: "light", label: "Light" },
+              { value: "dark", label: "Dark" },
+            ]}
+            onChange={setTheme}
+          />
+          <Menu
+            label="Units"
+            value={units}
+            options={[
+              { value: "canary", label: "CANARY" },
+              { value: "feathers", label: "Feathers" },
+            ]}
+            onChange={setUnits}
+          />
+          <Menu
+            label="Auto-lock"
+            value={String(autolock)}
+            options={[
+              { value: "60", label: "1 minute" },
+              { value: "300", label: "5 minutes" },
+              { value: "600", label: "10 minutes" },
+              { value: "1800", label: "30 minutes" },
+            ]}
+            onChange={(value) => {
+              const seconds = Number(value);
+              setAutolock(seconds);
+              void rpc("setautolock", [seconds]);
+            }}
+          />
         </section>
       )}
     </main>
@@ -1021,7 +1159,7 @@ function titleFor(screen: Screen): string {
     case "locked":
       return "Locked";
     case "receive":
-      return "Receive";
+      return "Wallet";
     case "send":
     case "review":
       return "Send";
@@ -1034,23 +1172,167 @@ function titleFor(screen: Screen): string {
       return "Network";
     case "security":
     case "backup":
-      return "Security";
+      return "Canary";
     case "book":
-      return "Address book";
+      return "Addresses";
     case "settings":
       return "Settings";
     case "rpc":
-      return "Node login";
+      return "Node";
+    case "home":
+      return "Overview";
     default:
-      return "Wallet";
+      return "Canary";
   }
 }
 
-function Nav({ label, hint, onClick }: { label: string; hint: string; onClick: () => void }) {
+function backTarget(screen: Screen): Screen | null {
+  switch (screen) {
+    case "receive":
+    case "send":
+    case "activity":
+    case "mining":
+    case "network":
+    case "security":
+    case "settings":
+    case "book":
+      return "home";
+    case "review":
+      return "send";
+    case "detail":
+      return "activity";
+    case "backup":
+      return "security";
+    case "verify":
+      return "seed";
+    case "setup":
+      return "explain";
+    default:
+      return null;
+  }
+}
+
+function Pill({ title, hint, onClick }: { title: string; hint?: string; onClick: () => void }) {
   return (
-    <button className="nav-row" type="button" onClick={onClick}>
-      <span>{label}</span>
-      <span className="muted text-sm">{hint}</span>
+    <button className="pill-row" type="button" onClick={onClick}>
+      <span>
+        <span className="pill-title">{title}</span>
+        {hint && <span className="pill-hint">{hint}</span>}
+      </span>
+      <span className="pill-chevron" aria-hidden="true">
+        ›
+      </span>
     </button>
+  );
+}
+
+function Menu({
+  label,
+  value,
+  options,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  options: { value: string; label: string }[];
+  onChange: (value: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const listId = useId();
+  useEffect(() => {
+    if (!open) return;
+    const onPointer = (event: PointerEvent) => {
+      if (!root.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      setOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointer);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("pointerdown", onPointer);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [open]);
+  const current = options.find((item) => item.value === value)?.label ?? value;
+  return (
+    <div className={open ? "menu open" : "menu"} ref={root}>
+      <span className="menu-label" id={listId}>
+        {label}
+      </span>
+      <button
+        type="button"
+        className="menu-trigger"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-labelledby={listId}
+        onClick={() => setOpen((next) => !next)}
+      >
+        <span>{current}</span>
+        <span aria-hidden="true">{open ? "▴" : "▾"}</span>
+      </button>
+      {open && (
+        <ul className="menu-pop" role="listbox" aria-labelledby={listId}>
+          {options.map((option) => (
+            <li key={`${label}-${option.value}`}>
+              <button
+                type="button"
+                role="option"
+                aria-selected={option.value === value}
+                onClick={() => {
+                  onChange(option.value);
+                  setOpen(false);
+                }}
+              >
+                {option.label}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function polar(deg: number, radius: number): [number, number] {
+  const rad = (deg * Math.PI) / 180;
+  return [100 + radius * Math.cos(rad), 100 + radius * Math.sin(rad)];
+}
+
+function arc(start: number, end: number, radius: number): string {
+  const [x1, y1] = polar(start, radius);
+  const [x2, y2] = polar(end, radius);
+  return `M ${x1.toFixed(2)} ${y1.toFixed(2)} A ${radius} ${radius} 0 0 1 ${x2.toFixed(2)} ${y2.toFixed(2)}`;
+}
+
+function ladderName(status: string): "Green" | "Amber" | "Red" {
+  const value = ladder(status);
+  if (value === "red") return "Red";
+  if (value === "amber") return "Amber";
+  return "Green";
+}
+
+function Dial({ status, size = "md" }: { status: string; size?: "md" | "lg" }) {
+  const zone = ladder(status);
+  const needle = zone === "green" ? 212 : zone === "amber" ? 270 : 328;
+  const [x2, y2] = polar(needle, 58);
+  const [x1, y1] = polar(needle, 16);
+  return (
+    <div className={size === "lg" ? "dial dial-lg" : "dial"} role="img" aria-label={`Canary status ${ladderName(status)}`}>
+      <svg viewBox="0 0 200 118">
+        <path className="zone zone-green" d={arc(188, 236, 78)} />
+        <path className="zone zone-amber" d={arc(244, 296, 78)} />
+        <path className="zone zone-red" d={arc(304, 352, 78)} />
+        <line className="needle" x1={x1} y1={y1} x2={x2} y2={y2} />
+        <circle className="hub" cx="100" cy="100" r="6" />
+      </svg>
+      <div className="dial-label">
+        <strong>{ladderName(status)}</strong>
+        <span>ladder</span>
+      </div>
+    </div>
   );
 }

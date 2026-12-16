@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-read-rpc-cookie"
+description = "Lets the window read the local node cookie from the app data directory."
+commands.allow = ["read_rpc_cookie"]

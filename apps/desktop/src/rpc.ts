@@ -6,7 +6,7 @@ export function hasRpcSecret(): boolean {
   return sessionStorage.getItem(SECRET_KEY) !== null;
 }
 
-/** `user:password`. The cookie user is `__cookie__`. */
+/** `user:password` for this tab. The desktop shell fills this from rpc.cookie. Never render or log it. */
 export function setRpcSecret(user: string, password: string) {
   sessionStorage.setItem(SECRET_KEY, `${user}:${password}`);
 }
