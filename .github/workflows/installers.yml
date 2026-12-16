@@ -1,22 +1,16 @@
 name: installers
 
-# workflow_dispatch is the normal trigger. The integration token that can
-# push this private repo cannot send workflow_dispatch (Actions returns 403),
-# so this one file also runs when it itself is pushed to main. Other pushes
-# do not start it, and the test workflow stays manual.
+# Manual only. Pushing this file does not start a run.
+# The Apple silicon job uses macos-15. macos-14 is no longer a hosted runner.
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/installers.yml
 
 permissions:
   contents: read
 
 jobs:
   macos-arm64:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.1
