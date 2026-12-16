@@ -88,7 +88,9 @@ impl Store {
             drop(raw_guard);
             let block = Block::decode(&raw).map_err(|_| StoreError::Message("bad block".into()))?;
             let now = block.header.time;
-            chain.consider_stored(block, now)?;
+            chain
+                .consider_stored(block, now)
+                .map_err(|err| StoreError::Message(format!("height {height}: {err}")))?;
             height += 1;
         }
         Ok(chain)
@@ -130,7 +132,91 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use canary_consensus::{split_subsidy, subsidy, Script};
+    use canary_consensus::{
+        sighash, split_subsidy, subsidy, Block, OutPoint, Script, Tx, TxIn, TxOut, UtxoEntry,
+        Witness,
+    };
+    use canary_crypto::{keygen, mnemonic_from_phrase, sign, subseed};
+    use canary_primitives::SchemeId;
+
+    const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+
+    fn reload(params: &NetworkParams, live: &Chain, label: &str) -> Chain {
+        let dir = std::env::temp_dir().join(format!(
+            "canary-reload-{}-{}-{}",
+            label,
+            std::process::id(),
+            live.height()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chain.redb");
+        let store = Store::open(&path).unwrap();
+        store.write_canon(live).unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let loaded = store.load(params.clone()).unwrap_or_else(|err| {
+            panic!("{label} reload failed at height {}: {err}", live.height())
+        });
+        assert_eq!(loaded.height(), live.height(), "{label} height");
+        assert_eq!(loaded.tip(), live.tip(), "{label} tip");
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let again = store.load(params.clone()).unwrap();
+        assert_eq!(again.tip(), live.tip(), "{label} second restart");
+        let _ = std::fs::remove_dir_all(&dir);
+        loaded
+    }
+
+    fn key_at(index: u32) -> canary_crypto::Keypair {
+        let parsed = mnemonic_from_phrase(PHRASE).unwrap();
+        let master = parsed.to_seed("");
+        let seed = subseed(&master, SchemeId::Falcon512, index);
+        keygen(SchemeId::Falcon512, &seed).unwrap()
+    }
+
+    fn script_of(key: &canary_crypto::Keypair, backup: &canary_crypto::Keypair) -> Script {
+        Script::PayToKey {
+            scheme: key.scheme,
+            pk_hash: canary_crypto::pk_hash(key.scheme, &key.public),
+            backup_hash: canary_crypto::backup_hash(&backup.public),
+        }
+    }
+
+    fn connect(chain: &mut Chain, block: Block) {
+        let now = block.header.time;
+        chain
+            .consider(block, now)
+            .unwrap_or_else(|err| panic!("connect at {}: {err}", chain.height()));
+    }
+
+    fn pay(
+        chain: &Chain,
+        from: &canary_crypto::Keypair,
+        prev: OutPoint,
+        entry: &UtxoEntry,
+        outputs: Vec<TxOut>,
+    ) -> Tx {
+        let mut tx = Tx {
+            version: 1,
+            inputs: vec![TxIn {
+                prev,
+                sequence: 0,
+                witness: Witness::Empty,
+            }],
+            outputs,
+            lock_time: 0,
+            extra: 0,
+        };
+        let msg = sighash(&chain.genesis(), &tx, 0, entry.value, &entry.script);
+        let sig = sign(from.scheme, &from.secret, &msg.0).unwrap();
+        tx.inputs[0].witness = Witness::Standard {
+            scheme: from.scheme,
+            public: from.public.clone(),
+            signature: sig,
+        };
+        tx
+    }
 
     #[test]
     fn a_rewritten_output_is_refused_on_load() {
@@ -158,14 +244,21 @@ mod tests {
         {
             let mut blocks = write.open_table(BLOCKS).unwrap();
             let hash = live.canon_hashes()[1];
-            let raw = blocks.get(hash.0.as_slice()).unwrap().unwrap().value().to_vec();
+            let raw = blocks
+                .get(hash.0.as_slice())
+                .unwrap()
+                .unwrap()
+                .value()
+                .to_vec();
             let mut decoded = Block::decode(&raw).unwrap();
             let (winner, _, _) = split_subsidy(subsidy(1));
             assert_eq!(decoded.txs[0].outputs[0].value, winner);
             decoded.txs[0].outputs[0].value = winner.saturating_add(1);
             let encoded = decoded.encode();
             drop(blocks.get(hash.0.as_slice()).unwrap());
-            blocks.insert(hash.0.as_slice(), encoded.as_slice()).unwrap();
+            blocks
+                .insert(hash.0.as_slice(), encoded.as_slice())
+                .unwrap();
         }
         write.commit().unwrap();
         drop(db);
@@ -174,5 +267,122 @@ mod tests {
         let loaded = store.load(params);
         assert!(loaded.is_err(), "edited output must not load");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_chain_with_a_spend_and_later_blocks_reloads() {
+        let alice_key = key_at(1);
+        let alice_backup = key_at(2);
+        let bob_key = key_at(3);
+        let bob_backup = key_at(4);
+        let alice = script_of(&alice_key, &alice_backup);
+        let bob = script_of(&bob_key, &bob_backup);
+        let params = NetworkParams::devnet();
+        let mut chain = Chain::open(params.clone());
+        let mined = {
+            let time = chain.tip_time() + params.target_spacing_ms;
+            chain.mine(alice.clone(), 1, time, vec![], 48).unwrap()
+        };
+        connect(&mut chain, mined);
+        let notes = chain.unspent(&alice);
+        let (prev, entry) = notes[0].clone();
+        let sent = entry.value / 2;
+        let tx = pay(
+            &chain,
+            &alice_key,
+            prev,
+            &entry,
+            vec![
+                TxOut {
+                    value: sent,
+                    script: bob.clone(),
+                },
+                TxOut {
+                    value: entry.value - sent - 10_000,
+                    script: alice.clone(),
+                },
+            ],
+        );
+        let spending = {
+            let time = chain.tip_time() + params.target_spacing_ms;
+            chain.mine(bob.clone(), 2, time, vec![tx], 48).unwrap()
+        };
+        connect(&mut chain, spending);
+        for extra in 3..25 {
+            let time = chain.tip_time() + params.target_spacing_ms;
+            let block = chain.mine(alice.clone(), extra, time, vec![], 48).unwrap();
+            connect(&mut chain, block);
+        }
+        let loaded = reload(&params, &chain, "spend");
+        assert_eq!(loaded.balance(&bob), chain.balance(&bob));
+        assert_eq!(loaded.balance(&alice), chain.balance(&alice));
+        assert!(loaded.balance(&bob) > 0);
+
+        let change = loaded.unspent(&alice);
+        let (prev, entry) = change
+            .iter()
+            .find(|(_, e)| !e.coinbase)
+            .expect("change")
+            .clone();
+        let again = entry.value / 2;
+        let second = pay(
+            &loaded,
+            &alice_key,
+            prev,
+            &entry,
+            vec![
+                TxOut {
+                    value: again,
+                    script: bob.clone(),
+                },
+                TxOut {
+                    value: entry.value - again - 10_000,
+                    script: alice.clone(),
+                },
+            ],
+        );
+        let mut chain = loaded;
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain
+            .mine(alice.clone(), 40, time, vec![second], 48)
+            .unwrap();
+        connect(&mut chain, block);
+        let loaded = reload(&params, &chain, "change-spent");
+        assert_eq!(loaded.balance(&bob), chain.balance(&bob));
+    }
+
+    #[test]
+    fn a_reorg_after_repeated_coinbase_txids_reloads() {
+        let params = NetworkParams::devnet();
+        let payout = Script::PayToKey {
+            scheme: SchemeId::Falcon512,
+            pk_hash: canary_primitives::Hash::zero(),
+            backup_hash: canary_primitives::Hash::zero(),
+        };
+        let mut chain = Chain::open(params.clone());
+        for _ in 0..4 {
+            let time = chain.tip_time() + params.target_spacing_ms;
+            let block = chain.mine(payout.clone(), 0, time, vec![], 48).unwrap();
+            connect(&mut chain, block);
+        }
+        let parent = chain.canon_hashes()[chain.height() as usize - 1];
+        let old_tip = chain.tip();
+        let mut switched = false;
+        for extra in 7..80 {
+            let time = chain.tip_time() + params.target_spacing_ms;
+            let rival = chain
+                .mine_on(&parent, payout.clone(), extra, time, vec![], 64)
+                .unwrap();
+            let now = rival.header.time;
+            let apply = chain.consider(rival, now).unwrap();
+            if apply.result == canary_consensus::ApplyResult::Reorg {
+                switched = true;
+                break;
+            }
+        }
+        assert!(switched, "rival never beat {old_tip}");
+        assert_ne!(chain.tip(), old_tip);
+        assert_eq!(chain.height(), 4);
+        reload(&params, &chain, "reorg");
     }
 }

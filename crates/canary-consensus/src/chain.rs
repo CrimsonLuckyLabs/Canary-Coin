@@ -29,6 +29,10 @@ pub struct UtxoEntry {
 struct Undo {
     spent: Vec<(OutPoint, UtxoEntry)>,
     inserted: Vec<OutPoint>,
+    /// Entries overwritten by `inserted`. A coinbase can repeat a txid, and the
+    /// map keeps only the new entry. Disconnect has to put the previous one back,
+    /// or a reorg seals a root that replay will reject.
+    replaced: Vec<(OutPoint, UtxoEntry)>,
     canary_before: CanaryState,
 }
 
@@ -497,6 +501,9 @@ impl Chain {
         for op in &undo.inserted {
             self.remove_utxo(op);
         }
+        for (op, entry) in undo.replaced {
+            self.insert_utxo(op, entry);
+        }
         for (op, entry) in undo.spent {
             self.insert_utxo(op, entry);
         }
@@ -526,6 +533,16 @@ impl Chain {
             &self.params,
             delta.tripped,
         );
+        let spent_set: HashSet<OutPoint> = delta.spent.iter().map(|(op, _)| op.clone()).collect();
+        let mut replaced = Vec::new();
+        for (op, _) in &delta.inserted {
+            if spent_set.contains(op) {
+                continue;
+            }
+            if let Some(prev) = self.utxo.get(op).cloned() {
+                replaced.push((op.clone(), prev));
+            }
+        }
         for (op, _) in &delta.spent {
             self.remove_utxo(op);
         }
@@ -540,6 +557,7 @@ impl Chain {
             Undo {
                 spent: delta.spent,
                 inserted: delta.inserted.into_iter().map(|(op, _)| op).collect(),
+                replaced,
                 canary_before,
             },
         );
@@ -798,6 +816,9 @@ impl Chain {
             };
             for op in &undo.inserted {
                 utxo.remove(op);
+            }
+            for (op, entry) in &undo.replaced {
+                utxo.insert(op.clone(), entry.clone());
             }
             for (op, entry) in &undo.spent {
                 utxo.insert(op.clone(), entry.clone());
