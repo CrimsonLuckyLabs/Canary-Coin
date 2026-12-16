@@ -39,14 +39,14 @@ Desktop installers are unsigned. Buy and install an Apple Developer ID certifica
 `seeds.example` is the file format: comments, multiaddrs, `host:port`, and `dns:host`. A running seed is:
 
 ```bash
-canary node --network testnet --datadir /var/lib/canary --listen-public --seed-file /etc/canary/seeds.txt
+canary node --network mainnet --datadir /var/lib/canary --listen-public --seed-file /etc/canary/seeds.txt
 ```
 
-RPC stays on 127.0.0.1. `Dockerfile` builds that process. It has not been deployed. Before a public testnet, run at least two seeds on networks you control, publish their multiaddrs, and put a DNS name in the seed file only after that name resolves to those machines. An empty seed list means a node talks only to peers you dial by hand.
+RPC stays on 127.0.0.1:18621. Peers listen on 18620. `Dockerfile` builds that process and has not been deployed. The process refuses to start while `MAINNET_HEADLINE` contains PLACEHOLDER or `MAINNET_HONEYPOT_PUBLIC` is empty. The libp2p key is `datadir/p2p.key`, so the peer id survives a restart. An empty seed list means a node talks only to peers you dial by hand.
 
-## Testnet period
+## Before a public chain
 
-Run testnet, not mainnet, until several machines have mined and the block interval is actually near 2 minutes. The launch lottery (1 in 2,791 at dimension 16) was measured on one 4-core Linux release build with the default three miner threads: 23.26 successful tickets per second. One such machine expects about 120 seconds. Difficulty is ASERT with an 8-hour half-life, anchored at the first block. One fast block does not multiply the next target by 4. Other CPUs will differ. Keep the testnet up long enough to see the interval, with real wall-clock timestamps, and to fill the first checkpoints into `NetworkParams::checkpoints` from hashes you have actually seen.
+The configured network is mainnet. The node still refuses to start, so nothing is launched. When it can start, several machines need to mine before the block interval is treated as near 2 minutes. The launch lottery (1 in 2,791 at dimension 16) was measured on one 4-core Linux release build with the default three miner threads: 23.26 successful tickets per second. One such machine expects about 120 seconds. Difficulty is ASERT with an 8-hour half-life, anchored at the first block. One fast block does not multiply the next target by 4. Other CPUs will differ. Keep the testnet up long enough to see the interval, with real wall-clock timestamps, and to fill the first checkpoints into `NetworkParams::checkpoints` from hashes you have actually seen.
 
 Devnet (`dcanary1…`, ports 18420/18421, 8-second header grid) is for local tests. Testnet is `tcanary1…`, ports 18520/18521. Mainnet is `canary1…`, ports 18620/18621.
 

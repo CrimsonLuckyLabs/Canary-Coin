@@ -1,7 +1,9 @@
-# Headless Canary node for a seed. This file is not deployed by the repository.
-# The entrypoint is testnet only. RPC stays on 127.0.0.1 inside the container.
+# Headless Canary node for a mainnet seed. This file is not deployed.
+# The entrypoint is mainnet. RPC stays on 127.0.0.1:18621 inside the container.
+# The process listens for peers on 0.0.0.0:18620. It still refuses to start
+# while the headline contains PLACEHOLDER or the honeypot keys are empty.
 # Build: docker build -t canaryd .
-# Run:   docker run --rm -p 18520:18520 -v canary-data:/data canaryd
+# Run:   docker run --rm -p 18620:18620 -v canary-data:/data canaryd
 FROM rust:1.85-bookworm AS build
 WORKDIR /src
 COPY . .
@@ -14,5 +16,5 @@ COPY --from=build /src/target/release/canary /usr/local/bin/canary
 COPY deploy/seed-entrypoint.sh /usr/local/bin/seed-entrypoint
 RUN chmod +x /usr/local/bin/seed-entrypoint
 WORKDIR /data
-EXPOSE 18520
+EXPOSE 18620
 ENTRYPOINT ["/usr/local/bin/seed-entrypoint"]

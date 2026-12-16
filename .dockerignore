@@ -1,6 +1,7 @@
 target
 **/target
 **/*.keys
+**/p2p.key
 .git
 apps/desktop/node_modules
 apps/desktop/dist

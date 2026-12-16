@@ -19,6 +19,7 @@ use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
 use libp2p::{noise, ping, tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -97,12 +98,57 @@ pub struct Net {
     pub banned: Arc<AtomicU64>,
 }
 
+/// Load the libp2p key at `path`, or create it on the first start.
+/// A later start reads the same file, so the peer id does not change.
+/// A file that is not a key is left in place and returned as an error.
+pub fn load_or_create_keypair(path: &Path) -> Result<libp2p::identity::Keypair, String> {
+    if path.exists() {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("p2p identity {}: {e}", path.display()))?;
+        return libp2p::identity::Keypair::from_protobuf_encoding(&bytes).map_err(|e| {
+            format!(
+                "p2p identity {} is not a key ({e}). It was not replaced.",
+                path.display()
+            )
+        });
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("p2p identity dir {}: {e}", parent.display()))?;
+    }
+    let keypair = libp2p::identity::Keypair::generate_ed25519();
+    let bytes = keypair
+        .to_protobuf_encoding()
+        .map_err(|e| format!("p2p identity encode: {e}"))?;
+    write_identity(path, &bytes)?;
+    Ok(keypair)
+}
+
+fn write_identity(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("p2p identity {}: {e}", path.display()))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("p2p identity {}: {e}", path.display()))?;
+    Ok(())
+}
+
 pub fn spawn(
     hooks: Hooks,
     peers: Arc<Mutex<Vec<String>>>,
     banned: Arc<AtomicU64>,
     listen_on: &str,
+    identity_path: &Path,
 ) -> Result<Net, String> {
+    let keypair = load_or_create_keypair(identity_path)?;
     let listen_on = listen_on.to_string();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -127,6 +173,7 @@ pub fn spawn(
             banned_thread,
             ready_tx,
             &listen_on,
+            keypair,
         )) {
             let _ = ready_err.send(Err(err));
         }
@@ -183,6 +230,7 @@ async fn run(
     banned_count: Arc<AtomicU64>,
     ready: std::sync::mpsc::Sender<Result<String, String>>,
     listen_on: &str,
+    keypair: libp2p::identity::Keypair,
 ) -> Result<(), String> {
     let codec = request_response::cbor::codec::Codec::<Req, Resp>::default()
         .set_request_size_maximum(4 * 1024 * 1024)
@@ -207,7 +255,7 @@ async fn run(
     gossip.subscribe(&blocks_topic).map_err(|e| e.to_string())?;
     gossip.subscribe(&txs_topic).map_err(|e| e.to_string())?;
 
-    let mut swarm = SwarmBuilder::with_new_identity()
+    let mut swarm = SwarmBuilder::with_existing_identity(keypair)
         .with_tokio()
         .with_tcp(
             tcp::Config::default(),
@@ -511,5 +559,34 @@ fn push_all(swarm: &mut libp2p::Swarm<NetBehaviour>, block: bool, body: Vec<u8>)
             }
         };
         swarm.behaviour_mut().proto.send_request(&peer, req);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_or_create_keypair;
+
+    #[test]
+    fn peer_id_is_stable_across_loads() {
+        let dir = std::env::temp_dir().join(format!("canary-p2p-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p2p.key");
+        let first = load_or_create_keypair(&path).unwrap();
+        let second = load_or_create_keypair(&path).unwrap();
+        assert_eq!(first.public().to_peer_id(), second.public().to_peer_id());
+        let other = load_or_create_keypair(&dir.join("other.key")).unwrap();
+        assert_ne!(first.public().to_peer_id(), other.public().to_peer_id());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        std::fs::write(&path, b"not-a-key").unwrap();
+        let broken = load_or_create_keypair(&path);
+        assert!(broken.is_err(), "a bad identity file must not be replaced");
+        assert_eq!(std::fs::read(&path).unwrap(), b"not-a-key");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

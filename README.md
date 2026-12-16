@@ -27,10 +27,10 @@ The test starts three nodes, mines a coinbase, pays `1 CANARY` from one wallet t
 ## Run one node and the wallet UI
 
 ```bash
-cargo run -p canary-cli -- node --datadir .canary --rpc-port 18421
+cargo run -p canary-cli -- node --network devnet --datadir .canary --rpc-port 18421
 ```
 
-RPC is `http://127.0.0.1:18421` on devnet and binds to localhost only. The node writes `datadir/rpc.cookie`. Send HTTP Basic auth as user `__cookie__` with that secret, or user `canary` with `--rpc-password`. Do not publish the port.
+`canary node` with no `--network` selects mainnet. That start is refused while `MAINNET_HEADLINE` contains PLACEHOLDER or `MAINNET_HONEYPOT_PUBLIC` is empty. Devnet is the command above. RPC binds to localhost only. The node writes `datadir/rpc.cookie`. Send HTTP Basic auth as user `__cookie__` with that secret, or user `canary` with `--rpc-password`. Do not publish the port.
 
 ```bash
 canary node --network testnet --datadir .canary-testnet --listen-public --seed-file seeds.txt
@@ -49,7 +49,7 @@ npm run dev
 
 Open `http://127.0.0.1:1420`. Create a wallet, write down the 24 words, then mine and send. The UI reads the live node. It does not ship demo balances. Creation shows the entropy, Argon2id, and key-derivation stages as each one finishes. The first address also derives the SLH-DSA backup key. Debug builds compile that library optimized, so the wait is the algorithm, not an unoptimized interpreter loop. The node remembers the address after that. Lock wipes the seed from memory. It locks itself after 10 minutes without a wallet action. An optional BIP39 passphrase is not stored in the wallet file.
 
-The Tauri shell (`apps/desktop/src-tauri`) starts the same devnet node in-process. `.github/workflows/ci.yml` is a GitHub Actions workflow for an unsigned Apple silicon `.dmg`, an unsigned Intel `.dmg`, and an unsigned Windows NSIS installer. This repository is a private Origin draft, so that workflow does not run on push. See [docs/SIGNING.md](docs/SIGNING.md).
+The Tauri shell (`apps/desktop/src-tauri`) starts a mainnet node in-process on `127.0.0.1:18621`. That start is refused until the headline and honeypot public keys are pinned. The page reads that port. `.github/workflows/ci.yml` is a GitHub Actions workflow for an unsigned Apple silicon `.dmg`, an unsigned Intel `.dmg`, and an unsigned Windows NSIS installer. This repository is a private Origin draft, so that workflow does not run on push. See [docs/SIGNING.md](docs/SIGNING.md).
 
 ## Tests
 

@@ -509,7 +509,7 @@ export default function App() {
       {screen === "offline" && (
         <section className="panel stack">
           <p>The wallet talks only to a Canary node on this computer.</p>
-          <p className="muted">Start one with <code>canary node</code>. RPC stays on 127.0.0.1.</p>
+          <p className="muted">This app starts a mainnet node on 127.0.0.1:18621. Mainnet stays stopped while the genesis headline contains PLACEHOLDER or the honeypot public keys are empty.</p>
         </section>
       )}
 
@@ -656,7 +656,7 @@ export default function App() {
       {screen === "home" && (
         <section className="stack">
           <div className="panel">
-            <p className="muted">{info?.network ?? "devnet"} · height {info?.blocks ?? 0}</p>
+            <p className="muted">{info?.network ?? "mainnet"} · height {info?.blocks ?? 0}</p>
             <p className="balance">{balance ? show(balance.amount, balance.feathers) : "…"}</p>
           </div>
           <div className="grid grid-cols-2 gap-3">
@@ -842,7 +842,7 @@ export default function App() {
           <div className="panel stack">
             <p className="capitalize">{status}</p>
             <p>{gaugeCopy(status, canary?.max_solved_dimension ?? 0, canary?.active_scheme ?? "falcon-512", canary?.migration_deadline ?? null, canary?.honeypot_tripped ?? false)}</p>
-            <p className="muted">Each block’s bounty is a honeypot for the active scheme. The public key is a real key. Whoever holds the secret can spend it and turn that scheme red. On devnet and testnet that secret is a published test seed. The mempool then refuses further spends of the tripped scheme.</p>
+            <p className="muted">Each block’s bounty is a honeypot for the active scheme. The public key is a real key. Whoever holds the secret can spend it and turn that scheme red. On mainnet that holder is the owner of the honeypot file. On devnet and testnet the secret is a published test seed. The mempool then refuses further spends of the tripped scheme.</p>
             {canary?.next_scheme && <p className="muted">Next key: {canary.next_scheme}.</p>}
           </div>
           {migrateStep === 0 && (

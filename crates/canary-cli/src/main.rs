@@ -34,8 +34,9 @@ enum Command {
     },
     /// Run one node. RPC stays on 127.0.0.1. Use --listen-public for a seed.
     Node {
-        /// devnet, testnet, or mainnet
-        #[arg(long, default_value = "devnet")]
+        /// devnet, testnet, or mainnet. Mainnet refuses to start until its headline
+        /// and honeypot public keys are pinned.
+        #[arg(long, default_value = "mainnet")]
         network: String,
         #[arg(long, default_value = ".canary")]
         datadir: PathBuf,

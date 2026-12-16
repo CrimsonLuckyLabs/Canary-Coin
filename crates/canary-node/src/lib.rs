@@ -174,6 +174,7 @@ impl Node {
             shared.peers.clone(),
             shared.banned.clone(),
             &listen_on,
+            &config.datadir.join("p2p.key"),
         )?;
         *shared.listen.lock().unwrap() = net.listen.clone();
         *shared.cmd.lock().unwrap() = Some(net.cmd.clone());
@@ -938,6 +939,41 @@ mod tests {
         let report = run_testnet_sample().unwrap();
         assert!(report.contains("testnet sample"), "{report}");
         eprintln!("{report}");
+    }
+
+    #[test]
+    fn peer_id_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("canary-peerid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = || NodeConfig {
+            datadir: dir.clone(),
+            rpc_port: 0,
+            params: NetworkParams::devnet(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+        };
+        let first = Node::start(config()).unwrap();
+        let first_id = peer_of(first.listen());
+        drop(first);
+        let second = Node::start(config()).unwrap();
+        let second_id = peer_of(second.listen());
+        assert_eq!(first_id, second_id);
+        assert!(dir.join("p2p.key").is_file());
+        drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn peer_of(listen: &str) -> String {
+        listen
+            .rsplit("/p2p/")
+            .next()
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| panic!("listen address has no peer id: {listen}"))
+            .to_string()
     }
 
     #[test]

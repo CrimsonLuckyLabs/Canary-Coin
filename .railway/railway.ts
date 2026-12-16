@@ -5,23 +5,25 @@ import { defineRailway, project, service, volume } from "railway/iac";
 //
 // Two services from this repo:
 //   canary-site  — apps/site/Dockerfile, public HTTP
-//   canary-seed  — the root Dockerfile, testnet libp2p on internal port 18520
+//   canary-seed  — the root Dockerfile, mainnet libp2p on internal port 18620
 //
-// The seed image entrypoint is `canary node --network testnet --listen-public`.
-// It does not start mainnet. Mainnet still refuses to launch while the headline
-// contains PLACEHOLDER and the honeypot public keys are empty.
+// The seed image entrypoint is `canary node --network mainnet --listen-public`.
+// RPC stays on 127.0.0.1:18621 and is not published. Mainnet still refuses to
+// start while MAINNET_HEADLINE contains PLACEHOLDER or MAINNET_HONEYPOT_PUBLIC
+// is empty. This file does not set either.
 //
 // Railway's public HTTP domain does not carry this node's TCP. libp2p here is
 // TCP + Noise + Yamux only; there is no websocket transport. After a later
-// deploy, expose the seed with one TCP proxy on application port 18520:
-//   railway tcp-proxy create --port 18520
-// Railway assigns the public host and port (they are not 18520). The process
-// advertises /ip4/0.0.0.0/tcp/18520, and its peer id is a new identity on every
-// start, so the dial address has to be written down from the proxy after boot.
+// deploy, expose the seed with one TCP proxy on application port 18620:
+//   railway tcp-proxy create --port 18620
+// Railway assigns the public host and port (they are not 18620). The process
+// advertises /ip4/0.0.0.0/tcp/18620. The peer id is the key in /data/p2p.key,
+// which stays across restarts. The dial address is the proxy host and port
+// plus that peer id, written down after boot.
 // One replica: a TCP proxy balances across replicas at random.
 
 export default defineRailway(() => {
-  const chain = volume("canary-testnet", {
+  const chain = volume("canary-mainnet", {
     sizeMB: 1024,
   });
 

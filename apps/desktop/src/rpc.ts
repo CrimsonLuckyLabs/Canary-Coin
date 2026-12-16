@@ -1,4 +1,4 @@
-export const RPC = "http://127.0.0.1:18421";
+export const RPC = "http://127.0.0.1:18621";
 
 const SECRET_KEY = "canary.rpc";
 
