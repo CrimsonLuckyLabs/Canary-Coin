@@ -596,8 +596,8 @@ export default function App() {
             ←
           </button>
         ) : (
-          <div className="mark" title="Canary" aria-hidden="true">
-            🐦
+          <div className="mark" title="Canary">
+            <Bird />
           </div>
         )}
         <div className="topbar-copy">
@@ -788,11 +788,11 @@ export default function App() {
       {screen === "home" && (
         <section className="stack">
           <div className="hero">
-            <p className="eyebrow">{info?.network ?? "mainnet"}</p>
+            <p className="eyebrow">Balance</p>
             <p className="balance">{balance ? show(balance.amount, balance.feathers) : "…"}</p>
             <Dial status={status} />
             <div className="hero-row">
-              <p className="hero-foot">Height {info?.blocks ?? 0}</p>
+              <p className="hero-foot">{info?.network ?? "mainnet"} · height {info?.blocks ?? 0}</p>
               <button className="fab" type="button" aria-label="Send" onClick={() => go("send")}>
                 <span aria-hidden="true">→</span>
               </button>
@@ -1210,6 +1210,20 @@ function backTarget(screen: Screen): Screen | null {
     default:
       return null;
   }
+}
+
+function Bird() {
+  return (
+    <svg className="bird" viewBox="0 0 64 64" aria-hidden="true">
+      <path fill="currentColor" d="M20 36 6 16h6l10 16L10 12h6l12 20z" />
+      <ellipse cx="34" cy="38" rx="12" ry="14" fill="currentColor" />
+      <circle cx="44" cy="22" r="8" fill="currentColor" />
+      <path fill="currentColor" d="M50 20 60 22 50 25.5z" />
+      <path fill="#111111" d="M26 36c7-9 16-8 18 2-8 6-16 4-18-2z" />
+      <circle cx="46" cy="20" r="1.5" fill="#111111" />
+      <path fill="currentColor" d="M30 51v7h-2l3 4 3-4h-2v-7zM38 51v7h-2l3 4 3-4h-2v-7z" />
+    </svg>
+  );
 }
 
 function Pill({ title, hint, onClick }: { title: string; hint?: string; onClick: () => void }) {
