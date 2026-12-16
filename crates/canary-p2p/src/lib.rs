@@ -14,6 +14,7 @@
 use canary_primitives::blake3_32;
 use futures::StreamExt;
 use libp2p::gossipsub::{self, IdentTopic, MessageAuthenticity};
+use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{self, ProtocolSupport};
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
 use libp2p::{noise, ping, tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder};
@@ -82,6 +83,8 @@ pub struct Hooks {
     pub headers_at: Arc<dyn Fn(u64, u16) -> Vec<Vec<u8>> + Send + Sync>,
     /// False means the header batch does not link. The peer is banned.
     pub check_headers: Arc<dyn Fn(&[Vec<u8>]) -> bool + Send + Sync>,
+    /// Dialable peer addresses learned from the network. The node stores them.
+    pub on_addrs: Arc<dyn Fn(&[String]) + Send + Sync>,
     pub stop: Arc<AtomicBool>,
 }
 
@@ -252,8 +255,10 @@ async fn run(
         .map_err(|e| e.to_string())?;
     let blocks_topic = IdentTopic::new("canary-blocks");
     let txs_topic = IdentTopic::new("canary-txs");
+    let peers_topic = IdentTopic::new("canary-peers");
     gossip.subscribe(&blocks_topic).map_err(|e| e.to_string())?;
     gossip.subscribe(&txs_topic).map_err(|e| e.to_string())?;
+    gossip.subscribe(&peers_topic).map_err(|e| e.to_string())?;
 
     let mut swarm = SwarmBuilder::with_existing_identity(keypair)
         .with_tokio()
@@ -284,23 +289,34 @@ async fn run(
         banned_count,
     };
     let mut announced = false;
+    let mut self_listen: Option<String> = None;
+    let mut known: Vec<String> = Vec::new();
+    let mut next_peers = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
         tokio::select! {
             event = swarm.select_next_some() => {
                 match event {
                     SwarmEvent::NewListenAddr { address, .. } => {
+                        let mut full = address;
+                        full.push(Protocol::P2p(*swarm.local_peer_id()));
+                        self_listen = Some(full.to_string());
                         if !announced {
-                            let mut full = address;
-                            full.push(libp2p::multiaddr::Protocol::P2p(*swarm.local_peer_id()));
                             let _ = ready.send(Ok(full.to_string()));
                             announced = true;
                         }
                     }
-                    SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                    SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
                         if book.banned.contains(&peer_id) || swarm.connected_peers().count() > MAX_PEERS {
                             let _ = swarm.disconnect_peer_id(peer_id);
                         } else {
                             remember(&peers, peer_id, true);
+                            if endpoint.is_dialer() {
+                                let mut addr = endpoint.get_remote_address().clone();
+                                if !addr.iter().any(|proto| matches!(proto, Protocol::P2p(_))) {
+                                    addr.push(Protocol::P2p(peer_id));
+                                }
+                                learn(&mut swarm, &hooks, &mut known, vec![addr.to_string()], false);
+                            }
                             swarm.behaviour_mut().proto.send_request(&peer_id, Req::Status);
                         }
                     }
@@ -331,7 +347,12 @@ async fn run(
                             book.punish(propagation_source, 20);
                             continue;
                         }
-                        on_gossip(&hooks, &mut swarm, &message.data);
+                        if message.topic == peers_topic.hash() {
+                            let addrs = parse_peer_announcement(&message.data);
+                            learn(&mut swarm, &hooks, &mut known, addrs, true);
+                        } else {
+                            on_gossip(&hooks, &mut swarm, &message.data);
+                        }
                     }
                     _ => {}
                 }
@@ -344,6 +365,7 @@ async fn run(
                             continue;
                         }
                         if let Ok(addr) = text.parse::<Multiaddr>() {
+                            learn(&mut swarm, &hooks, &mut known, vec![text], false);
                             let _ = swarm.dial(addr);
                         }
                     }
@@ -363,6 +385,11 @@ async fn run(
                         push_all(&mut swarm, false, body);
                     }
                 }
+            }
+            _ = tokio::time::sleep_until(next_peers) => {
+                next_peers = tokio::time::Instant::now() + Duration::from_secs(30);
+                publish_peers(&mut swarm, &peers_topic, self_listen.as_deref(), &known);
+                redial(&mut swarm, &known);
             }
             _ = tokio::time::sleep(Duration::from_millis(400)) => {
                 if hooks.stop.load(Ordering::Relaxed) {
@@ -417,6 +444,210 @@ fn on_gossip(hooks: &Hooks, swarm: &mut libp2p::Swarm<NetBehaviour>, data: &[u8]
             );
         }
     }
+}
+
+fn learn(
+    swarm: &mut libp2p::Swarm<NetBehaviour>,
+    hooks: &Hooks,
+    known: &mut Vec<String>,
+    addrs: Vec<String>,
+    dial: bool,
+) {
+    let local = *swarm.local_peer_id();
+    let mut fresh = Vec::new();
+    for addr in addrs {
+        let Some(addr) = acceptable_peer(&addr) else {
+            continue;
+        };
+        if peer_in_addr(&addr) == Some(local) {
+            continue;
+        }
+        if known.iter().any(|have| have == &addr) {
+            continue;
+        }
+        known.push(addr.clone());
+        fresh.push(addr);
+    }
+    if known.len() > 64 {
+        let drop_n = known.len() - 64;
+        known.drain(0..drop_n);
+    }
+    if !fresh.is_empty() {
+        (hooks.on_addrs)(&fresh);
+    }
+    if !dial {
+        return;
+    }
+    let room = MAX_PEERS.saturating_sub(swarm.connected_peers().count());
+    for addr in fresh.into_iter().take(room.min(2)) {
+        if let Ok(multi) = addr.parse::<Multiaddr>() {
+            let _ = swarm.dial(multi);
+        }
+    }
+}
+
+fn publish_peers(
+    swarm: &mut libp2p::Swarm<NetBehaviour>,
+    topic: &IdentTopic,
+    listen: Option<&str>,
+    known: &[String],
+) {
+    let mut addrs = Vec::new();
+    if let Some(listen) = listen {
+        addrs.extend(advertise_self(listen));
+    }
+    for addr in known.iter().take(8) {
+        if !addrs.contains(addr) {
+            addrs.push(addr.clone());
+        }
+    }
+    if addrs.is_empty() {
+        return;
+    }
+    let mut body = String::from("v1\n");
+    for addr in addrs.iter().take(8) {
+        body.push_str(addr);
+        body.push('\n');
+    }
+    let _ = swarm
+        .behaviour_mut()
+        .gossip
+        .publish(topic.clone(), body.into_bytes());
+}
+
+fn redial(swarm: &mut libp2p::Swarm<NetBehaviour>, known: &[String]) {
+    let connected: HashSet<PeerId> = swarm.connected_peers().copied().collect();
+    if connected.len() >= MAX_PEERS {
+        return;
+    }
+    let local = *swarm.local_peer_id();
+    let mut started = 0;
+    for addr in known {
+        if started == 2 || connected.len() + started >= MAX_PEERS {
+            break;
+        }
+        if peer_in_addr(addr) == Some(local) {
+            continue;
+        }
+        if let Some(id) = peer_in_addr(addr) {
+            if connected.contains(&id) {
+                continue;
+            }
+        }
+        if let Ok(multi) = addr.parse::<Multiaddr>() {
+            if swarm.dial(multi).is_ok() {
+                started += 1;
+            }
+        }
+    }
+}
+
+fn advertise_self(listen: &str) -> Vec<String> {
+    if listen.contains("/ip4/127.0.0.1") || listen.contains("/ip6/::1") {
+        return Vec::new();
+    }
+    let Ok(addr) = listen.parse::<Multiaddr>() else {
+        return Vec::new();
+    };
+    let port = addr.iter().find_map(|proto| match proto {
+        Protocol::Tcp(port) => Some(port),
+        _ => None,
+    });
+    let Some(port) = port else {
+        return Vec::new();
+    };
+    let Some(ip) = routable_ip() else {
+        return Vec::new();
+    };
+    let mut out = Multiaddr::empty();
+    match ip {
+        std::net::IpAddr::V4(ip) => out.push(Protocol::Ip4(ip)),
+        std::net::IpAddr::V6(ip) => out.push(Protocol::Ip6(ip)),
+    }
+    out.push(Protocol::Tcp(port));
+    if let Some(Protocol::P2p(id)) = addr.iter().find(|proto| matches!(proto, Protocol::P2p(_))) {
+        out.push(Protocol::P2p(id));
+    }
+    acceptable_peer(&out.to_string()).into_iter().collect()
+}
+
+fn routable_ip() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("1.1.1.1:80").ok()?;
+    match socket.local_addr().ok()?.ip() {
+        ip if ip.is_loopback() || ip.is_unspecified() => None,
+        ip => Some(ip),
+    }
+}
+
+/// Peer addresses from a `canary-peers` announcement. Loopback, the wallet
+/// RPC port, and the explorer port are dropped.
+pub fn parse_peer_announcement(data: &[u8]) -> Vec<String> {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return Vec::new();
+    };
+    let mut lines = text.lines();
+    if lines.next().map(str::trim) != Some("v1") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for line in lines {
+        if out.len() == 8 {
+            break;
+        }
+        if let Some(addr) = acceptable_peer(line) {
+            out.push(addr);
+        }
+    }
+    out
+}
+
+fn acceptable_peer(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() || text.contains("/tcp/18621") || text.contains("/tcp/18622") {
+        return None;
+    }
+    let addr: Multiaddr = text.parse().ok()?;
+    let mut saw_ip = false;
+    let mut saw_tcp = false;
+    let mut saw_peer = false;
+    for proto in addr.iter() {
+        match proto {
+            Protocol::Ip4(ip) => {
+                if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+                    return None;
+                }
+                saw_ip = true;
+            }
+            Protocol::Ip6(ip) => {
+                if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+                    return None;
+                }
+                saw_ip = true;
+            }
+            Protocol::Tcp(port) => {
+                if port == 18621 || port == 18622 || port == 0 {
+                    return None;
+                }
+                saw_tcp = true;
+            }
+            Protocol::P2p(_) => saw_peer = true,
+            _ => return None,
+        }
+    }
+    if saw_ip && saw_tcp && saw_peer {
+        Some(addr.to_string())
+    } else {
+        None
+    }
+}
+
+fn peer_in_addr(text: &str) -> Option<PeerId> {
+    let addr: Multiaddr = text.parse().ok()?;
+    addr.iter().find_map(|proto| match proto {
+        Protocol::P2p(id) => Some(id),
+        _ => None,
+    })
 }
 
 fn remember(peers: &Mutex<Vec<String>>, peer: PeerId, add: bool) {
@@ -583,6 +814,15 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+        let id = first.public().to_peer_id();
+        let good = format!("/ip4/10.0.0.8/tcp/18620/p2p/{id}");
+        let body = format!(
+            "v1\n/ip4/127.0.0.1/tcp/18620/p2p/{id}\n/ip4/10.0.0.8/tcp/18621/p2p/{id}\n/ip4/10.0.0.8/tcp/18622/p2p/{id}\n{good}\n"
+        );
+        let got = super::parse_peer_announcement(body.as_bytes());
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].contains("/ip4/10.0.0.8/tcp/18620"));
+        assert!(super::parse_peer_announcement(b"nope").is_empty());
         std::fs::write(&path, b"not-a-key").unwrap();
         let broken = load_or_create_keypair(&path);
         assert!(broken.is_err(), "a bad identity file must not be replaced");

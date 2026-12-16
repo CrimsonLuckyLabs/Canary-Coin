@@ -952,6 +952,47 @@ fn consensus_sources_have_no_floating_point_tokens() {
     }
 }
 
+#[test]
+fn coinbase_extra_commits_the_height_once_the_rule_starts() {
+    let mut loose = NetworkParams::devnet();
+    loose.coinbase_unique_from = 10_000;
+    let mut strict = loose.clone();
+    strict.coinbase_unique_from = 2;
+    let payout = Wallet::new(3).script();
+
+    let mut loose_chain = Chain::open(loose);
+    let first = mine_to(&loose_chain, payout.clone(), 1, vec![]);
+    apply(&mut loose_chain, first.clone());
+    let second = mine_to(&loose_chain, payout.clone(), 1, vec![]);
+    apply(&mut loose_chain, second.clone());
+    assert_eq!(first.txs[0].extra, 1);
+    assert_eq!(second.txs[0].extra, 1);
+    assert_eq!(first.txs[0].txid(), second.txs[0].txid());
+
+    let mut strict_chain = Chain::open(strict.clone());
+    apply(&mut strict_chain, first.clone());
+    let err = strict_chain
+        .consider(second.clone(), second.header.time)
+        .expect_err("old extra at the new height");
+    assert_eq!(err, Error::Coinbase);
+
+    let mut tagged = Chain::open(strict);
+    let earlier = mine_to(&tagged, payout.clone(), 1, vec![]);
+    apply(&mut tagged, earlier.clone());
+    let later = mine_to(&tagged, payout, 1, vec![]);
+    apply(&mut tagged, later.clone());
+    assert_eq!(earlier.txs[0].extra, 1);
+    assert_eq!(later.txs[0].extra >> 32, 2);
+    assert_ne!(earlier.txs[0].txid(), later.txs[0].txid());
+    assert!(coinbase_extra_ok(122, 121, 1));
+    assert!(!coinbase_extra_ok(122, 122, 1));
+    assert!(coinbase_extra_ok(
+        122,
+        122,
+        tag_coinbase_extra(122, 122, 1)
+    ));
+}
+
 fn strip_comments(src: &str) -> String {
     let mut out = String::new();
     let bytes = src.as_bytes();

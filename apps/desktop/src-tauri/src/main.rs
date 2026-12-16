@@ -1,6 +1,8 @@
 //! Desktop shell. Starts a mainnet node on 127.0.0.1:18621 and leaves it running.
-//! Peers come from `seeds.txt` in the app data directory. The Railway address
-//! is not compiled in. Devnet and testnet stay on the CLI.
+//! The wallet listens for peers and remembers addresses other nodes share.
+//! `seeds.txt` in the app data directory is still dialed. The Railway address
+//! is not compiled in. Devnet and testnet stay on the CLI. Wallet RPC stays
+//! on this computer.
 
 // A release Windows binary is a GUI program, so Explorer does not open a
 // console. Debug builds stay console apps, which is the usual Tauri setup.
@@ -33,7 +35,7 @@ fn start_mainnet(app: &tauri::AppHandle) -> Result<Node, String> {
         fast_kdf: false,
         rpc_password: None,
         seeds,
-        listen_public: false,
+        listen_public: true,
         threads: 0,
         eco: false,
     })

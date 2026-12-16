@@ -396,11 +396,11 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
             Ok(json!({"dial": resolved, "saved": saved}))
         }
         "getnetworkinfo" => {
-            let path = shared
+            let dir = shared
                 .wallet_path
                 .parent()
-                .unwrap_or(std::path::Path::new("."))
-                .join("seeds.txt");
+                .unwrap_or(std::path::Path::new("."));
+            let path = dir.join("seeds.txt");
             Ok(json!({
                 "network": shared.params.name,
                 "peers": shared.peers.lock().unwrap().len(),
@@ -409,6 +409,7 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
                 "height": shared.chain.lock().unwrap().height(),
                 "sync": "peer height is known; a percent is not computed",
                 "seeds": crate::read_seed_file(&path).unwrap_or_default(),
+                "remembered": crate::read_seed_file(&dir.join("peers.txt")).unwrap_or_default(),
             }))
         }
         _ => Err(format!("unknown method {method}")),

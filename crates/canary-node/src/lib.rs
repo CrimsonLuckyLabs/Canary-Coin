@@ -113,9 +113,13 @@ impl Node {
         }
         std::fs::create_dir_all(&config.datadir).map_err(|e| e.to_string())?;
         let store = Store::open(&config.datadir.join("chain.redb")).map_err(|e| e.to_string())?;
-        let chain = store
+        let loaded = store
             .load(config.params.clone())
             .map_err(|e| e.to_string())?;
+        if let Some(msg) = &loaded.stopped {
+            eprintln!("replay kept the blocks before the first rejected one: {msg}");
+        }
+        let chain = loaded.chain;
         let wallet_path = config.datadir.join("wallet.json");
         let wallet = if wallet_path.exists() {
             let mut wallet = Wallet::load(&wallet_path).map_err(|e| e.to_string())?;
@@ -164,24 +168,43 @@ impl Node {
             banned: Arc::new(AtomicU64::new(0)),
         });
         let p2p_port = shared.params.p2p_port;
-        let hooks = hooks(shared.clone());
+        let identity = config.datadir.join("p2p.key");
         let listen_on = if config.listen_public {
             format!("/ip4/0.0.0.0/tcp/{p2p_port}")
         } else {
             "/ip4/127.0.0.1/tcp/0".to_string()
         };
-        let net = spawn(
-            hooks,
+        let net = match spawn(
+            hooks(shared.clone()),
             shared.peers.clone(),
             shared.banned.clone(),
             &listen_on,
-            &config.datadir.join("p2p.key"),
-        )?;
+            &identity,
+        ) {
+            Ok(net) => net,
+            Err(err) if config.listen_public => spawn(
+                hooks(shared.clone()),
+                shared.peers.clone(),
+                shared.banned.clone(),
+                "/ip4/0.0.0.0/tcp/0",
+                &identity,
+            )
+            .map_err(|fallback| format!("{err}; {fallback}"))?,
+            Err(err) => return Err(err),
+        };
         *shared.listen.lock().unwrap() = net.listen.clone();
         *shared.cmd.lock().unwrap() = Some(net.cmd.clone());
         for seed in &config.seeds {
             if let Some(addr) = resolve_seed(seed, p2p_port) {
                 let _ = net.cmd.send(Cmd::Dial(addr));
+            }
+        }
+        let peers_path = config.datadir.join("peers.txt");
+        if let Ok(remembered) = read_seed_file(&peers_path) {
+            for peer in remembered {
+                if let Some(addr) = resolve_seed(&peer, p2p_port) {
+                    let _ = net.cmd.send(Cmd::Dial(addr));
+                }
             }
         }
         let rpc = rpc::serve(shared.clone(), config.rpc_port)?;
@@ -318,6 +341,17 @@ fn hooks(shared: Arc<Shared>) -> Hooks {
             out
         }),
         check_headers: Arc::new(move |items| headers_link(&check, items)),
+        on_addrs: {
+            let shared = shared.clone();
+            Arc::new(move |addrs| {
+                let path = shared
+                    .wallet_path
+                    .parent()
+                    .unwrap_or(std::path::Path::new("."))
+                    .join("peers.txt");
+                let _ = merge_peer_file(&path, addrs);
+            })
+        },
         stop: shared.stop.clone(),
     }
 }
@@ -447,7 +481,9 @@ impl Shared {
         let mut chain = self.chain.lock().unwrap();
         let apply = chain.consider(block, now).map_err(|e| e.to_string())?;
         if matches!(apply.result, ApplyResult::Extended | ApplyResult::Reorg) {
-            let _ = self.store.write_canon(&chain);
+            if let Err(err) = self.store.write_canon(&chain) {
+                eprintln!("chain save failed: {err}");
+            }
             let _ = self
                 .store
                 .prune_witnesses(&chain, chain.params().prune_witness_depth);
@@ -730,6 +766,40 @@ pub fn read_seed_file(path: &Path) -> Result<Vec<String>, String> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(err) => Err(err.to_string()),
     }
+}
+
+/// Remember dialable peers. The wallet RPC port and the explorer port are ignored.
+pub fn merge_peer_file(path: &Path, addrs: &[String]) -> Result<(), String> {
+    let mut known = read_seed_file(path).unwrap_or_default();
+    let mut changed = false;
+    for addr in addrs {
+        let addr = addr.trim();
+        if addr.is_empty() || known.iter().any(|have| have == addr) {
+            continue;
+        }
+        if addr.contains("/tcp/18621") || addr.contains("/tcp/18622") {
+            continue;
+        }
+        known.push(addr.to_string());
+        changed = true;
+    }
+    if !changed {
+        return Ok(());
+    }
+    if known.len() > 64 {
+        let drop_n = known.len() - 64;
+        known.drain(0..drop_n);
+    }
+    let mut body = String::from("# Peers learned from the network. One multiaddr per line.\n");
+    for addr in &known {
+        body.push_str(addr);
+        body.push('\n');
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, body).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Append `seed` to `path` when that peer is not already listed. Returns
@@ -1149,6 +1219,25 @@ mod tests {
         let missing = std::env::temp_dir().join(format!("canary-no-seeds-{}", std::process::id()));
         let _ = std::fs::remove_file(&missing);
         assert!(super::read_seed_file(&missing).unwrap().is_empty());
+    }
+
+    #[test]
+    fn remembered_peers_skip_wallet_and_explorer_ports() {
+        let path = std::env::temp_dir().join(format!("canary-peers-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        super::merge_peer_file(
+            &path,
+            &[
+                "/ip4/10.0.0.8/tcp/18620/p2p/12D3KooW".into(),
+                "/ip4/10.0.0.8/tcp/18621/p2p/12D3KooW".into(),
+                "/ip4/10.0.0.8/tcp/18622/p2p/12D3KooW".into(),
+                "/ip4/10.0.0.8/tcp/18620/p2p/12D3KooW".into(),
+            ],
+        )
+        .unwrap();
+        let lines = super::read_seed_file(&path).unwrap();
+        assert_eq!(lines, vec!["/ip4/10.0.0.8/tcp/18620/p2p/12D3KooW".to_string()]);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -55,6 +55,7 @@ type NetInfo = {
   sync: string;
   listen: string;
   seeds?: string[];
+  remembered?: string[];
 };
 type BookEntry = { label: string; address: string };
 type Screen =
@@ -974,7 +975,9 @@ export default function App() {
             <p>Banned this session: {net?.banned ?? 0}</p>
             <p className="muted">{net?.sync ?? "Peer height is known. A sync percent is not computed."}</p>
             {net?.listen && <p className="break muted">{net.listen}</p>}
+            <p className="muted">This wallet accepts other wallets on the network port and remembers peers they share. The wallet connection stays on this computer.</p>
             {net?.seeds && net.seeds.length > 0 && <p className="break">{net.seeds.join("\n")}</p>}
+            {net?.remembered && net.remembered.length > 0 && <p className="break muted">{net.remembered.join("\n")}</p>}
             <form
               className="stack"
               onSubmit={(event) => {

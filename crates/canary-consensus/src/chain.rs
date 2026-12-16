@@ -6,8 +6,8 @@
 
 use crate::error::Error;
 use crate::rules::{
-    advance_canary, block_work, required_work, split_subsidy, CanaryState, CanaryStatus,
-    NetworkParams,
+    advance_canary, block_work, coinbase_extra_ok, required_work, split_subsidy,
+    tag_coinbase_extra, CanaryState, CanaryStatus, NetworkParams,
 };
 use crate::types::{
     is_coinbase, merkle_root, sighash, sigop_count, utxo_commitment, witness_commitment, Block,
@@ -262,6 +262,7 @@ impl Chain {
         };
         let fee = delta.fee;
         let (winner, bounty, ladder) = split_subsidy(self.params.subsidy(height));
+        let extra = tag_coinbase_extra(self.params.coinbase_unique_from, height, extra);
         let coinbase = Tx {
             version: 1,
             inputs: vec![TxIn::coinbase()],
@@ -658,6 +659,9 @@ impl Chain {
         let paid = winner.checked_add(delta.fee).ok_or(Error::Coinbase)?;
         let cb = &block.txs[0];
         if cb.version != 1 || cb.outputs.len() != 3 {
+            return Err(Error::Coinbase);
+        }
+        if !coinbase_extra_ok(self.params.coinbase_unique_from, height, cb.extra) {
             return Err(Error::Coinbase);
         }
         if cb.outputs[0].value != paid

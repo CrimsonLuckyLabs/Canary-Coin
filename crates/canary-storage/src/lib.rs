@@ -52,6 +52,13 @@ pub struct Store {
     db: Database,
 }
 
+/// Chain restored from disk. `stopped` is set when a later block was left
+/// unapplied. The bytes stay in the database.
+pub struct LoadedChain {
+    pub chain: Chain,
+    pub stopped: Option<String>,
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         if let Some(parent) = path.parent() {
@@ -69,7 +76,7 @@ impl Store {
         Ok(Self { db })
     }
 
-    pub fn load(&self, params: NetworkParams) -> Result<Chain, StoreError> {
+    pub fn load(&self, params: NetworkParams) -> Result<LoadedChain, StoreError> {
         let mut chain = Chain::open(params);
         let read = self.db.begin_read()?;
         let heights = read.open_table(HEIGHTS)?;
@@ -86,14 +93,28 @@ impl Store {
             };
             let raw = raw_guard.value().to_vec();
             drop(raw_guard);
-            let block = Block::decode(&raw).map_err(|_| StoreError::Message("bad block".into()))?;
+            let block = match Block::decode(&raw) {
+                Ok(block) => block,
+                Err(_) => {
+                    return Ok(LoadedChain {
+                        chain,
+                        stopped: Some(format!("height {height}: bad block")),
+                    });
+                }
+            };
             let now = block.header.time;
-            chain
-                .consider_stored(block, now)
-                .map_err(|err| StoreError::Message(format!("height {height}: {err}")))?;
+            if let Err(err) = chain.consider_stored(block, now) {
+                return Ok(LoadedChain {
+                    chain,
+                    stopped: Some(format!("height {height}: {err}")),
+                });
+            }
             height += 1;
         }
-        Ok(chain)
+        Ok(LoadedChain {
+            chain,
+            stopped: None,
+        })
     }
 
     pub fn write_canon(&self, chain: &Chain) -> Result<(), StoreError> {
@@ -158,12 +179,19 @@ mod tests {
         let loaded = store.load(params.clone()).unwrap_or_else(|err| {
             panic!("{label} reload failed at height {}: {err}", live.height())
         });
+        assert!(
+            loaded.stopped.is_none(),
+            "{label} stopped early: {}",
+            loaded.stopped.unwrap_or_default()
+        );
+        let loaded = loaded.chain;
         assert_eq!(loaded.height(), live.height(), "{label} height");
         assert_eq!(loaded.tip(), live.tip(), "{label} tip");
         drop(store);
         let store = Store::open(&path).unwrap();
         let again = store.load(params.clone()).unwrap();
-        assert_eq!(again.tip(), live.tip(), "{label} second restart");
+        assert!(again.stopped.is_none(), "{label} second restart");
+        assert_eq!(again.chain.tip(), live.tip(), "{label} second restart");
         let _ = std::fs::remove_dir_all(&dir);
         loaded
     }
@@ -264,8 +292,65 @@ mod tests {
         drop(db);
 
         let store = Store::open(&path).unwrap();
-        let loaded = store.load(params);
-        assert!(loaded.is_err(), "edited output must not load");
+        let loaded = store.load(params).unwrap();
+        assert!(
+            loaded.stopped.is_some(),
+            "edited output must not be applied"
+        );
+        assert_eq!(loaded.chain.height(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rejected_later_block_keeps_the_prefix() {
+        let params = NetworkParams::devnet();
+        let payout = Script::PayToKey {
+            scheme: SchemeId::Falcon512,
+            pk_hash: canary_primitives::Hash::zero(),
+            backup_hash: canary_primitives::Hash::zero(),
+        };
+        let mut chain = Chain::open(params.clone());
+        for extra in 1..3 {
+            let time = chain.tip_time() + params.target_spacing_ms;
+            let block = chain.mine(payout.clone(), extra, time, vec![], 48).unwrap();
+            let now = block.header.time;
+            chain.consider(block, now).unwrap();
+        }
+        assert_eq!(chain.height(), 2);
+        let dir = std::env::temp_dir().join(format!("canary-prefix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chain.redb");
+        let store = Store::open(&path).unwrap();
+        store.write_canon(&chain).unwrap();
+        drop(store);
+        let db = Database::create(&path).unwrap();
+        let write = db.begin_write().unwrap();
+        {
+            let mut blocks = write.open_table(BLOCKS).unwrap();
+            let hash = chain.canon_hashes()[2];
+            let raw = blocks
+                .get(hash.0.as_slice())
+                .unwrap()
+                .unwrap()
+                .value()
+                .to_vec();
+            let mut decoded = Block::decode(&raw).unwrap();
+            decoded.txs[0].outputs[0].value = decoded.txs[0].outputs[0].value.saturating_add(1);
+            let encoded = decoded.encode();
+            drop(blocks.get(hash.0.as_slice()).unwrap());
+            blocks
+                .insert(hash.0.as_slice(), encoded.as_slice())
+                .unwrap();
+        }
+        write.commit().unwrap();
+        drop(db);
+        let store = Store::open(&path).unwrap();
+        let loaded = store.load(params).unwrap();
+        assert_eq!(loaded.chain.height(), 1);
+        assert!(loaded.chain.block(&chain.canon_hashes()[1]).is_some());
+        let stopped = loaded.stopped.expect("second block rejected");
+        assert!(stopped.contains("height 2"), "{stopped}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

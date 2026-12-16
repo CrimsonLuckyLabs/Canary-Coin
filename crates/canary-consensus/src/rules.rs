@@ -20,6 +20,25 @@ use canary_primitives::{Hash, SchemeId, FEATHERS_PER_CANARY};
 use num_bigint::BigUint;
 
 pub const HALVING_INTERVAL: u64 = 1_050_000;
+/// Mainnet blocks below this height keep their original coinbase extra.
+/// From this height on, the high 32 bits of `extra` are the block height, so
+/// a restarted counter cannot repeat an earlier coinbase id.
+pub const COINBASE_UNIQUE_FROM: u64 = 122;
+
+/// Grind mixed into a coinbase. Before [`COINBASE_UNIQUE_FROM`] the grind is
+/// stored as-is. At and after that height the high 32 bits are the height.
+pub fn tag_coinbase_extra(unique_from: u64, height: u64, grind: u64) -> u64 {
+    if height < unique_from {
+        grind
+    } else {
+        (height << 32) | (grind & 0xffff_ffff)
+    }
+}
+
+/// True when `extra` is allowed for a coinbase at `height`.
+pub fn coinbase_extra_ok(unique_from: u64, height: u64, extra: u64) -> bool {
+    height < unique_from || (extra >> 32) == height
+}
 /// 10 CANARY, in feathers.
 pub const INITIAL_SUBSIDY: u64 = 10 * FEATHERS_PER_CANARY;
 /// 0.3 CANARY, in feathers. Added at every height, not a floor under the main subsidy.
@@ -157,6 +176,9 @@ pub struct NetworkParams {
     pub target_spacing_ms: u64,
     pub max_block_bytes: u32,
     pub coinbase_maturity: u64,
+    /// First height whose coinbase `extra` must store that height in the high
+    /// 32 bits. Lower blocks keep the extra they were mined with.
+    pub coinbase_unique_from: u64,
     pub initial_dimension: u16,
     pub dim_min: u16,
     pub dim_max: u16,
@@ -286,6 +308,7 @@ impl NetworkParams {
             target_spacing_ms: 120_000,
             max_block_bytes: 4_000_000,
             coinbase_maturity: 100,
+            coinbase_unique_from: COINBASE_UNIQUE_FROM,
             initial_dimension: 8,
             dim_min: 8,
             dim_max: 8,
