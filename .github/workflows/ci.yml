@@ -1,8 +1,10 @@
 name: ci
 
+# Manual only. A push does not start this workflow.
+# This run is the node tests and the integer golden vectors.
+# The installer build is installers.yml, also manual.
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
 
 jobs:
   test:
@@ -15,8 +17,6 @@ jobs:
       - name: Test the node, wallet, and consensus
         run: cargo test --workspace --exclude canary-desktop -- --test-threads=2
 
-  # Configured so the integer proof-of-work vectors run on Linux, Apple silicon,
-  # and Windows. This job is not executed from the private draft branch.
   golden:
     name: golden vectors
     strategy:
@@ -29,64 +29,3 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.1
       - name: Integer lattice search
         run: cargo test -p canary-pow --lib -- --test-threads=1
-
-  macos-arm64:
-    runs-on: macos-14
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.1
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
-      - name: Install the UI
-        working-directory: apps/desktop
-        run: npm ci
-      - uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          projectPath: apps/desktop
-          args: --bundles dmg
-
-  macos-x64:
-    # macos-13 was retired on 2025-12-04. macos-15-intel is the hosted x86_64 image.
-    runs-on: macos-15-intel
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.1
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
-      - name: Install the UI
-        working-directory: apps/desktop
-        run: npm ci
-      - uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          projectPath: apps/desktop
-          args: --bundles dmg
-
-  windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.1
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
-      - name: Install the UI
-        working-directory: apps/desktop
-        run: npm ci
-      - uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          projectPath: apps/desktop
-          args: --bundles nsis
