@@ -103,6 +103,74 @@ fn pay(
 }
 
 #[test]
+fn address_activity_lists_a_mined_coinbase_and_a_send() {
+    let alice = Wallet::new(7);
+    let bob = Wallet::new(8);
+    let mut chain = Chain::open(NetworkParams::devnet());
+    let block = mine_to(&chain, alice.script(), 0, vec![]);
+    apply(&mut chain, block);
+    let alice_addr = party(&chain, &alice.script());
+    let bob_addr = party(&chain, &bob.script());
+    let mined = chain.follow_address(&alice_addr).unwrap().newest();
+    let (winner, _, _) = split_subsidy(subsidy(1));
+    assert_eq!(mined.balance.feathers, winner);
+    assert_eq!(mined.moves.len(), 1);
+    assert_eq!(mined.moves[0].kind, "mined");
+    assert!(!mined.moves[0].pending);
+    assert_eq!(mined.moves[0].height, Some(1));
+    assert_eq!(mined.moves[0].feathers, winner);
+    assert!(!mined.truncated);
+
+    let notes = chain.unspent(&alice.script());
+    let (prev, entry) = notes[0].clone();
+    let sent = entry.value / 2;
+    let tx = pay(
+        &chain,
+        &alice.falcon,
+        prev,
+        &entry,
+        vec![
+            TxOut {
+                value: sent,
+                script: bob.script(),
+            },
+            TxOut {
+                value: entry.value - sent,
+                script: alice.script(),
+            },
+        ],
+        false,
+    );
+    let block = mine_to(&chain, bob.script(), 1, vec![tx]);
+    apply(&mut chain, block);
+
+    let alice_now = chain.follow_address(&alice_addr).unwrap().newest();
+    let send = alice_now
+        .moves
+        .iter()
+        .find(|row| row.kind == "sent")
+        .expect("send");
+    assert_eq!(send.feathers, sent);
+    assert_eq!(send.counterparty.as_deref(), Some(bob_addr.as_str()));
+    assert_eq!(send.height, Some(2));
+    assert!(alice_now.moves.iter().any(|row| row.kind == "mined"));
+
+    let bob_now = chain.follow_address(&bob_addr).unwrap().newest();
+    let got = bob_now
+        .moves
+        .iter()
+        .find(|row| row.kind == "received")
+        .expect("receive");
+    assert_eq!(got.feathers, sent);
+    assert_eq!(got.counterparty.as_deref(), Some(alice_addr.as_str()));
+    assert!(bob_now.moves.iter().any(|row| row.kind == "mined"));
+}
+
+fn party(chain: &Chain, script: &Script) -> String {
+    script_address(chain.params().hrp, script).expect("address")
+}
+
+#[test]
 fn emission_matches_the_published_schedule() {
     assert_eq!(main_subsidy(0), INITIAL_SUBSIDY);
     assert_eq!(main_subsidy(HALVING_INTERVAL - 1), INITIAL_SUBSIDY);

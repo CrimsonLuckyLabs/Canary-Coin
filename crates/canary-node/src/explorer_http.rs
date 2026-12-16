@@ -2,14 +2,18 @@
 //! Wallet, mining, and admin methods are not served here.
 
 use crate::Shared;
-use canary_consensus::ExplorerView;
-use canary_primitives::format_canary;
+use canary_consensus::{AddressView, ExplorerView, Script, Tx};
+use canary_primitives::{format_canary, Hash};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Pending transactions shown on the page. The pool can hold more.
+const MEMPOOL_LIMIT: usize = 20;
 
 pub fn serve(shared: Arc<Shared>, addr: SocketAddr) -> Result<SocketAddr, String> {
     let listener = TcpListener::bind(addr).map_err(|e| e.to_string())?;
@@ -52,6 +56,7 @@ fn handle(shared: Arc<Shared>, mut stream: TcpStream) -> Result<(), String> {
         }
         "GET" if path == "/api/explorer" => (200, explorer_json(&shared)),
         "GET" if path == "/api/address" => address_json(&shared, query),
+        "GET" if path == "/api/mempool" => (200, mempool_json(&shared)),
         "GET" => (404, json!({"error": "Not found."}).to_string()),
         _ => (
             405,
@@ -83,21 +88,115 @@ fn address_json(shared: &Shared, query: &str) -> (u16, String) {
         return (400, json!({"error": "Missing address."}).to_string());
     };
     let chain = shared.chain.lock().unwrap();
-    match chain.lookup_address(&raw) {
-        Ok(row) => (
-            200,
-            json!({
-                "address": row.address,
-                "feathers": row.feathers,
-                "amount": format_canary(row.feathers),
-                "spendable_feathers": row.spendable,
-                "spendable": format_canary(row.spendable),
-                "outputs": row.outputs,
-            })
-            .to_string(),
-        ),
-        Err(err) => (400, json!({"error": err}).to_string()),
+    let mut follow = match chain.follow_address(&raw) {
+        Ok(follow) => follow,
+        Err(err) => return (400, json!({"error": err}).to_string()),
+    };
+    let pool = shared.mempool.lock().unwrap();
+    for tx in pending_txs(&chain, &pool) {
+        follow.observe(
+            &tx,
+            &|txid, vout| {
+                chain.script_of(txid, vout).or_else(|| {
+                    pool.get(txid).and_then(|parent| {
+                        parent
+                            .outputs
+                            .get(vout as usize)
+                            .map(|output| output.script.clone())
+                    })
+                })
+            },
+            None,
+            0,
+            true,
+        );
     }
+    let view = follow.newest();
+    (200, address_body(&view))
+}
+
+fn address_body(view: &AddressView) -> String {
+    let row = &view.balance;
+    json!({
+        "address": row.address,
+        "feathers": row.feathers,
+        "amount": format_canary(row.feathers),
+        "spendable_feathers": row.spendable,
+        "spendable": format_canary(row.spendable),
+        "outputs": row.outputs,
+        "truncated": view.truncated,
+        "activity": view.moves.iter().map(|row| json!({
+            "kind": row.kind,
+            "pending": row.pending,
+            "height": row.height,
+            "time_ms": row.time_ms,
+            "txid": row.txid,
+            "feathers": row.feathers,
+            "amount": format_canary(row.feathers),
+            "fee_feathers": row.fee,
+            "fee": row.fee.map(format_canary),
+            "counterparty": row.counterparty,
+        })).collect::<Vec<_>>(),
+    })
+    .to_string()
+}
+
+fn mempool_json(shared: &Shared) -> String {
+    let chain = shared.chain.lock().unwrap();
+    let pool = shared.mempool.lock().unwrap();
+    let ordered = pending_txs(&chain, &pool);
+    let count = ordered.len();
+    let hrp = chain.params().hrp;
+    let txs: Vec<Value> = ordered
+        .iter()
+        .take(MEMPOOL_LIMIT)
+        .map(|tx| {
+            let fee = pool.fee(&chain, tx).ok();
+            json!({
+                "txid": hex::encode(tx.txid().0),
+                "size": tx.encode().len(),
+                "inputs": tx.inputs.len(),
+                "fee_feathers": fee,
+                "fee": fee.map(format_canary),
+                "outputs": tx.outputs.iter().map(|output| output_json(hrp, &output.script, output.value)).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    json!({
+        "count": count,
+        "truncated": count > MEMPOOL_LIMIT,
+        "txs": txs,
+    })
+    .to_string()
+}
+
+fn pending_txs(chain: &canary_consensus::Chain, pool: &canary_mempool::Mempool) -> Vec<Tx> {
+    let mut ordered = pool.candidates(chain);
+    let seen: HashSet<Hash> = ordered.iter().map(|tx| tx.txid()).collect();
+    for tx in pool.iter() {
+        if !seen.contains(&tx.txid()) {
+            ordered.push(tx.clone());
+        }
+    }
+    ordered
+}
+
+fn output_json(hrp: &str, script: &Script, feathers: u64) -> Value {
+    let (address, kind) = match script {
+        Script::PayToKey { .. } | Script::Vault { .. } => {
+            (canary_consensus::script_address(hrp, script), "address")
+        }
+        Script::Honeypot { .. } => (None, "honeypot"),
+        Script::Treasury { .. } => (None, "treasury"),
+        Script::Null => (None, "null"),
+        Script::Note(_) => (None, "note"),
+    };
+    json!({
+        "kind": kind,
+        "address": address,
+        "feathers": feathers,
+        "amount": format_canary(feathers),
+    })
 }
 
 fn view_json(view: &ExplorerView) -> Value {

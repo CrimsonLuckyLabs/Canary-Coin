@@ -358,13 +358,25 @@ h2 {
   background: #111;
   color: var(--bird);
 }
-.pill span {
+.pill span, .addr {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-weight: 650;
 }
+.addr {
+  flex: 1;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 650;
+  text-align: left;
+  cursor: pointer;
+}
+.addr:hover, .addr:focus-visible { text-decoration: underline; }
 .pill strong { margin-left: auto; font-size: 0.92rem; white-space: nowrap; }
 
 .lookup {
@@ -385,6 +397,63 @@ h2 {
   background: #f7f4ea;
   color: #111;
 }
+.mono {
+  margin: 0.35rem 0 0;
+  font-size: 0.75rem;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  color: #d9d3c3;
+}
+.moves {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 0.75rem;
+}
+.move {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 12px;
+  align-items: baseline;
+  margin: 0;
+  padding: 10px 14px;
+  border-radius: 18px;
+  background: #f7f4ea;
+  color: #111;
+}
+.move .kind {
+  font-size: 0.72rem;
+  font-weight: 750;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.move strong { font-size: 0.92rem; white-space: nowrap; }
+.move em {
+  grid-column: 1 / -1;
+  font-style: normal;
+  color: #6f6c64;
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+.move .addr {
+  display: inline;
+  flex: none;
+  min-width: auto;
+  overflow: visible;
+  text-overflow: clip;
+  font-size: inherit;
+  font-weight: 650;
+  vertical-align: baseline;
+}
+.kind-sent { color: #9a4d12; }
+.kind-received, .kind-mined { color: #1c7a42; }
+.kind-pending { color: #6f6c64; }
+.pool-note, .moves-note {
+  margin: 0.35rem 0 0;
+  color: var(--muted);
+  font-size: 0.92rem;
+}
+
 .lookup button {
   width: 48px;
   flex: none;
