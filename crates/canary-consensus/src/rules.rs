@@ -20,10 +20,13 @@ use canary_primitives::{Hash, SchemeId, FEATHERS_PER_CANARY};
 use num_bigint::BigUint;
 
 pub const HALVING_INTERVAL: u64 = 1_050_000;
-/// Mainnet blocks below this height keep their original coinbase extra.
-/// From this height on, the high 32 bits of `extra` are the block height, so
-/// a restarted counter cannot repeat an earlier coinbase id.
-pub const COINBASE_UNIQUE_FROM: u64 = 122;
+/// First height whose coinbase `extra` must store that height in the high 32 bits.
+/// This build assumes the live chain restarts from genesis. Height 0 is the
+/// genesis coinbase and keeps `extra` 0. From height 1, a restarted counter
+/// cannot repeat a reward id. The blocks already mined on mainnet used a plain
+/// counter, and this rule rejects them. Keeping those blocks would mean a
+/// threshold of 122, which would also allow the same repeated ids on a new chain.
+pub const COINBASE_UNIQUE_FROM: u64 = 1;
 
 /// Grind mixed into a coinbase. Before [`COINBASE_UNIQUE_FROM`] the grind is
 /// stored as-is. At and after that height the high 32 bits are the height.
@@ -177,7 +180,8 @@ pub struct NetworkParams {
     pub max_block_bytes: u32,
     pub coinbase_maturity: u64,
     /// First height whose coinbase `extra` must store that height in the high
-    /// 32 bits. Lower blocks keep the extra they were mined with.
+    /// 32 bits. Genesis (height 0) is below this. A chain that already used a
+    /// plain counter is not valid under the default.
     pub coinbase_unique_from: u64,
     pub initial_dimension: u16,
     pub dim_min: u16,

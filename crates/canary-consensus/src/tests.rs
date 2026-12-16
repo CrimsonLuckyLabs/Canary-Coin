@@ -984,13 +984,31 @@ fn coinbase_extra_commits_the_height_once_the_rule_starts() {
     assert_eq!(earlier.txs[0].extra, 1);
     assert_eq!(later.txs[0].extra >> 32, 2);
     assert_ne!(earlier.txs[0].txid(), later.txs[0].txid());
-    assert!(coinbase_extra_ok(122, 121, 1));
-    assert!(!coinbase_extra_ok(122, 122, 1));
+
+    assert_eq!(COINBASE_UNIQUE_FROM, 1);
+    assert!(coinbase_extra_ok(COINBASE_UNIQUE_FROM, 0, 0));
+    assert!(!coinbase_extra_ok(COINBASE_UNIQUE_FROM, 1, 1));
     assert!(coinbase_extra_ok(
-        122,
-        122,
-        tag_coinbase_extra(122, 122, 1)
+        COINBASE_UNIQUE_FROM,
+        1,
+        tag_coinbase_extra(COINBASE_UNIQUE_FROM, 1, 1)
     ));
+
+    let mut restarted = Chain::open(NetworkParams::devnet());
+    assert_eq!(restarted.params().coinbase_unique_from, 1);
+    let err = restarted
+        .consider(first.clone(), first.header.time)
+        .expect_err("a plain counter is not a height-1 coinbase");
+    assert_eq!(err, Error::Coinbase);
+    assert_eq!(restarted.height(), 0);
+    let payout = Wallet::new(4).script();
+    let one = mine_to(&restarted, payout.clone(), 1, vec![]);
+    apply(&mut restarted, one.clone());
+    let two = mine_to(&restarted, payout, 1, vec![]);
+    apply(&mut restarted, two.clone());
+    assert_eq!(one.txs[0].extra >> 32, 1);
+    assert_eq!(two.txs[0].extra >> 32, 2);
+    assert_ne!(one.txs[0].txid(), two.txs[0].txid());
 }
 
 fn strip_comments(src: &str) -> String {

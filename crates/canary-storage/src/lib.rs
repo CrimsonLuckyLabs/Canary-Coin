@@ -355,6 +355,51 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_datadir_loads_and_keeps_reward_ids_unique() {
+        let params = NetworkParams::devnet();
+        assert_eq!(params.coinbase_unique_from, 1);
+        let dir = std::env::temp_dir().join(format!("canary-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chain.redb");
+        let store = Store::open(&path).unwrap();
+        let loaded = store.load(params.clone()).unwrap();
+        assert!(loaded.stopped.is_none());
+        assert_eq!(loaded.chain.height(), 0);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let payout = Script::PayToKey {
+            scheme: SchemeId::Falcon512,
+            pk_hash: canary_primitives::Hash::zero(),
+            backup_hash: canary_primitives::Hash::zero(),
+        };
+        let mut chain = Chain::open(params.clone());
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let time = chain.tip_time() + params.target_spacing_ms;
+            let block = chain.mine(payout.clone(), 1, time, vec![], 48).unwrap();
+            ids.push(block.txs[0].txid());
+            connect(&mut chain, block);
+        }
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(
+            chain.block(&chain.canon_hashes()[1]).unwrap().txs[0].extra >> 32,
+            1
+        );
+        assert_eq!(
+            chain.block(&chain.canon_hashes()[2]).unwrap().txs[0].extra >> 32,
+            2
+        );
+        let loaded = reload(&params, &chain, "fresh");
+        assert_eq!(loaded.height(), 2);
+        assert_ne!(
+            loaded.block(&loaded.canon_hashes()[1]).unwrap().txs[0].txid(),
+            loaded.block(&loaded.canon_hashes()[2]).unwrap().txs[0].txid()
+        );
+    }
+
+    #[test]
     fn a_chain_with_a_spend_and_later_blocks_reloads() {
         let alice_key = key_at(1);
         let alice_backup = key_at(2);
@@ -438,7 +483,11 @@ mod tests {
 
     #[test]
     fn a_reorg_after_repeated_coinbase_txids_reloads() {
-        let params = NetworkParams::devnet();
+        let mut params = NetworkParams::devnet();
+        // A genesis restart tags every height, so new blocks do not repeat a
+        // reward id. This chain is the old counter, and disconnect still has
+        // to restore the output that a repeated id overwrote.
+        params.coinbase_unique_from = 10_000;
         let payout = Script::PayToKey {
             scheme: SchemeId::Falcon512,
             pk_hash: canary_primitives::Hash::zero(),
