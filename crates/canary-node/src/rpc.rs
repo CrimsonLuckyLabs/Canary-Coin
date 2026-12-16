@@ -142,6 +142,7 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
                 "genesis": hex::encode(chain.genesis().0),
                 "canary": format!("{status:?}").to_lowercase(),
                 "relay_fee": format_feathers(chain.params().relay_fee_feathers_per_byte),
+                "save_error": shared.save_error.lock().unwrap().clone(),
             }))
         }
         "getbestblockhash" => Ok(json!(hex::encode(shared.chain.lock().unwrap().tip().0))),
@@ -267,10 +268,26 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
             )
             .map_err(|e| e.to_string())?;
             wallet.set_hrp(&shared.params.hrp);
+            let (seen, height) = shared.snapshot_outputs();
+            wallet.rescan_scripts(&seen).map_err(|e| e.to_string())?;
+            wallet.set_scanned_height(height);
             canary_wallet::Wallet::save(&wallet, &shared.wallet_path).map_err(|e| e.to_string())?;
             *shared.wallet.lock().unwrap() = Some(wallet);
             shared.touch();
             Ok(json!(true))
+        }
+        "rescan" => {
+            let (seen, height) = shared.snapshot_outputs();
+            let mut slot = shared.wallet.lock().unwrap();
+            let wallet = slot.as_mut().ok_or("no wallet")?;
+            let added = wallet.rescan_scripts(&seen).map_err(|e| e.to_string())?;
+            wallet.set_scanned_height(height);
+            wallet
+                .save(&shared.wallet_path)
+                .map_err(|e| e.to_string())?;
+            drop(slot);
+            shared.touch();
+            Ok(json!({"added": added}))
         }
         "unlock" => {
             let password = text(0)?;
@@ -396,11 +413,11 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
             Ok(json!({"dial": resolved, "saved": saved}))
         }
         "getnetworkinfo" => {
-            let path = shared
+            let dir = shared
                 .wallet_path
                 .parent()
-                .unwrap_or(std::path::Path::new("."))
-                .join("seeds.txt");
+                .unwrap_or(std::path::Path::new("."));
+            let path = dir.join("seeds.txt");
             Ok(json!({
                 "network": shared.params.name,
                 "peers": shared.peers.lock().unwrap().len(),
@@ -409,6 +426,7 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
                 "height": shared.chain.lock().unwrap().height(),
                 "sync": "peer height is known; a percent is not computed",
                 "seeds": crate::read_seed_file(&path).unwrap_or_default(),
+                "remembered": crate::read_seed_file(&dir.join("peers.txt")).unwrap_or_default(),
             }))
         }
         _ => Err(format!("unknown method {method}")),

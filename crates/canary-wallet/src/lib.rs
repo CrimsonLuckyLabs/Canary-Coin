@@ -48,6 +48,13 @@ struct Meta {
     /// Bech32m prefix for this wallet's network. Not a secret.
     #[serde(default = "default_hrp")]
     hrp: String,
+    /// True after a rescan has looked for used indexes. Stops an empty wallet
+    /// from deriving the gap again on every unlock.
+    #[serde(default)]
+    scanned: bool,
+    /// Chain height covered by the last rescan. Missing on older wallets.
+    #[serde(default)]
+    scanned_height: Option<u64>,
 }
 
 fn default_hrp() -> String {
@@ -294,6 +301,95 @@ impl Wallet {
 
     pub fn scripts(&self) -> Vec<Script> {
         self.meta.known.iter().map(script_of).collect()
+    }
+
+    pub fn known_len(&self) -> usize {
+        self.meta.known.len()
+    }
+
+    pub fn scanned(&self) -> bool {
+        self.meta.scanned
+    }
+
+    /// Height of the chain the last rescan saw. `None` means this wallet file
+    /// was written before that height was recorded.
+    pub fn scanned_height(&self) -> Option<u64> {
+        self.meta.scanned_height
+    }
+
+    pub fn set_scanned_height(&mut self, height: u64) {
+        self.meta.scanned = true;
+        self.meta.scanned_height = Some(height);
+    }
+
+    /// True when a later block may have arrived after the last rescan.
+    pub fn scan_is_behind(&self, height: u64) -> bool {
+        self.meta
+            .scanned_height
+            .map(|seen| seen < height)
+            .unwrap_or(false)
+    }
+
+    /// Rebuild receive and change addresses by trying indexes until 20 in a
+    /// row never appear in `seen`. `seen` is every output script on the chain
+    /// and in the mempool. Indexes the user already saved are kept.
+    pub fn rescan_scripts(&mut self, seen: &HashSet<Script>) -> Result<u32, WalletError> {
+        let mut found = Vec::new();
+        let mut gap = 0u32;
+        let mut index = 0u32;
+        let mut last_used = 0u32;
+        while gap < 20 && index < 10_000 {
+            let mut hit = None;
+            for scheme in SchemeId::all() {
+                let known = self.known_for(scheme, index)?;
+                if seen.contains(&script_of(&known)) {
+                    hit = Some(known);
+                    break;
+                }
+            }
+            if let Some(known) = hit {
+                found.push(known);
+                last_used = index + 1;
+                gap = 0;
+            } else {
+                gap += 1;
+            }
+            index += 1;
+        }
+        let mut added = 0u32;
+        for known in found {
+            if self
+                .meta
+                .known
+                .iter()
+                .any(|have| have.address == known.address)
+            {
+                continue;
+            }
+            self.meta.known.push(known);
+            added += 1;
+        }
+        self.meta.known.sort_by_key(|known| known.index);
+        if last_used > self.meta.next_index {
+            self.meta.next_index = last_used;
+        }
+        self.meta.scanned = true;
+        Ok(added)
+    }
+
+    pub fn rescan(&mut self, chain: &Chain) -> Result<u32, WalletError> {
+        let mut seen = HashSet::new();
+        for hash in chain.canon_hashes() {
+            let Some(block) = chain.block(hash) else {
+                continue;
+            };
+            for tx in &block.txs {
+                for output in &tx.outputs {
+                    seen.insert(output.script.clone());
+                }
+            }
+        }
+        self.rescan_scripts(&seen)
     }
 
     pub fn balance(&self, chain: &Chain) -> u64 {
@@ -647,6 +743,12 @@ mod tests {
         let (mut wallet, phrase) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
         let address = wallet.new_address(SchemeId::Falcon512).unwrap();
         assert!(address.starts_with("dcanary1"), "{address}");
+        assert!(wallet.scanned_height().is_none());
+        assert!(!wallet.scan_is_behind(5));
+        wallet.set_scanned_height(2);
+        assert_eq!(wallet.scanned_height(), Some(2));
+        assert!(wallet.scan_is_behind(5));
+        assert!(!wallet.scan_is_behind(2));
         let dir = std::env::temp_dir().join(format!("canary-wallet-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("wallet.json");
@@ -656,6 +758,7 @@ mod tests {
         let mut loaded = Wallet::load(&path).unwrap();
         loaded.unlock("nope").unwrap_err();
         loaded.unlock("pw").unwrap();
+        assert_eq!(loaded.scanned_height(), Some(2));
         let again = loaded.new_address(SchemeId::Falcon512).unwrap();
         assert!(again.starts_with("dcanary1"));
         let restored = Wallet::restore(&phrase, "pw", KdfParams::fast_for_tests()).unwrap();
@@ -686,5 +789,51 @@ mod tests {
         let mut empty =
             Wallet::restore(&phrase, "other-password", KdfParams::fast_for_tests()).unwrap();
         assert_ne!(empty.new_address(SchemeId::Falcon512).unwrap(), address);
+    }
+
+    #[test]
+    fn restore_rescan_finds_the_change_address() {
+        use canary_consensus::{Chain, NetworkParams};
+
+        let params = NetworkParams::devnet();
+        let mut chain = Chain::open(params.clone());
+        let (mut wallet, phrase) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        wallet.set_hrp(params.hrp);
+        let receive = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let script = script_from_address(&receive).unwrap();
+        for extra in 1..3 {
+            let time = chain.tip_time() + params.target_spacing_ms;
+            let block = chain.mine(script.clone(), extra, time, vec![], 48).unwrap();
+            let now = block.header.time;
+            chain.consider(block, now).unwrap();
+        }
+        let (mut bob, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        bob.set_hrp(params.hrp);
+        let dest = bob.new_address(SchemeId::Falcon512).unwrap();
+        let tx = wallet.send(&chain, &dest, 1_000_000).unwrap();
+        let change = wallet.last_address().unwrap();
+        assert_ne!(change, receive);
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain
+            .mine(script, 3, time, vec![tx], 48)
+            .unwrap();
+        let now = block.header.time;
+        chain.consider(block, now).unwrap();
+        let left = wallet.balance(&chain);
+        assert!(left > 0, "change should remain");
+
+        let mut restored = Wallet::restore(&phrase, "pw", KdfParams::fast_for_tests()).unwrap();
+        restored.set_hrp(params.hrp);
+        assert_eq!(restored.known_len(), 0);
+        assert_eq!(restored.balance(&chain), 0);
+        let added = restored.rescan(&chain).unwrap();
+        assert!(added >= 2, "receive and change, added {added}");
+        assert_eq!(restored.balance(&chain), left);
+        assert!(restored
+            .scripts()
+            .contains(&script_from_address(&change).unwrap()));
+        let fresh = restored.new_address(SchemeId::Falcon512).unwrap();
+        assert_ne!(fresh, change);
+        assert_ne!(fresh, receive);
     }
 }

@@ -10,12 +10,12 @@ mod rpc;
 use canary_consensus::{ApplyResult, Block, Chain, NetworkParams, OutPoint, Script, Tx};
 use canary_crypto::KdfParams;
 use canary_mempool::Mempool;
-use canary_p2p::{spawn, Cmd, Hooks, Net, Tip};
+use canary_p2p::{spawn, BlockTake, Cmd, HeaderPlan, Hooks, Net, Tip};
 use canary_primitives::Hash;
 use canary_storage::Store;
 use canary_wallet::{script_from_address, Wallet};
 use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -42,6 +42,11 @@ pub struct NodeConfig {
     pub threads: usize,
     /// Sleep after each ticket so the process uses about a quarter of a core.
     pub eco: bool,
+    /// Address other nodes can dial, when this machine's own address is not
+    /// public. A Railway seed sets the proxy host and its public port.
+    /// Empty means this node advertises itself only if a public interface
+    /// address exists.
+    pub public_addr: Option<String>,
 }
 
 struct MinerStats {
@@ -79,6 +84,11 @@ struct Shared {
     eco: AtomicBool,
     listen: Mutex<String>,
     banned: Arc<AtomicU64>,
+    /// Last failed chain save. Cleared after a save succeeds.
+    save_error: Mutex<Option<String>>,
+    /// Wall time after which a quiet chain should rescan a wallet that is behind.
+    rescan_due_ms: AtomicU64,
+    scan_running: AtomicBool,
 }
 
 pub struct Node {
@@ -113,13 +123,23 @@ impl Node {
         }
         std::fs::create_dir_all(&config.datadir).map_err(|e| e.to_string())?;
         let store = Store::open(&config.datadir.join("chain.redb")).map_err(|e| e.to_string())?;
-        let chain = store
+        let loaded = store
             .load(config.params.clone())
             .map_err(|e| e.to_string())?;
+        if let Some(msg) = &loaded.stopped {
+            eprintln!("replay kept the blocks before the first rejected one: {msg}");
+        }
+        let chain = loaded.chain;
         let wallet_path = config.datadir.join("wallet.json");
         let wallet = if wallet_path.exists() {
             let mut wallet = Wallet::load(&wallet_path).map_err(|e| e.to_string())?;
             wallet.set_hrp(&config.params.hrp);
+            // Older files recorded that a scan happened, but not at which
+            // height. Treat that scan as covering the chain already on disk.
+            if wallet.scanned() && wallet.scanned_height().is_none() {
+                wallet.set_scanned_height(chain.height());
+                let _ = wallet.save(&wallet_path);
+            }
             Some(wallet)
         } else {
             None
@@ -162,26 +182,54 @@ impl Node {
             eco: AtomicBool::new(config.eco),
             listen: Mutex::new(String::new()),
             banned: Arc::new(AtomicU64::new(0)),
+            save_error: Mutex::new(None),
+            rescan_due_ms: AtomicU64::new(0),
+            scan_running: AtomicBool::new(false),
         });
         let p2p_port = shared.params.p2p_port;
-        let hooks = hooks(shared.clone());
+        let identity = config.datadir.join("p2p.key");
         let listen_on = if config.listen_public {
             format!("/ip4/0.0.0.0/tcp/{p2p_port}")
         } else {
             "/ip4/127.0.0.1/tcp/0".to_string()
         };
-        let net = spawn(
-            hooks,
+        let public_addr = config.public_addr.clone();
+        let net = match spawn(
+            hooks(shared.clone()),
             shared.peers.clone(),
             shared.banned.clone(),
             &listen_on,
-            &config.datadir.join("p2p.key"),
-        )?;
+            &identity,
+            public_addr.clone(),
+        ) {
+            Ok(net) => net,
+            // The network port is busy. Listen on an OS-chosen port so this
+            // process can still dial out. That port is not advertised.
+            Err(err) if config.listen_public => spawn(
+                hooks(shared.clone()),
+                shared.peers.clone(),
+                shared.banned.clone(),
+                "/ip4/0.0.0.0/tcp/0",
+                &identity,
+                public_addr,
+            )
+            .map_err(|fallback| format!("{err}; {fallback}"))?,
+            Err(err) => return Err(err),
+        };
         *shared.listen.lock().unwrap() = net.listen.clone();
         *shared.cmd.lock().unwrap() = Some(net.cmd.clone());
         for seed in &config.seeds {
             if let Some(addr) = resolve_seed(seed, p2p_port) {
                 let _ = net.cmd.send(Cmd::Dial(addr));
+            }
+        }
+        let peers_path = config.datadir.join("peers.txt");
+        let _ = scrub_peer_file(&peers_path);
+        if let Ok(remembered) = read_seed_file(&peers_path) {
+            for peer in remembered {
+                if let Some(addr) = resolve_seed(&peer, p2p_port) {
+                    let _ = net.cmd.send(Cmd::Dial(addr));
+                }
             }
         }
         let rpc = rpc::serve(shared.clone(), config.rpc_port)?;
@@ -279,8 +327,13 @@ fn hooks(shared: Arc<Shared>) -> Hooks {
     let check = shared.clone();
     Hooks {
         on_block: Arc::new(move |body| {
-            if let Ok(block) = Block::decode(&body) {
-                let _ = blocks.accept_block(block);
+            let Ok(block) = Block::decode(&body) else {
+                return BlockTake::Rejected;
+            };
+            match blocks.accept_block(block) {
+                Ok(ApplyResult::Orphan) => BlockTake::NeedParent,
+                Ok(_) => BlockTake::Saved,
+                Err(_) => BlockTake::Rejected,
             }
         }),
         on_tx: Arc::new(move |body| {
@@ -317,26 +370,77 @@ fn hooks(shared: Arc<Shared>) -> Hooks {
             }
             out
         }),
-        check_headers: Arc::new(move |items| headers_link(&check, items)),
+        check_headers: Arc::new(move |items| plan_headers(&check, items)),
+        on_addrs: {
+            let shared = shared.clone();
+            Arc::new(move |addrs| {
+                let path = shared
+                    .wallet_path
+                    .parent()
+                    .unwrap_or(std::path::Path::new("."))
+                    .join("peers.txt");
+                let _ = merge_peer_file(&path, addrs);
+            })
+        },
         stop: shared.stop.clone(),
     }
 }
 
-fn headers_link(shared: &Shared, items: &[Vec<u8>]) -> bool {
-    if items.is_empty() {
-        return true;
-    }
+fn plan_headers(shared: &Shared, items: &[Vec<u8>]) -> HeaderPlan {
     let chain = shared.chain.lock().unwrap();
-    let mut prev = chain.tip();
-    let mut height = chain.height();
+    plan_header_chain(&chain, items)
+}
+
+/// Height of a stored block, including one that is only on a side branch.
+fn located_height(chain: &Chain, hash: canary_primitives::Hash) -> Option<u64> {
+    if let Some(height) = chain.height_of_hash(&hash) {
+        return Some(height);
+    }
+    let mut hash = hash;
+    let mut steps = 0u64;
+    for _ in 0..64 {
+        let block = chain.block(&hash)?;
+        let prev = block.header.prev;
+        if let Some(height) = chain.height_of_hash(&prev) {
+            return Some(height.saturating_add(1).saturating_add(steps));
+        }
+        hash = prev;
+        steps += 1;
+    }
+    None
+}
+
+/// A linked header chain is kept even when it forks off the tip. The next
+/// download is the first header we do not already have. Broken bytes, a
+/// broken link inside the batch, or a checkpoint miss are rejected.
+fn plan_header_chain(chain: &Chain, items: &[Vec<u8>]) -> HeaderPlan {
+    if items.is_empty() {
+        return HeaderPlan::Fetch(chain.height().saturating_add(1));
+    }
+    if items.len() > 32 {
+        return HeaderPlan::Reject;
+    }
+    let mut headers = Vec::with_capacity(items.len());
     for raw in items {
         let Ok(header) = Block::decode_header(raw) else {
-            return false;
+            return HeaderPlan::Reject;
         };
-        height += 1;
-        if header.prev != prev || header.network_id != chain.params().network_id {
-            return false;
+        if header.network_id != chain.params().network_id {
+            return HeaderPlan::Reject;
         }
+        headers.push(header);
+    }
+    for pair in headers.windows(2) {
+        if pair[1].prev != pair[0].hash() {
+            return HeaderPlan::Reject;
+        }
+    }
+    let Some(mut height) = located_height(chain, headers[0].prev) else {
+        return HeaderPlan::Earlier;
+    };
+    let mut fetch = None;
+    for header in &headers {
+        height = height.saturating_add(1);
         if let Some((_, expect)) = chain
             .params()
             .checkpoints
@@ -344,12 +448,14 @@ fn headers_link(shared: &Shared, items: &[Vec<u8>]) -> bool {
             .find(|(at, _)| *at == height)
         {
             if &header.hash() != expect {
-                return false;
+                return HeaderPlan::Reject;
             }
         }
-        prev = header.hash();
+        if chain.block(&header.hash()).is_none() && fetch.is_none() {
+            fetch = Some(height);
+        }
     }
-    true
+    HeaderPlan::Fetch(fetch.unwrap_or_else(|| chain.height().saturating_add(1)))
 }
 
 fn autolock_loop(shared: Arc<Shared>) {
@@ -365,6 +471,12 @@ fn autolock_loop(shared: Arc<Shared>) {
         let limit = Duration::from_secs(shared.autolock_secs.load(Ordering::Relaxed).max(1));
         if idle >= limit {
             shared.lock_wallet();
+        }
+        let due = shared.rescan_due_ms.load(Ordering::Relaxed);
+        if due > 0 && now_ms() >= due && !shared.scan_running.load(Ordering::Relaxed) {
+            shared.rescan_due_ms.store(0, Ordering::Relaxed);
+            let shared = shared.clone();
+            std::thread::spawn(move || shared.catch_up_scan());
         }
     }
 }
@@ -441,16 +553,32 @@ impl Shared {
     }
 
     fn accept_block(&self, block: Block) -> Result<ApplyResult, String> {
-        let now = now_ms().max(block.header.time);
+        let now = validation_now(self.params.wall_clock, now_ms(), block.header.time);
         let hash = block.hash();
         let raw = block.encode();
         let mut chain = self.chain.lock().unwrap();
         let apply = chain.consider(block, now).map_err(|e| e.to_string())?;
-        if matches!(apply.result, ApplyResult::Extended | ApplyResult::Reorg) {
-            let _ = self.store.write_canon(&chain);
+        if matches!(
+            apply.result,
+            ApplyResult::Extended | ApplyResult::Reorg | ApplyResult::Side
+        ) {
+            let mut saved = self.store.write_canon(&chain);
+            if saved.is_err() {
+                saved = self.store.write_canon(&chain);
+            }
+            match saved {
+                Ok(()) => *self.save_error.lock().unwrap() = None,
+                Err(err) => {
+                    let msg = format!("chain save failed: {err}");
+                    eprintln!("{msg}");
+                    *self.save_error.lock().unwrap() = Some(msg);
+                }
+            }
             let _ = self
                 .store
                 .prune_witnesses(&chain, chain.params().prune_witness_depth);
+        }
+        if matches!(apply.result, ApplyResult::Extended | ApplyResult::Reorg) {
             let included = chain
                 .block(&hash)
                 .map(|b| b.txs.clone())
@@ -461,7 +589,16 @@ impl Shared {
                 let _ = mem.insert(&chain, tx);
             }
             drop(mem);
+        }
+        let grew = matches!(apply.result, ApplyResult::Extended | ApplyResult::Reorg);
+        if matches!(
+            apply.result,
+            ApplyResult::Extended | ApplyResult::Reorg | ApplyResult::Side
+        ) {
             drop(chain);
+            if grew {
+                self.note_chain_grew();
+            }
             self.announce(Cmd::AnnounceBlock(raw));
         }
         Ok(apply.result)
@@ -536,14 +673,52 @@ impl Shared {
     }
 
     fn unlock_wallet(&self, password: &str, passphrase: &str) -> Result<(), String> {
+        let height = self.chain.lock().unwrap().height();
         let mut slot = self.wallet.lock().unwrap();
         let wallet = slot.as_mut().ok_or("no wallet")?;
         wallet
             .unlock_with_passphrase(password, passphrase)
             .map_err(|e| e.to_string())?;
+        let needs_scan =
+            (wallet.known_len() == 0 && !wallet.scanned()) || wallet.scan_is_behind(height);
         drop(slot);
+        if needs_scan && height > 0 {
+            let (seen, scanned_at) = self.snapshot_outputs();
+            let mut slot = self.wallet.lock().unwrap();
+            if let Some(wallet) = slot.as_mut() {
+                wallet.rescan_scripts(&seen).map_err(|e| e.to_string())?;
+                wallet.set_scanned_height(scanned_at);
+                Self::save_wallet(wallet, &self.wallet_path)?;
+            }
+        }
         self.touch();
         Ok(())
+    }
+
+    fn snapshot_outputs(&self) -> (HashSet<Script>, u64) {
+        let mut seen = HashSet::new();
+        let height;
+        {
+            let chain = self.chain.lock().unwrap();
+            height = chain.height();
+            for hash in chain.canon_hashes() {
+                let Some(block) = chain.block(hash) else {
+                    continue;
+                };
+                for tx in &block.txs {
+                    for output in &tx.outputs {
+                        seen.insert(output.script.clone());
+                    }
+                }
+            }
+        }
+        let pool = self.mempool.lock().unwrap();
+        for tx in pool.iter() {
+            for output in &tx.outputs {
+                seen.insert(output.script.clone());
+            }
+        }
+        (seen, height)
     }
 
     fn migrate(&self) -> Result<(String, String), String> {
@@ -577,6 +752,61 @@ impl Shared {
         } else {
             KdfParams::recommended()
         }
+    }
+
+    fn note_chain_grew(&self) {
+        let height = self.chain.lock().unwrap().height();
+        let behind = self
+            .wallet
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|wallet| wallet.is_unlocked() && wallet.scan_is_behind(height))
+            .unwrap_or(false);
+        if behind {
+            self.rescan_due_ms
+                .store(now_ms().saturating_add(20_000), Ordering::Relaxed);
+        }
+    }
+
+    fn catch_up_scan(&self) {
+        if self
+            .scan_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let result = self.scan_unlocked();
+        self.scan_running.store(false, Ordering::Release);
+        if let Err(err) = result {
+            *self.note.lock().unwrap() = err;
+        }
+    }
+
+    fn scan_unlocked(&self) -> Result<(), String> {
+        let height = self.chain.lock().unwrap().height();
+        let behind = self
+            .wallet
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|wallet| wallet.is_unlocked() && wallet.scan_is_behind(height))
+            .unwrap_or(false);
+        if !behind || height == 0 {
+            return Ok(());
+        }
+        let (seen, scanned_at) = self.snapshot_outputs();
+        let mut slot = self.wallet.lock().unwrap();
+        let Some(wallet) = slot.as_mut() else {
+            return Ok(());
+        };
+        if !wallet.is_unlocked() || !wallet.scan_is_behind(scanned_at) {
+            return Ok(());
+        }
+        wallet.rescan_scripts(&seen).map_err(|e| e.to_string())?;
+        wallet.set_scanned_height(scanned_at);
+        Self::save_wallet(wallet, &self.wallet_path)
     }
 
     fn save_wallet(wallet: &Wallet, path: &Path) -> Result<(), String> {
@@ -732,6 +962,53 @@ pub fn read_seed_file(path: &Path) -> Result<Vec<String>, String> {
     }
 }
 
+/// Drop remembered addresses that other nodes cannot dial.
+pub fn scrub_peer_file(path: &Path) -> Result<(), String> {
+    merge_peer_file(path, &[])
+}
+
+/// Remember addresses that were actually reachable. Private and carrier-grade
+/// addresses are left out, and so are the wallet and explorer ports.
+pub fn merge_peer_file(path: &Path, addrs: &[String]) -> Result<(), String> {
+    let original = read_seed_file(path).unwrap_or_default();
+    let mut known = Vec::new();
+    for addr in original {
+        if let Some(addr) = canary_p2p::shareable_peer(&addr) {
+            if !known.contains(&addr) {
+                known.push(addr);
+            }
+        }
+    }
+    let mut changed = known.len() != read_seed_file(path).unwrap_or_default().len();
+    for addr in addrs {
+        let Some(addr) = canary_p2p::shareable_peer(addr) else {
+            continue;
+        };
+        if known.iter().any(|have| have == &addr) {
+            continue;
+        }
+        known.push(addr);
+        changed = true;
+    }
+    if !changed {
+        return Ok(());
+    }
+    if known.len() > 64 {
+        let drop_n = known.len() - 64;
+        known.drain(0..drop_n);
+    }
+    let mut body = String::from("# Peers learned from the network. One multiaddr per line.\n");
+    for addr in &known {
+        body.push_str(addr);
+        body.push('\n');
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, body).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Append `seed` to `path` when that peer is not already listed. Returns
 /// whether a new line was written.
 pub fn append_seed_line(path: &Path, seed: &str) -> Result<bool, String> {
@@ -761,7 +1038,54 @@ pub fn append_seed_line(path: &Path, seed: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-/// `seed` is a multiaddr, `host:port`, or a DNS name. DNS uses the network p2p port.
+/// The public seed written into a desktop install. The hostname is kept
+/// so a change of the proxy address does not leave a stale IP behind.
+pub const PUBLIC_SEED: &str = "iriguchi.proxy.rlwy.net:29867";
+
+/// Make sure `path` contains the public seed. A missing file is created.
+/// An existing file keeps every line and gains the seed when it is absent.
+pub fn ensure_public_seed(path: &Path) -> Result<bool, String> {
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let body = format!(
+            "# One peer per line: host:port or a multiaddr.\n\
+             # The public seed uses its proxy port, not 18620.\n\
+             {PUBLIC_SEED}\n"
+        );
+        std::fs::write(path, body).map_err(|e| e.to_string())?;
+        return Ok(true);
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    if text_has_public_seed(&text) {
+        return Ok(false);
+    }
+    append_seed_line(path, PUBLIC_SEED)
+}
+
+fn text_has_public_seed(text: &str) -> bool {
+    read_seed_lines(text)
+        .iter()
+        .any(|line| line_is_public_seed(line))
+}
+
+fn line_is_public_seed(line: &str) -> bool {
+    let line = line.trim();
+    if line.eq_ignore_ascii_case(PUBLIC_SEED) {
+        return true;
+    }
+    let lower = line.to_ascii_lowercase();
+    lower
+        .strip_prefix("/dns4/")
+        .or_else(|| lower.strip_prefix("/dns6/"))
+        .or_else(|| lower.strip_prefix("/dns/"))
+        .is_some_and(|rest| rest.starts_with("iriguchi.proxy.rlwy.net/tcp/29867"))
+}
+
+/// `seed` is a multiaddr, `host:port`, or a DNS name. A hostname stays a
+/// hostname. An IP is written as a numeric multiaddr. DNS uses the network
+/// p2p port when the line has no port.
 pub fn resolve_seed(seed: &str, default_port: u16) -> Option<String> {
     let seed = seed.trim();
     if seed.is_empty() || seed.starts_with('#') {
@@ -777,10 +1101,27 @@ pub fn resolve_seed(seed: &str, default_port: u16) -> Option<String> {
         _ => (seed, default_port),
     };
     let host = host.trim_matches(['[', ']']);
-    let addr = (host, port).to_socket_addrs().ok()?.next()?;
-    match addr.ip() {
-        IpAddr::V4(ip) => Some(format!("/ip4/{ip}/tcp/{}", addr.port())),
-        IpAddr::V6(ip) => Some(format!("/ip6/{ip}/tcp/{}", addr.port())),
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(ip) => Some(format!("/ip4/{ip}/tcp/{port}")),
+            IpAddr::V6(ip) => Some(format!("/ip6/{ip}/tcp/{port}")),
+        };
+    }
+    if canary_p2p::acceptable_dns_name(host) {
+        Some(format!("/dns4/{host}/tcp/{port}"))
+    } else {
+        None
+    }
+}
+
+/// Wall-clock networks reject a timestamp more than two hours ahead. Devnet
+/// stamps blocks from the parent, so the check uses the later of the wall and
+/// the block time and a synthetic chain still connects.
+pub fn validation_now(wall_clock: bool, wall_ms: u64, block_time: u64) -> u64 {
+    if wall_clock {
+        wall_ms
+    } else {
+        wall_ms.max(block_time)
     }
 }
 
@@ -805,6 +1146,7 @@ pub fn run_devnet() -> Result<String, String> {
         listen_public: false,
         threads: 0,
         eco: false,
+        public_addr: None,
     };
     let a = Node::start(mk("a"))?;
     let b = Node::start(mk("b"))?;
@@ -904,6 +1246,7 @@ pub fn run_testnet_sample() -> Result<String, String> {
         listen_public: false,
         threads: 0,
         eco: false,
+        public_addr: None,
     };
     let a = Node::start(mk("a"))?;
     let b = Node::start(mk("b"))?;
@@ -980,6 +1323,17 @@ fn wait_until(label: &str, mut pred: impl FnMut() -> bool) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use canary_p2p::HeaderPlan;
+
+    #[test]
+    fn future_blocks_use_the_wall_clock_only_on_wall_clock_networks() {
+        let wall = 1_000_000u64;
+        let ahead = wall + 3 * 60 * 60 * 1000;
+        assert_eq!(validation_now(true, wall, ahead), wall);
+        assert!(ahead > validation_now(true, wall, ahead) + 2 * 60 * 60 * 1000);
+        assert_eq!(validation_now(false, wall, ahead), ahead);
+        assert_eq!(validation_now(false, ahead, wall), ahead);
+    }
 
     #[test]
     fn three_node_devnet_confirms_a_payment() {
@@ -1015,6 +1369,7 @@ mod tests {
             listen_public: false,
             threads: 1,
             eco: false,
+            public_addr: None,
         };
         let first = Node::start(config()).unwrap();
         let first_id = peer_of(first.listen());
@@ -1050,6 +1405,7 @@ mod tests {
             listen_public: false,
             threads: 0,
             eco: false,
+            public_addr: None,
         })
         .expect("mainnet starts");
         let bound = node
@@ -1104,6 +1460,7 @@ mod tests {
             listen_public: false,
             threads: 0,
             eco: false,
+            public_addr: None,
         });
         let node = started.expect("pinned mainnet starts");
         assert!(!node
@@ -1132,11 +1489,147 @@ mod tests {
             listen_public: false,
             threads: 0,
             eco: false,
+            public_addr: None,
         });
         match started {
             Err(err) => assert!(err.contains("missing honeypot"), "{err}"),
             Ok(_) => panic!("mainnet started without honeypot keys"),
         }
+    }
+
+    #[test]
+    fn a_stale_header_batch_is_kept_and_a_rival_branch_is_not_banned() {
+        let params = NetworkParams::devnet();
+        let payout = Script::PayToKey {
+            scheme: canary_primitives::SchemeId::Falcon512,
+            pk_hash: canary_primitives::Hash::zero(),
+            backup_hash: canary_primitives::Hash::zero(),
+        };
+        let mut chain = Chain::open(params.clone());
+        for extra in 1..4 {
+            let time = chain.tip_time() + params.target_spacing_ms;
+            let block = chain.mine(payout.clone(), extra, time, vec![], 48).unwrap();
+            let now = block.header.time;
+            chain.consider(block, now).unwrap();
+        }
+        assert_eq!(chain.height(), 3);
+        let headers: Vec<Vec<u8>> = (1..=3)
+            .map(|height| {
+                chain
+                    .block(&chain.canon_hashes()[height])
+                    .unwrap()
+                    .encode_header()
+            })
+            .collect();
+        assert_eq!(
+            super::plan_header_chain(&chain, &headers),
+            HeaderPlan::Fetch(4)
+        );
+        assert_eq!(
+            super::plan_header_chain(&chain, &headers[..1]),
+            HeaderPlan::Fetch(4)
+        );
+        let parent = chain.canon_hashes()[1];
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let rival = chain
+            .mine_on(&parent, payout.clone(), 90, time, vec![], 64)
+            .unwrap();
+        assert_eq!(
+            super::plan_header_chain(&chain, &[rival.encode_header()]),
+            HeaderPlan::Fetch(2)
+        );
+        let mut broken = rival.encode_header();
+        broken.extend_from_slice(&headers[2]);
+        assert_eq!(
+            super::plan_header_chain(&chain, &[broken]),
+            HeaderPlan::Reject
+        );
+        let mut other = Chain::open(params.clone());
+        let foreign = other
+            .mine(
+                payout.clone(),
+                7,
+                other.tip_time() + params.target_spacing_ms,
+                vec![],
+                48,
+            )
+            .unwrap();
+        other
+            .consider(foreign.clone(), foreign.header.time)
+            .unwrap();
+        let child = other
+            .mine(
+                payout,
+                8,
+                other.tip_time() + params.target_spacing_ms,
+                vec![],
+                48,
+            )
+            .unwrap();
+        assert_eq!(
+            super::plan_header_chain(&chain, &[child.encode_header()]),
+            HeaderPlan::Earlier
+        );
+    }
+
+    #[test]
+    fn an_existing_seed_file_gains_the_public_seed() {
+        let path = std::env::temp_dir().join(format!(
+            "canary-seeds-existing-{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, "# mine\nexample.com:18620\n").unwrap();
+        assert!(super::ensure_public_seed(&path).unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# mine"));
+        assert!(text.contains("example.com:18620"));
+        assert!(text.contains(super::PUBLIC_SEED));
+        assert!(!super::ensure_public_seed(&path).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        let multi = std::env::temp_dir().join(format!(
+            "canary-seeds-multi-{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&multi);
+        std::fs::write(
+            &multi,
+            "/dns4/iriguchi.proxy.rlwy.net/tcp/29867/p2p/12D3KooW\nfriend.example:9\n",
+        )
+        .unwrap();
+        assert!(!super::ensure_public_seed(&multi).unwrap());
+        let kept = std::fs::read_to_string(&multi).unwrap();
+        assert!(kept.contains("friend.example:9"));
+        assert!(!kept.lines().any(|line| line == super::PUBLIC_SEED));
+
+        let fresh = std::env::temp_dir().join(format!(
+            "canary-seeds-fresh-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&fresh);
+        assert!(super::ensure_public_seed(&fresh).unwrap());
+        assert!(std::fs::read_to_string(&fresh)
+            .unwrap()
+            .contains(super::PUBLIC_SEED));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&multi);
+        let _ = std::fs::remove_file(&fresh);
+    }
+
+    #[test]
+    fn a_hostname_seed_keeps_its_name() {
+        let dial = super::resolve_seed(super::PUBLIC_SEED, 18620).unwrap();
+        assert_eq!(dial, "/dns4/iriguchi.proxy.rlwy.net/tcp/29867");
+        assert!(super::resolve_seed("localhost:18620", 18620).is_none());
+        assert_eq!(
+            super::resolve_seed("1.1.1.1:18620", 9).as_deref(),
+            Some("/ip4/1.1.1.1/tcp/18620")
+        );
     }
 
     #[test]
@@ -1149,6 +1642,40 @@ mod tests {
         let missing = std::env::temp_dir().join(format!("canary-no-seeds-{}", std::process::id()));
         let _ = std::fs::remove_file(&missing);
         assert!(super::read_seed_file(&missing).unwrap().is_empty());
+    }
+
+    #[test]
+    fn remembered_peers_keep_a_public_address_and_drop_a_private_one() {
+        let path = std::env::temp_dir().join(format!("canary-peers-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let dir = std::env::temp_dir().join(format!("canary-peers-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = canary_p2p::load_or_create_keypair(&dir.join("p2p.key"))
+            .unwrap()
+            .public()
+            .to_peer_id();
+        let public = format!("/ip4/1.1.1.1/tcp/18620/p2p/{id}");
+        std::fs::write(
+            &path,
+            format!("# old\n/ip4/10.0.0.8/tcp/18620/p2p/{id}\n/ip4/192.168.0.4/tcp/18620/p2p/{id}\n"),
+        )
+        .unwrap();
+        super::merge_peer_file(
+            &path,
+            &[
+                format!("/ip4/10.0.0.8/tcp/18620/p2p/{id}"),
+                format!("/ip4/1.1.1.1/tcp/18621/p2p/{id}"),
+                format!("/ip4/1.1.1.1/tcp/18622/p2p/{id}"),
+                public.clone(),
+                public.clone(),
+            ],
+        )
+        .unwrap();
+        let lines = super::read_seed_file(&path).unwrap();
+        assert_eq!(lines, vec![public]);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1165,6 +1692,7 @@ mod tests {
             listen_public: false,
             threads: 0,
             eco: false,
+            public_addr: None,
         })
         .expect("devnet starts");
         let first = node

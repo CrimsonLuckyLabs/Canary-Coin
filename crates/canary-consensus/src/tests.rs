@@ -952,6 +952,156 @@ fn consensus_sources_have_no_floating_point_tokens() {
     }
 }
 
+#[test]
+fn coinbase_extra_commits_the_height_once_the_rule_starts() {
+    let mut loose = NetworkParams::devnet();
+    loose.coinbase_unique_from = 10_000;
+    let mut strict = loose.clone();
+    strict.coinbase_unique_from = 2;
+    let payout = Wallet::new(3).script();
+
+    let mut loose_chain = Chain::open(loose);
+    let first = mine_to(&loose_chain, payout.clone(), 1, vec![]);
+    apply(&mut loose_chain, first.clone());
+    let second = mine_to(&loose_chain, payout.clone(), 1, vec![]);
+    apply(&mut loose_chain, second.clone());
+    assert_eq!(first.txs[0].extra, 1);
+    assert_eq!(second.txs[0].extra, 1);
+    assert_eq!(first.txs[0].txid(), second.txs[0].txid());
+
+    let mut strict_chain = Chain::open(strict.clone());
+    apply(&mut strict_chain, first.clone());
+    let err = strict_chain
+        .consider(second.clone(), second.header.time)
+        .expect_err("old extra at the new height");
+    assert_eq!(err, Error::Coinbase);
+
+    let mut tagged = Chain::open(strict);
+    let earlier = mine_to(&tagged, payout.clone(), 1, vec![]);
+    apply(&mut tagged, earlier.clone());
+    let later = mine_to(&tagged, payout, 1, vec![]);
+    apply(&mut tagged, later.clone());
+    assert_eq!(earlier.txs[0].extra, 1);
+    assert_eq!(later.txs[0].extra >> 32, 2);
+    assert_ne!(earlier.txs[0].txid(), later.txs[0].txid());
+
+    assert_eq!(COINBASE_UNIQUE_FROM, 1);
+    assert!(coinbase_extra_ok(COINBASE_UNIQUE_FROM, 0, 0));
+    assert!(!coinbase_extra_ok(COINBASE_UNIQUE_FROM, 1, 1));
+    assert!(coinbase_extra_ok(
+        COINBASE_UNIQUE_FROM,
+        1,
+        tag_coinbase_extra(COINBASE_UNIQUE_FROM, 1, 1)
+    ));
+
+    let mut restarted = Chain::open(NetworkParams::devnet());
+    assert_eq!(restarted.params().coinbase_unique_from, 1);
+    let err = restarted
+        .consider(first.clone(), first.header.time)
+        .expect_err("a plain counter is not a height-1 coinbase");
+    assert_eq!(err, Error::Coinbase);
+    assert_eq!(restarted.height(), 0);
+    let payout = Wallet::new(4).script();
+    let one = mine_to(&restarted, payout.clone(), 1, vec![]);
+    apply(&mut restarted, one.clone());
+    let two = mine_to(&restarted, payout, 1, vec![]);
+    apply(&mut restarted, two.clone());
+    assert_eq!(one.txs[0].extra >> 32, 1);
+    assert_eq!(two.txs[0].extra >> 32, 2);
+    assert_ne!(one.txs[0].txid(), two.txs[0].txid());
+}
+
+#[test]
+fn an_old_coinbase_is_not_kept_as_a_side_block() {
+    let payout = Wallet::new(8).script();
+    let mut live = Chain::open(NetworkParams::devnet());
+    let first = mine_to(&live, payout.clone(), 1, vec![]);
+    apply(&mut live, first);
+    let second = mine_to(&live, payout.clone(), 1, vec![]);
+    apply(&mut live, second);
+    assert_eq!(live.height(), 2);
+
+    let mut old_params = NetworkParams::devnet();
+    old_params.coinbase_unique_from = 10_000;
+    let old = Chain::open(old_params);
+    let foreign = mine_to(&old, payout, 1, vec![]);
+    let hash = foreign.hash();
+    let err = live
+        .consider(foreign, live.tip_time())
+        .expect_err("old extra must fail before it is stored");
+    assert_eq!(err, Error::Coinbase);
+    assert!(live.block(&hash).is_none());
+    assert!(live.resting_blocks().iter().all(|block| block.hash() != hash));
+    assert_eq!(live.height(), 2);
+}
+
+#[test]
+fn a_longer_competing_branch_replaces_the_shorter_one() {
+    let payout = Wallet::new(11).script();
+    let mut short = Chain::open(NetworkParams::devnet());
+    let short_one = mine_to(&short, payout.clone(), 1, vec![]);
+    apply(&mut short, short_one);
+    let short_two = mine_to(&short, payout.clone(), 2, vec![]);
+    apply(&mut short, short_two);
+    assert_eq!(short.height(), 2);
+
+    let mut long = Chain::open(NetworkParams::devnet());
+    let long_one = mine_to(&long, payout.clone(), 3, vec![]);
+    apply(&mut long, long_one);
+    let long_two = mine_to(&long, payout.clone(), 4, vec![]);
+    apply(&mut long, long_two);
+    let long_three = mine_to(&long, payout.clone(), 5, vec![]);
+    apply(&mut long, long_three);
+    assert_eq!(long.height(), 3);
+
+    let mut switched = false;
+    for hash in long.canon_hashes().into_iter().skip(1) {
+        let block = long.block(&hash).unwrap().clone();
+        let applied = short.consider(block, long.tip_time()).unwrap();
+        if applied.result == ApplyResult::Reorg {
+            switched = true;
+        }
+    }
+    assert!(switched);
+    assert_eq!(short.height(), 3);
+    assert_eq!(short.tip(), long.tip());
+}
+
+#[test]
+fn equal_work_keeps_the_lower_header_hash() {
+    let payout = Wallet::new(12).script();
+    let mut base = Chain::open(NetworkParams::devnet());
+    let parent = mine_to(&base, payout.clone(), 1, vec![]);
+    apply(&mut base, parent.clone());
+    let time = stamp(&base);
+    let left = base
+        .mine_on(&parent.hash(), payout.clone(), 2, time, vec![], 64)
+        .unwrap();
+    let right = base
+        .mine_on(&parent.hash(), payout, 3, time, vec![], 64)
+        .unwrap();
+    let (low, high) = if left.hash() < right.hash() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+
+    let mut chain = Chain::open(NetworkParams::devnet());
+    apply(&mut chain, parent.clone());
+    let first = chain.consider(high.clone(), high.header.time).unwrap();
+    assert_eq!(first.result, ApplyResult::Extended);
+    let second = chain.consider(low.clone(), low.header.time).unwrap();
+    assert_eq!(second.result, ApplyResult::Reorg);
+    assert_eq!(chain.tip(), low.hash());
+
+    let mut other = Chain::open(NetworkParams::devnet());
+    apply(&mut other, parent);
+    apply(&mut other, low.clone());
+    let stay = other.consider(high.clone(), high.header.time).unwrap();
+    assert_eq!(stay.result, ApplyResult::Side);
+    assert_eq!(other.tip(), low.hash());
+}
+
 fn strip_comments(src: &str) -> String {
     let mut out = String::new();
     let bytes = src.as_bytes();

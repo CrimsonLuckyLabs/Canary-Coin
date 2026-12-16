@@ -627,6 +627,7 @@ name = "canary-p2p"
 version = "0.1.0"
 dependencies = [
  "canary-primitives",
+ "cbor4ii",
  "futures",
  "libp2p",
  "serde",

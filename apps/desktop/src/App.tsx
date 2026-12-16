@@ -55,6 +55,7 @@ type NetInfo = {
   sync: string;
   listen: string;
   seeds?: string[];
+  remembered?: string[];
 };
 type BookEntry = { label: string; address: string };
 type Screen =
@@ -974,7 +975,9 @@ export default function App() {
             <p>Banned this session: {net?.banned ?? 0}</p>
             <p className="muted">{net?.sync ?? "Peer height is known. A sync percent is not computed."}</p>
             {net?.listen && <p className="break muted">{net.listen}</p>}
+            <p className="muted">This wallet starts with the public seed and remembers public addresses that worked. It does not publish a private network address. Without a port forward it cannot accept incoming connections. The wallet connection stays on this computer.</p>
             {net?.seeds && net.seeds.length > 0 && <p className="break">{net.seeds.join("\n")}</p>}
+            {net?.remembered && net.remembered.length > 0 && <p className="break muted">{net.remembered.join("\n")}</p>}
             <form
               className="stack"
               onSubmit={(event) => {
@@ -1143,6 +1146,31 @@ export default function App() {
               void rpc("setautolock", [seconds]);
             }}
           />
+          <button
+            className="btn"
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setBusy(true);
+              setError("");
+              void rpc<{ added: number }>("rescan")
+                .then((result) => {
+                  const added = result?.added ?? 0;
+                  setNotice(
+                    added === 1
+                      ? "Rescan finished. 1 new address."
+                      : `Rescan finished. ${added} new addresses.`,
+                  );
+                })
+                .catch((err: unknown) => {
+                  setError(err instanceof Error ? err.message : "rescan failed");
+                })
+                .finally(() => setBusy(false));
+            }}
+          >
+            Rescan wallet
+          </button>
+          <p className="muted">Looks through the chain this wallet already stores for coins it has not counted yet.</p>
         </section>
       )}
     </main>

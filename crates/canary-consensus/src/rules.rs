@@ -20,6 +20,28 @@ use canary_primitives::{Hash, SchemeId, FEATHERS_PER_CANARY};
 use num_bigint::BigUint;
 
 pub const HALVING_INTERVAL: u64 = 1_050_000;
+/// First height whose coinbase `extra` must store that height in the high 32 bits.
+/// This build assumes the live chain restarts from genesis. Height 0 is the
+/// genesis coinbase and keeps `extra` 0. From height 1, a restarted counter
+/// cannot repeat a reward id. The blocks already mined on mainnet used a plain
+/// counter, and this rule rejects them. Keeping those blocks would mean a
+/// threshold of 122, which would also allow the same repeated ids on a new chain.
+pub const COINBASE_UNIQUE_FROM: u64 = 1;
+
+/// Grind mixed into a coinbase. Before [`COINBASE_UNIQUE_FROM`] the grind is
+/// stored as-is. At and after that height the high 32 bits are the height.
+pub fn tag_coinbase_extra(unique_from: u64, height: u64, grind: u64) -> u64 {
+    if height < unique_from {
+        grind
+    } else {
+        (height << 32) | (grind & 0xffff_ffff)
+    }
+}
+
+/// True when `extra` is allowed for a coinbase at `height`.
+pub fn coinbase_extra_ok(unique_from: u64, height: u64, extra: u64) -> bool {
+    height < unique_from || (extra >> 32) == height
+}
 /// 10 CANARY, in feathers.
 pub const INITIAL_SUBSIDY: u64 = 10 * FEATHERS_PER_CANARY;
 /// 0.3 CANARY, in feathers. Added at every height, not a floor under the main subsidy.
@@ -157,6 +179,10 @@ pub struct NetworkParams {
     pub target_spacing_ms: u64,
     pub max_block_bytes: u32,
     pub coinbase_maturity: u64,
+    /// First height whose coinbase `extra` must store that height in the high
+    /// 32 bits. Genesis (height 0) is below this. A chain that already used a
+    /// plain counter is not valid under the default.
+    pub coinbase_unique_from: u64,
     pub initial_dimension: u16,
     pub dim_min: u16,
     pub dim_max: u16,
@@ -286,6 +312,7 @@ impl NetworkParams {
             target_spacing_ms: 120_000,
             max_block_bytes: 4_000_000,
             coinbase_maturity: 100,
+            coinbase_unique_from: COINBASE_UNIQUE_FROM,
             initial_dimension: 8,
             dim_min: 8,
             dim_max: 8,
@@ -610,17 +637,38 @@ pub fn required_work(params: &NetworkParams, ancestors: &[Header]) -> Result<Wor
     if ancestors.is_empty() {
         return Err(Error::BadParent);
     }
+    let parent_height = ancestors.len() as u64 - 1;
+    let anchor = if parent_height >= 1 {
+        Some(&ancestors[1])
+    } else {
+        None
+    };
+    required_work_for(
+        params,
+        parent_height,
+        anchor,
+        ancestors.last().expect("ancestors is not empty"),
+    )
+}
+
+/// Work required of the child of a block at `parent_height`.
+/// `anchor` is the height-1 header on that same chain when `parent_height` is
+/// at least 1. Height 1 uses the launch target.
+pub fn required_work_for(
+    params: &NetworkParams,
+    parent_height: u64,
+    anchor: Option<&Header>,
+    parent: &Header,
+) -> Result<WorkParams, Error> {
     let fixed = WorkParams {
         dimension: params.initial_dimension,
         f_millis: params.initial_f_millis,
         lottery_target: params.initial_target,
     };
-    if ancestors.len() < 2 {
+    if parent_height == 0 {
         return Ok(fixed);
     }
-    let anchor = &ancestors[1];
-    let parent = ancestors.last().unwrap();
-    let parent_height = ancestors.len() as u64 - 1;
+    let anchor = anchor.ok_or(Error::BadParent)?;
     let height_diff = parent_height - 1;
     Ok(WorkParams {
         lottery_target: asert_target(
