@@ -1,5 +1,6 @@
 //! Desktop shell. Starts a mainnet node on 127.0.0.1:18621 and leaves it running.
-//! The wallet listens for peers and remembers addresses other nodes share.
+//! The wallet listens for peers and remembers public addresses that worked.
+//! It does not publish a private network address.
 //! `seeds.txt` in the app data directory is still dialed. The Railway address
 //! is not compiled in. Devnet and testnet stay on the CLI. Wallet RPC stays
 //! on this computer.
@@ -38,6 +39,9 @@ fn start_mainnet(app: &tauri::AppHandle) -> Result<Node, String> {
         listen_public: true,
         threads: 0,
         eco: false,
+        public_addr: std::env::var("CANARY_PUBLIC_ADDR")
+            .ok()
+            .filter(|value| !value.trim().is_empty()),
     })
 }
 

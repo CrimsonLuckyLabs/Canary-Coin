@@ -42,6 +42,11 @@ pub struct NodeConfig {
     pub threads: usize,
     /// Sleep after each ticket so the process uses about a quarter of a core.
     pub eco: bool,
+    /// Address other nodes can dial, when this machine's own address is not
+    /// public. A Railway seed sets the proxy host and its public port.
+    /// Empty means this node advertises itself only if a public interface
+    /// address exists.
+    pub public_addr: Option<String>,
 }
 
 struct MinerStats {
@@ -177,12 +182,14 @@ impl Node {
         } else {
             "/ip4/127.0.0.1/tcp/0".to_string()
         };
+        let public_addr = config.public_addr.clone();
         let net = match spawn(
             hooks(shared.clone()),
             shared.peers.clone(),
             shared.banned.clone(),
             &listen_on,
             &identity,
+            public_addr.clone(),
         ) {
             Ok(net) => net,
             Err(err) if config.listen_public => spawn(
@@ -191,6 +198,7 @@ impl Node {
                 shared.banned.clone(),
                 "/ip4/0.0.0.0/tcp/0",
                 &identity,
+                public_addr,
             )
             .map_err(|fallback| format!("{err}; {fallback}"))?,
             Err(err) => return Err(err),
@@ -203,6 +211,7 @@ impl Node {
             }
         }
         let peers_path = config.datadir.join("peers.txt");
+        let _ = scrub_peer_file(&peers_path);
         if let Ok(remembered) = read_seed_file(&peers_path) {
             for peer in remembered {
                 if let Some(addr) = resolve_seed(&peer, p2p_port) {
@@ -860,19 +869,32 @@ pub fn read_seed_file(path: &Path) -> Result<Vec<String>, String> {
     }
 }
 
-/// Remember dialable peers. The wallet RPC port and the explorer port are ignored.
+/// Drop remembered addresses that other nodes cannot dial.
+pub fn scrub_peer_file(path: &Path) -> Result<(), String> {
+    merge_peer_file(path, &[])
+}
+
+/// Remember addresses that were actually reachable. Private and carrier-grade
+/// addresses are left out, and so are the wallet and explorer ports.
 pub fn merge_peer_file(path: &Path, addrs: &[String]) -> Result<(), String> {
-    let mut known = read_seed_file(path).unwrap_or_default();
-    let mut changed = false;
+    let original = read_seed_file(path).unwrap_or_default();
+    let mut known = Vec::new();
+    for addr in original {
+        if let Some(addr) = canary_p2p::shareable_peer(&addr) {
+            if !known.contains(&addr) {
+                known.push(addr);
+            }
+        }
+    }
+    let mut changed = known.len() != read_seed_file(path).unwrap_or_default().len();
     for addr in addrs {
-        let addr = addr.trim();
-        if addr.is_empty() || known.iter().any(|have| have == addr) {
+        let Some(addr) = canary_p2p::shareable_peer(addr) else {
+            continue;
+        };
+        if known.iter().any(|have| have == &addr) {
             continue;
         }
-        if addr.contains("/tcp/18621") || addr.contains("/tcp/18622") {
-            continue;
-        }
-        known.push(addr.to_string());
+        known.push(addr);
         changed = true;
     }
     if !changed {
@@ -967,6 +989,7 @@ pub fn run_devnet() -> Result<String, String> {
         listen_public: false,
         threads: 0,
         eco: false,
+        public_addr: None,
     };
     let a = Node::start(mk("a"))?;
     let b = Node::start(mk("b"))?;
@@ -1066,6 +1089,7 @@ pub fn run_testnet_sample() -> Result<String, String> {
         listen_public: false,
         threads: 0,
         eco: false,
+        public_addr: None,
     };
     let a = Node::start(mk("a"))?;
     let b = Node::start(mk("b"))?;
@@ -1178,6 +1202,7 @@ mod tests {
             listen_public: false,
             threads: 1,
             eco: false,
+            public_addr: None,
         };
         let first = Node::start(config()).unwrap();
         let first_id = peer_of(first.listen());
@@ -1213,6 +1238,7 @@ mod tests {
             listen_public: false,
             threads: 0,
             eco: false,
+            public_addr: None,
         })
         .expect("mainnet starts");
         let bound = node
@@ -1267,6 +1293,7 @@ mod tests {
             listen_public: false,
             threads: 0,
             eco: false,
+            public_addr: None,
         });
         let node = started.expect("pinned mainnet starts");
         assert!(!node
@@ -1295,6 +1322,7 @@ mod tests {
             listen_public: false,
             threads: 0,
             eco: false,
+            public_addr: None,
         });
         match started {
             Err(err) => assert!(err.contains("missing honeypot"), "{err}"),
@@ -1390,22 +1418,37 @@ mod tests {
     }
 
     #[test]
-    fn remembered_peers_skip_wallet_and_explorer_ports() {
+    fn remembered_peers_keep_a_public_address_and_drop_a_private_one() {
         let path = std::env::temp_dir().join(format!("canary-peers-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&path);
+        let dir = std::env::temp_dir().join(format!("canary-peers-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = canary_p2p::load_or_create_keypair(&dir.join("p2p.key"))
+            .unwrap()
+            .public()
+            .to_peer_id();
+        let public = format!("/ip4/1.1.1.1/tcp/18620/p2p/{id}");
+        std::fs::write(
+            &path,
+            format!("# old\n/ip4/10.0.0.8/tcp/18620/p2p/{id}\n/ip4/192.168.0.4/tcp/18620/p2p/{id}\n"),
+        )
+        .unwrap();
         super::merge_peer_file(
             &path,
             &[
-                "/ip4/10.0.0.8/tcp/18620/p2p/12D3KooW".into(),
-                "/ip4/10.0.0.8/tcp/18621/p2p/12D3KooW".into(),
-                "/ip4/10.0.0.8/tcp/18622/p2p/12D3KooW".into(),
-                "/ip4/10.0.0.8/tcp/18620/p2p/12D3KooW".into(),
+                format!("/ip4/10.0.0.8/tcp/18620/p2p/{id}"),
+                format!("/ip4/1.1.1.1/tcp/18621/p2p/{id}"),
+                format!("/ip4/1.1.1.1/tcp/18622/p2p/{id}"),
+                public.clone(),
+                public.clone(),
             ],
         )
         .unwrap();
         let lines = super::read_seed_file(&path).unwrap();
-        assert_eq!(lines, vec!["/ip4/10.0.0.8/tcp/18620/p2p/12D3KooW".to_string()]);
+        assert_eq!(lines, vec![public]);
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1422,6 +1465,7 @@ mod tests {
             listen_public: false,
             threads: 0,
             eco: false,
+            public_addr: None,
         })
         .expect("devnet starts");
         let first = node

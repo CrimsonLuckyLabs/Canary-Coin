@@ -60,6 +60,12 @@ enum Command {
         /// Cap the miner at about a quarter of one core.
         #[arg(long)]
         eco: bool,
+        /// Address other nodes can dial. A Railway seed uses the public proxy
+        /// host and port, for example iriguchi.proxy.rlwy.net:29867. The
+        /// container port is not that port. Unset, a node advertises itself
+        /// only when its own interface address is public.
+        #[arg(long)]
+        public_addr: Option<String>,
         /// Read-only explorer, for example 127.0.0.1:18622. Not the wallet RPC.
         #[arg(long)]
         explorer: Option<String>,
@@ -146,6 +152,7 @@ fn run(cli: Cli) -> Result<(), String> {
             listen_public,
             threads,
             eco,
+            public_addr,
             explorer,
         } => {
             let params = params_for(&network)?;
@@ -164,6 +171,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 listen_public,
                 threads,
                 eco,
+                public_addr: public_addr
+                    .or_else(|| std::env::var("CANARY_PUBLIC_ADDR").ok())
+                    .filter(|value| !value.trim().is_empty()),
             })?;
             println!("{} node", params.name);
             println!("p2p  {}", node.listen());
