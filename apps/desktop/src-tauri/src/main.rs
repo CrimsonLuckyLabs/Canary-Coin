@@ -2,6 +2,10 @@
 //! Peers come from `seeds.txt` in the app data directory. The Railway address
 //! is not compiled in. Devnet and testnet stay on the CLI.
 
+// A release Windows binary is a GUI program, so Explorer does not open a
+// console. Debug builds stay console apps, which is the usual Tauri setup.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use canary_consensus::NetworkParams;
 use canary_node::{read_seed_file, Node, NodeConfig};
 use std::sync::Mutex;
