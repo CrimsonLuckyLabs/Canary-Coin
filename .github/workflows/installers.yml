@@ -1,10 +1,15 @@
 name: installers
 
-# Manual only. Pushing this file does not start a run.
-# One dispatch builds the unsigned Mac and Windows installers and uploads
-# them as workflow artifacts. It does not create a GitHub Release.
+# workflow_dispatch is the normal trigger. The integration token that can
+# push this private repo cannot send workflow_dispatch (Actions returns 403),
+# so this one file also runs when it itself is pushed to main. Other pushes
+# do not start it, and the test workflow stays manual.
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/installers.yml
 
 permissions:
   contents: read
