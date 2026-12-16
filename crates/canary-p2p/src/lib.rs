@@ -66,6 +66,28 @@ struct NetBehaviour {
     gossip: gossipsub::Behaviour,
 }
 
+/// A header batch from a peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderPlan {
+    /// The bytes are not a linked header chain, or they break a checkpoint.
+    Reject,
+    /// Linked headers whose parent we have not stored. Ask further back.
+    Earlier,
+    /// Download the block at this height on the peer's chain.
+    Fetch(u64),
+}
+
+/// What the node did with a block body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockTake {
+    /// Stored, including a side branch that does not replace the tip yet.
+    Saved,
+    /// Kept aside because its parent is not here yet.
+    NeedParent,
+    /// Failed validation. The peer is banned.
+    Rejected,
+}
+
 #[derive(Clone, Debug)]
 pub struct Tip {
     pub network: u32,
@@ -75,14 +97,14 @@ pub struct Tip {
 }
 
 pub struct Hooks {
-    pub on_block: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+    pub on_block: Arc<dyn Fn(Vec<u8>) -> BlockTake + Send + Sync>,
     pub on_tx: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
     pub tip: Arc<dyn Fn() -> Tip + Send + Sync>,
     pub block_at: Arc<dyn Fn(u64) -> Option<Vec<u8>> + Send + Sync>,
     /// Encoded headers from `from`, at most `count`.
     pub headers_at: Arc<dyn Fn(u64, u16) -> Vec<Vec<u8>> + Send + Sync>,
-    /// False means the header batch does not link. The peer is banned.
-    pub check_headers: Arc<dyn Fn(&[Vec<u8>]) -> bool + Send + Sync>,
+    /// What to do with a header batch. A competing branch is not a ban.
+    pub check_headers: Arc<dyn Fn(&[Vec<u8>]) -> HeaderPlan + Send + Sync>,
     /// Dialable peer addresses learned from the network. The node stores them.
     pub on_addrs: Arc<dyn Fn(&[String]) + Send + Sync>,
     pub stop: Arc<AtomicBool>,
@@ -291,7 +313,8 @@ async fn run(
     let mut announced = false;
     let mut self_listen: Option<String> = None;
     let mut known: Vec<String> = Vec::new();
-    let mut header_wait: HashMap<PeerId, Instant> = HashMap::new();
+    let mut header_wait: HashMap<PeerId, HeaderAsk> = HashMap::new();
+    let mut block_cursor: HashMap<PeerId, BlockAsk> = HashMap::new();
     let mut next_peers = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
         tokio::select! {
@@ -325,6 +348,7 @@ async fn run(
                         remember(&peers, peer_id, false);
                         book.heights.remove(&peer_id);
                         header_wait.remove(&peer_id);
+                        block_cursor.remove(&peer_id);
                     }
                     SwarmEvent::Behaviour(NetBehaviourEvent::Proto(request_response::Event::Message { peer, message, .. })) => {
                         if !book.note(peer) {
@@ -343,6 +367,7 @@ async fn run(
                                     &mut swarm,
                                     &mut book,
                                     &mut header_wait,
+                                    &mut block_cursor,
                                     peer,
                                     response,
                                 ) {
@@ -412,10 +437,15 @@ async fn run(
                         continue;
                     }
                     let remote = book.heights.get(&peer).copied().unwrap_or(0);
-                    if remote > local.height.saturating_add(1) {
-                        request_headers(&mut swarm, &mut header_wait, peer, local.height + 1);
-                    } else if remote > local.height {
-                        swarm.behaviour_mut().proto.send_request(&peer, Req::GetBlock { height: local.height + 1 });
+                    if let Some(ask) = block_cursor.get(&peer).copied() {
+                        if remote >= ask.height && ask.sent.elapsed() >= Duration::from_secs(5) {
+                            request_block(&mut swarm, &mut block_cursor, peer, ask.height);
+                        }
+                        continue;
+                    }
+                    if remote > local.height {
+                        let from = local.height.saturating_sub(31).max(1);
+                        request_headers(&mut swarm, &mut header_wait, peer, from);
                     } else {
                         swarm.behaviour_mut().proto.send_request(&peer, Req::Status);
                     }
@@ -694,7 +724,7 @@ fn answer(hooks: &Hooks, request: Req) -> Resp {
         }
         Req::Block { checksum, body } => {
             if body.len() <= 4 * 1024 * 1024 && blake3_32(&body) == checksum {
-                (hooks.on_block)(body);
+                let _ = (hooks.on_block)(body);
             }
             Resp::Ack
         }
@@ -707,32 +737,67 @@ fn answer(hooks: &Hooks, request: Req) -> Resp {
     }
 }
 
+#[derive(Clone, Copy)]
+struct HeaderAsk {
+    sent: Instant,
+    from: u64,
+}
+
+#[derive(Clone, Copy)]
+struct BlockAsk {
+    sent: Instant,
+    height: u64,
+}
+
 fn request_headers(
     swarm: &mut libp2p::Swarm<NetBehaviour>,
-    waiting: &mut HashMap<PeerId, Instant>,
+    waiting: &mut HashMap<PeerId, HeaderAsk>,
     peer: PeerId,
     from: u64,
 ) {
-    if let Some(sent) = waiting.get(&peer) {
-        if sent.elapsed() < Duration::from_secs(5) {
+    if let Some(ask) = waiting.get(&peer) {
+        if ask.sent.elapsed() < Duration::from_secs(5) {
             return;
         }
     }
-    swarm.behaviour_mut().proto.send_request(
-        &peer,
-        Req::GetHeaders {
+    swarm
+        .behaviour_mut()
+        .proto
+        .send_request(&peer, Req::GetHeaders { from, count: 32 });
+    waiting.insert(
+        peer,
+        HeaderAsk {
+            sent: Instant::now(),
             from,
-            count: 32,
         },
     );
-    waiting.insert(peer, Instant::now());
+}
+
+fn request_block(
+    swarm: &mut libp2p::Swarm<NetBehaviour>,
+    cursor: &mut HashMap<PeerId, BlockAsk>,
+    peer: PeerId,
+    height: u64,
+) {
+    swarm
+        .behaviour_mut()
+        .proto
+        .send_request(&peer, Req::GetBlock { height });
+    cursor.insert(
+        peer,
+        BlockAsk {
+            sent: Instant::now(),
+            height,
+        },
+    );
 }
 
 fn handle_response(
     hooks: &Hooks,
     swarm: &mut libp2p::Swarm<NetBehaviour>,
     book: &mut PeerBook,
-    header_wait: &mut HashMap<PeerId, Instant>,
+    header_wait: &mut HashMap<PeerId, HeaderAsk>,
+    block_cursor: &mut HashMap<PeerId, BlockAsk>,
     peer: PeerId,
     response: Resp,
 ) -> bool {
@@ -741,56 +806,87 @@ fn handle_response(
         Resp::Status {
             network,
             genesis,
+            tip,
             height,
-            ..
         } => {
             if network != local.network || genesis != local.genesis {
                 book.punish(peer, 100);
                 return false;
             }
             book.heights.insert(peer, height);
-            if height > local.height.saturating_add(1) {
-                request_headers(swarm, header_wait, peer, local.height + 1);
-            } else if height > local.height {
-                swarm.behaviour_mut().proto.send_request(
-                    &peer,
-                    Req::GetBlock {
-                        height: local.height + 1,
-                    },
-                );
+            let different = tip != local.hash;
+            if height > local.height || (height == local.height && different) {
+                let from = if height > local.height && !different {
+                    local.height + 1
+                } else {
+                    local.height.saturating_sub(31).max(1)
+                };
+                request_headers(swarm, header_wait, peer, from);
             }
             true
         }
         Resp::Headers { items } => {
-            header_wait.remove(&peer);
-            if items.len() > 32 || !(hooks.check_headers)(&items) {
-                book.punish(peer, 100);
-                return false;
+            let asked = header_wait
+                .remove(&peer)
+                .map(|ask| ask.from)
+                .unwrap_or(local.height.saturating_add(1));
+            match (hooks.check_headers)(&items) {
+                HeaderPlan::Reject => {
+                    book.punish(peer, 100);
+                    return false;
+                }
+                HeaderPlan::Earlier => {
+                    if asked <= 1 {
+                        book.punish(peer, 100);
+                        return false;
+                    }
+                    request_headers(swarm, header_wait, peer, asked.saturating_sub(32).max(1));
+                }
+                HeaderPlan::Fetch(height) => {
+                    request_block(swarm, block_cursor, peer, height);
+                }
             }
-            swarm.behaviour_mut().proto.send_request(
-                &peer,
-                Req::GetBlock {
-                    height: local.height + 1,
-                },
-            );
             true
         }
         Resp::Block { checksum, body } => {
-            if body.len() <= 4 * 1024 * 1024 && blake3_32(&body) == checksum {
-                (hooks.on_block)(body);
-            }
-            let local = (hooks.tip)();
-            if book.heights.get(&peer).copied().unwrap_or(0) > local.height {
-                swarm.behaviour_mut().proto.send_request(
-                    &peer,
-                    Req::GetBlock {
-                        height: local.height + 1,
-                    },
-                );
+            let take = if body.len() <= 4 * 1024 * 1024 && blake3_32(&body) == checksum {
+                (hooks.on_block)(body)
+            } else {
+                BlockTake::Rejected
+            };
+            match take {
+                BlockTake::Saved => {
+                    if let Some(ask) = block_cursor.get(&peer).copied() {
+                        let next = ask.height.saturating_add(1);
+                        let remote = book.heights.get(&peer).copied().unwrap_or(0);
+                        if remote >= next {
+                            request_block(swarm, block_cursor, peer, next);
+                        } else {
+                            block_cursor.remove(&peer);
+                        }
+                    }
+                }
+                BlockTake::NeedParent => {
+                    let height = block_cursor
+                        .get(&peer)
+                        .map(|ask| ask.height)
+                        .unwrap_or(local.height.saturating_add(1));
+                    block_cursor.remove(&peer);
+                    if height > 1 {
+                        request_headers(swarm, header_wait, peer, height.saturating_sub(32).max(1));
+                    }
+                }
+                BlockTake::Rejected => {
+                    book.punish(peer, 100);
+                    return false;
+                }
             }
             true
         }
-        Resp::Ack | Resp::Missing => true,
+        Resp::Ack | Resp::Missing => {
+            block_cursor.remove(&peer);
+            true
+        }
     }
 }
 

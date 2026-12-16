@@ -1011,6 +1011,73 @@ fn coinbase_extra_commits_the_height_once_the_rule_starts() {
     assert_ne!(one.txs[0].txid(), two.txs[0].txid());
 }
 
+#[test]
+fn a_longer_competing_branch_replaces_the_shorter_one() {
+    let payout = Wallet::new(11).script();
+    let mut short = Chain::open(NetworkParams::devnet());
+    let short_one = mine_to(&short, payout.clone(), 1, vec![]);
+    apply(&mut short, short_one);
+    let short_two = mine_to(&short, payout.clone(), 2, vec![]);
+    apply(&mut short, short_two);
+    assert_eq!(short.height(), 2);
+
+    let mut long = Chain::open(NetworkParams::devnet());
+    let long_one = mine_to(&long, payout.clone(), 3, vec![]);
+    apply(&mut long, long_one);
+    let long_two = mine_to(&long, payout.clone(), 4, vec![]);
+    apply(&mut long, long_two);
+    let long_three = mine_to(&long, payout.clone(), 5, vec![]);
+    apply(&mut long, long_three);
+    assert_eq!(long.height(), 3);
+
+    let mut switched = false;
+    for hash in long.canon_hashes().into_iter().skip(1) {
+        let block = long.block(&hash).unwrap().clone();
+        let applied = short.consider(block, long.tip_time()).unwrap();
+        if applied.result == ApplyResult::Reorg {
+            switched = true;
+        }
+    }
+    assert!(switched);
+    assert_eq!(short.height(), 3);
+    assert_eq!(short.tip(), long.tip());
+}
+
+#[test]
+fn equal_work_keeps_the_lower_header_hash() {
+    let payout = Wallet::new(12).script();
+    let mut base = Chain::open(NetworkParams::devnet());
+    let parent = mine_to(&base, payout.clone(), 1, vec![]);
+    apply(&mut base, parent.clone());
+    let time = stamp(&base);
+    let left = base
+        .mine_on(&parent.hash(), payout.clone(), 2, time, vec![], 64)
+        .unwrap();
+    let right = base
+        .mine_on(&parent.hash(), payout, 3, time, vec![], 64)
+        .unwrap();
+    let (low, high) = if left.hash() < right.hash() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+
+    let mut chain = Chain::open(NetworkParams::devnet());
+    apply(&mut chain, parent.clone());
+    let first = chain.consider(high.clone(), high.header.time).unwrap();
+    assert_eq!(first.result, ApplyResult::Extended);
+    let second = chain.consider(low.clone(), low.header.time).unwrap();
+    assert_eq!(second.result, ApplyResult::Reorg);
+    assert_eq!(chain.tip(), low.hash());
+
+    let mut other = Chain::open(NetworkParams::devnet());
+    apply(&mut other, parent);
+    apply(&mut other, low.clone());
+    let stay = other.consider(high.clone(), high.header.time).unwrap();
+    assert_eq!(stay.result, ApplyResult::Side);
+    assert_eq!(other.tip(), low.hash());
+}
+
 fn strip_comments(src: &str) -> String {
     let mut out = String::new();
     let bytes = src.as_bytes();

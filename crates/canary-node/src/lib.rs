@@ -10,7 +10,7 @@ mod rpc;
 use canary_consensus::{ApplyResult, Block, Chain, NetworkParams, OutPoint, Script, Tx};
 use canary_crypto::KdfParams;
 use canary_mempool::Mempool;
-use canary_p2p::{spawn, Cmd, Hooks, Net, Tip};
+use canary_p2p::{spawn, BlockTake, Cmd, HeaderPlan, Hooks, Net, Tip};
 use canary_primitives::Hash;
 use canary_storage::Store;
 use canary_wallet::{script_from_address, Wallet};
@@ -305,8 +305,13 @@ fn hooks(shared: Arc<Shared>) -> Hooks {
     let check = shared.clone();
     Hooks {
         on_block: Arc::new(move |body| {
-            if let Ok(block) = Block::decode(&body) {
-                let _ = blocks.accept_block(block);
+            let Ok(block) = Block::decode(&body) else {
+                return BlockTake::Rejected;
+            };
+            match blocks.accept_block(block) {
+                Ok(ApplyResult::Orphan) => BlockTake::NeedParent,
+                Ok(_) => BlockTake::Saved,
+                Err(_) => BlockTake::Rejected,
             }
         }),
         on_tx: Arc::new(move |body| {
@@ -343,7 +348,7 @@ fn hooks(shared: Arc<Shared>) -> Hooks {
             }
             out
         }),
-        check_headers: Arc::new(move |items| headers_link(&check, items)),
+        check_headers: Arc::new(move |items| plan_headers(&check, items)),
         on_addrs: {
             let shared = shared.clone();
             Arc::new(move |addrs| {
@@ -359,39 +364,61 @@ fn hooks(shared: Arc<Shared>) -> Hooks {
     }
 }
 
-fn headers_link(shared: &Shared, items: &[Vec<u8>]) -> bool {
+fn plan_headers(shared: &Shared, items: &[Vec<u8>]) -> HeaderPlan {
     let chain = shared.chain.lock().unwrap();
-    headers_link_chain(&chain, items)
+    plan_header_chain(&chain, items)
 }
 
-/// A header batch may arrive after this node has already moved forward.
-/// Headers that still match the chain are a stale reply, not a bad peer.
-/// A header that disagrees with a block we already have is rejected.
-fn headers_link_chain(chain: &Chain, items: &[Vec<u8>]) -> bool {
+/// Height of a stored block, including one that is only on a side branch.
+fn located_height(chain: &Chain, hash: canary_primitives::Hash) -> Option<u64> {
+    if let Some(height) = chain.height_of_hash(&hash) {
+        return Some(height);
+    }
+    let mut hash = hash;
+    let mut steps = 0u64;
+    for _ in 0..64 {
+        let block = chain.block(&hash)?;
+        let prev = block.header.prev;
+        if let Some(height) = chain.height_of_hash(&prev) {
+            return Some(height.saturating_add(1).saturating_add(steps));
+        }
+        hash = prev;
+        steps += 1;
+    }
+    None
+}
+
+/// A linked header chain is kept even when it forks off the tip. The next
+/// download is the first header we do not already have. Broken bytes, a
+/// broken link inside the batch, or a checkpoint miss are rejected.
+fn plan_header_chain(chain: &Chain, items: &[Vec<u8>]) -> HeaderPlan {
     if items.is_empty() {
-        return true;
+        return HeaderPlan::Fetch(chain.height().saturating_add(1));
     }
-    let Ok(first) = Block::decode_header(&items[0]) else {
-        return false;
-    };
-    if first.network_id != chain.params().network_id {
-        return false;
+    if items.len() > 32 {
+        return HeaderPlan::Reject;
     }
-    let (mut height, mut prev) = if let Some(parent_height) = chain.height_of_hash(&first.prev) {
-        (parent_height, first.prev)
-    } else if first.prev == chain.tip() {
-        (chain.height(), chain.tip())
-    } else {
-        return false;
-    };
+    let mut headers = Vec::with_capacity(items.len());
     for raw in items {
         let Ok(header) = Block::decode_header(raw) else {
-            return false;
+            return HeaderPlan::Reject;
         };
-        height += 1;
-        if header.prev != prev || header.network_id != chain.params().network_id {
-            return false;
+        if header.network_id != chain.params().network_id {
+            return HeaderPlan::Reject;
         }
+        headers.push(header);
+    }
+    for pair in headers.windows(2) {
+        if pair[1].prev != pair[0].hash() {
+            return HeaderPlan::Reject;
+        }
+    }
+    let Some(mut height) = located_height(chain, headers[0].prev) else {
+        return HeaderPlan::Earlier;
+    };
+    let mut fetch = None;
+    for header in &headers {
+        height = height.saturating_add(1);
         if let Some((_, expect)) = chain
             .params()
             .checkpoints
@@ -399,20 +426,14 @@ fn headers_link_chain(chain: &Chain, items: &[Vec<u8>]) -> bool {
             .find(|(at, _)| *at == height)
         {
             if &header.hash() != expect {
-                return false;
+                return HeaderPlan::Reject;
             }
         }
-        if height <= chain.height() {
-            let Some(have) = chain.header_at(height) else {
-                return false;
-            };
-            if have.hash() != header.hash() {
-                return false;
-            }
+        if chain.block(&header.hash()).is_none() && fetch.is_none() {
+            fetch = Some(height);
         }
-        prev = header.hash();
     }
-    true
+    HeaderPlan::Fetch(fetch.unwrap_or_else(|| chain.height().saturating_add(1)))
 }
 
 fn autolock_loop(shared: Arc<Shared>) {
@@ -1121,6 +1142,7 @@ fn wait_until(label: &str, mut pred: impl FnMut() -> bool) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use canary_p2p::HeaderPlan;
 
     #[test]
     fn three_node_devnet_confirms_a_payment() {
@@ -1281,7 +1303,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_header_batch_still_matches_and_a_fork_does_not() {
+    fn a_stale_header_batch_is_kept_and_a_rival_branch_is_not_banned() {
         let params = NetworkParams::devnet();
         let payout = Script::PayToKey {
             scheme: canary_primitives::SchemeId::Falcon512,
@@ -1304,14 +1326,55 @@ mod tests {
                     .encode_header()
             })
             .collect();
-        assert!(super::headers_link_chain(&chain, &headers));
-        assert!(super::headers_link_chain(&chain, &headers[..1]));
+        assert_eq!(
+            super::plan_header_chain(&chain, &headers),
+            HeaderPlan::Fetch(4)
+        );
+        assert_eq!(
+            super::plan_header_chain(&chain, &headers[..1]),
+            HeaderPlan::Fetch(4)
+        );
         let parent = chain.canon_hashes()[1];
         let time = chain.tip_time() + params.target_spacing_ms;
         let rival = chain
-            .mine_on(&parent, payout, 90, time, vec![], 64)
+            .mine_on(&parent, payout.clone(), 90, time, vec![], 64)
             .unwrap();
-        assert!(!super::headers_link_chain(&chain, &[rival.encode_header()]));
+        assert_eq!(
+            super::plan_header_chain(&chain, &[rival.encode_header()]),
+            HeaderPlan::Fetch(2)
+        );
+        let mut broken = rival.encode_header();
+        broken.extend_from_slice(&headers[2]);
+        assert_eq!(
+            super::plan_header_chain(&chain, &[broken]),
+            HeaderPlan::Reject
+        );
+        let mut other = Chain::open(params.clone());
+        let foreign = other
+            .mine(
+                payout.clone(),
+                7,
+                other.tip_time() + params.target_spacing_ms,
+                vec![],
+                48,
+            )
+            .unwrap();
+        other
+            .consider(foreign.clone(), foreign.header.time)
+            .unwrap();
+        let child = other
+            .mine(
+                payout,
+                8,
+                other.tip_time() + params.target_spacing_ms,
+                vec![],
+                48,
+            )
+            .unwrap();
+        assert_eq!(
+            super::plan_header_chain(&chain, &[child.encode_header()]),
+            HeaderPlan::Earlier
+        );
     }
 
     #[test]
