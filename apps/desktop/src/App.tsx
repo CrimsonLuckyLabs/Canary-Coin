@@ -1212,16 +1212,19 @@ function backTarget(screen: Screen): Screen | null {
   }
 }
 
+/** The bird drawn in apps/site/index.html. Same shapes and colours. */
 function Bird() {
   return (
-    <svg className="bird" viewBox="0 0 64 64" aria-hidden="true">
-      <path fill="currentColor" d="M20 36 6 16h6l10 16L10 12h6l12 20z" />
-      <ellipse cx="34" cy="38" rx="12" ry="14" fill="currentColor" />
-      <circle cx="44" cy="22" r="8" fill="currentColor" />
-      <path fill="currentColor" d="M50 20 60 22 50 25.5z" />
-      <path fill="#111111" d="M26 36c7-9 16-8 18 2-8 6-16 4-18-2z" />
-      <circle cx="46" cy="20" r="1.5" fill="#111111" />
-      <path fill="currentColor" d="M30 51v7h-2l3 4 3-4h-2v-7zM38 51v7h-2l3 4 3-4h-2v-7z" />
+    <svg className="bird" viewBox="0 0 180 200" aria-hidden="true">
+      <ellipse cx="92" cy="186" rx="36" ry="8" fill="#1a1c12" opacity="0.4" />
+      <path d="M74 150v28M62 178h22M112 152v26M100 178h22" stroke="#e07a1f" strokeWidth="4" strokeLinecap="round" />
+      <ellipse cx="96" cy="118" rx="46" ry="38" fill="#FDD303" stroke="#14160c" strokeWidth="5" />
+      <path d="M68 114q26 20 48 2" fill="none" stroke="#14160c" strokeWidth="4" strokeLinecap="round" />
+      <circle cx="62" cy="78" r="28" fill="#FDD303" stroke="#14160c" strokeWidth="5" />
+      <path d="M40 76 L16 84 L40 92 Z" fill="#e07a1f" stroke="#14160c" strokeWidth="3" strokeLinejoin="round" />
+      <circle cx="52" cy="72" r="5.5" fill="#14160c" />
+      <circle cx="54" cy="70" r="1.8" fill="#fff" />
+      <path d="M44 90q12 10 22 0" fill="none" stroke="#14160c" strokeWidth="3" strokeLinecap="round" />
     </svg>
   );
 }

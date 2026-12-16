@@ -128,14 +128,14 @@ h1 {
 }
 
 .mark {
-  background: #111111;
-  border: 2px solid var(--yellow);
-  color: var(--yellow);
+  background: #fed304;
+  border: 2px solid #111111;
+  overflow: hidden;
 }
 
 .bird {
-  width: 40px;
-  height: 40px;
+  width: 44px;
+  height: 49px;
   display: block;
 }
 
