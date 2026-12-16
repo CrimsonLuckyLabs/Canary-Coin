@@ -975,7 +975,7 @@ export default function App() {
             <p>Banned this session: {net?.banned ?? 0}</p>
             <p className="muted">{net?.sync ?? "Peer height is known. A sync percent is not computed."}</p>
             {net?.listen && <p className="break muted">{net.listen}</p>}
-            <p className="muted">This wallet connects to public peers and remembers addresses that worked. It does not publish a private network address. A wallet with no public address still needs one public node for the first contact. The wallet connection stays on this computer.</p>
+            <p className="muted">This wallet starts with the public seed and remembers public addresses that worked. It does not publish a private network address. Without a port forward it cannot accept incoming connections. The wallet connection stays on this computer.</p>
             {net?.seeds && net.seeds.length > 0 && <p className="break">{net.seeds.join("\n")}</p>}
             {net?.remembered && net.remembered.length > 0 && <p className="break muted">{net.remembered.join("\n")}</p>}
             <form

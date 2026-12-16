@@ -15,7 +15,7 @@ use canary_primitives::Hash;
 use canary_storage::Store;
 use canary_wallet::{script_from_address, Wallet};
 use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -945,7 +945,13 @@ pub fn append_seed_line(path: &Path, seed: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-/// `seed` is a multiaddr, `host:port`, or a DNS name. DNS uses the network p2p port.
+/// The public seed written into a new desktop install. The hostname is kept
+/// so a change of the proxy address does not leave a stale IP behind.
+pub const PUBLIC_SEED: &str = "iriguchi.proxy.rlwy.net:29867";
+
+/// `seed` is a multiaddr, `host:port`, or a DNS name. A hostname stays a
+/// hostname. An IP is written as a numeric multiaddr. DNS uses the network
+/// p2p port when the line has no port.
 pub fn resolve_seed(seed: &str, default_port: u16) -> Option<String> {
     let seed = seed.trim();
     if seed.is_empty() || seed.starts_with('#') {
@@ -961,10 +967,16 @@ pub fn resolve_seed(seed: &str, default_port: u16) -> Option<String> {
         _ => (seed, default_port),
     };
     let host = host.trim_matches(['[', ']']);
-    let addr = (host, port).to_socket_addrs().ok()?.next()?;
-    match addr.ip() {
-        IpAddr::V4(ip) => Some(format!("/ip4/{ip}/tcp/{}", addr.port())),
-        IpAddr::V6(ip) => Some(format!("/ip6/{ip}/tcp/{}", addr.port())),
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(ip) => Some(format!("/ip4/{ip}/tcp/{port}")),
+            IpAddr::V6(ip) => Some(format!("/ip6/{ip}/tcp/{port}")),
+        };
+    }
+    if canary_p2p::acceptable_dns_name(host) {
+        Some(format!("/dns4/{host}/tcp/{port}"))
+    } else {
+        None
     }
 }
 
@@ -1402,6 +1414,17 @@ mod tests {
         assert_eq!(
             super::plan_header_chain(&chain, &[child.encode_header()]),
             HeaderPlan::Earlier
+        );
+    }
+
+    #[test]
+    fn a_hostname_seed_keeps_its_name() {
+        let dial = super::resolve_seed(super::PUBLIC_SEED, 18620).unwrap();
+        assert_eq!(dial, "/dns4/iriguchi.proxy.rlwy.net/tcp/29867");
+        assert!(super::resolve_seed("localhost:18620", 18620).is_none());
+        assert_eq!(
+            super::resolve_seed("1.1.1.1:18620", 9).as_deref(),
+            Some("/ip4/1.1.1.1/tcp/18620")
         );
     }
 

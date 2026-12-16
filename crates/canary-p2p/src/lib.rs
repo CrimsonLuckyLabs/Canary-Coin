@@ -47,6 +47,12 @@ enum Resp {
         genesis: [u8; 32],
         tip: [u8; 32],
         height: u64,
+        /// How this node sees the remote peer. Older nodes omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seen: Option<String>,
+        /// Address this node can be dialed at, when it has one. Older nodes omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reach: Option<String>,
     },
     Ack,
     Missing,
@@ -318,6 +324,9 @@ async fn run(
     let mut self_listen: Option<String> = None;
     let mut known: Vec<String> = Vec::new();
     let mut candidates: Vec<String> = Vec::new();
+    let mut hints: Vec<DialHint> = Vec::new();
+    let mut links: HashMap<PeerId, Link> = HashMap::new();
+    let mut learned_external: Option<String> = None;
     let mut header_wait: HashMap<PeerId, HeaderAsk> = HashMap::new();
     let mut block_cursor: HashMap<PeerId, BlockAsk> = HashMap::new();
     let mut next_peers = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -339,12 +348,29 @@ async fn run(
                             let _ = swarm.disconnect_peer_id(peer_id);
                         } else {
                             remember(&peers, peer_id, true);
+                            let remote = endpoint.get_remote_address().to_string();
+                            let dialed = hints
+                                .iter()
+                                .find(|hint| hint_matches(hint, &remote))
+                                .map(|hint| hint.original.clone());
+                            links.insert(
+                                peer_id,
+                                Link {
+                                    outgoing: endpoint.is_dialer(),
+                                    remote: remote.clone(),
+                                    dialed: dialed.clone(),
+                                },
+                            );
                             if endpoint.is_dialer() {
-                                let mut addr = endpoint.get_remote_address().clone();
-                                if !addr.iter().any(|proto| matches!(proto, Protocol::P2p(_))) {
-                                    addr.push(Protocol::P2p(peer_id));
-                                }
-                                prove_addr(&mut swarm, &hooks, &mut known, &mut candidates, &addr.to_string());
+                                let remember = remembered_after_dial(&hints, &remote, peer_id);
+                                hints.retain(|hint| !hint_matches(hint, &remote));
+                                prove_addr(
+                                    &mut swarm,
+                                    &hooks,
+                                    &mut known,
+                                    &mut candidates,
+                                    &remember,
+                                );
                             }
                             swarm.behaviour_mut().proto.send_request(&peer_id, Req::Status);
                         }
@@ -354,6 +380,7 @@ async fn run(
                         book.heights.remove(&peer_id);
                         header_wait.remove(&peer_id);
                         block_cursor.remove(&peer_id);
+                        links.remove(&peer_id);
                     }
                     SwarmEvent::Behaviour(NetBehaviourEvent::Proto(request_response::Event::Message { peer, message, .. })) => {
                         if !book.note(peer) {
@@ -363,7 +390,30 @@ async fn run(
                         }
                         match message {
                             request_response::Message::Request { request, channel, .. } => {
-                                let resp = answer(&hooks, request);
+                                let (seen, reach) = if matches!(request, Req::Status) {
+                                    let seen = links.get(&peer).map(seen_for_peer);
+                                    let discovered = if public_addr.is_none()
+                                        && learned_external.is_none()
+                                    {
+                                        discovered_ip()
+                                    } else {
+                                        None
+                                    };
+                                    let reach = self_listen.as_deref().and_then(|listen| {
+                                        advertise_self(
+                                            listen,
+                                            discovered,
+                                            public_addr.as_deref(),
+                                            learned_external.as_deref(),
+                                        )
+                                        .into_iter()
+                                        .next()
+                                    });
+                                    (seen, reach)
+                                } else {
+                                    (None, None)
+                                };
+                                let resp = answer(&hooks, request, seen, reach);
                                 let _ = swarm.behaviour_mut().proto.send_response(channel, resp);
                             }
                             request_response::Message::Response { response, .. } => {
@@ -373,6 +423,11 @@ async fn run(
                                     &mut book,
                                     &mut header_wait,
                                     &mut block_cursor,
+                                    &mut known,
+                                    &mut candidates,
+                                    &links,
+                                    &mut learned_external,
+                                    self_listen.as_deref(),
                                     peer,
                                     response,
                                 ) {
@@ -412,6 +467,7 @@ async fn run(
                                 candidates.push(addr);
                             }
                         }
+                        note_dial(&mut hints, &text);
                         dial_text(&mut swarm, &text);
                     }
                     Cmd::AnnounceBlock(body) => {
@@ -438,9 +494,10 @@ async fn run(
                     &peers_topic,
                     self_listen.as_deref(),
                     public_addr.as_deref(),
+                    learned_external.as_deref(),
                     &known,
                 );
-                redial(&mut swarm, &known, &candidates);
+                redial(&mut swarm, &known, &candidates, &hints);
             }
             _ = tokio::time::sleep(Duration::from_millis(400)) => {
                 if hooks.stop.load(Ordering::Relaxed) {
@@ -496,6 +553,156 @@ fn on_gossip(hooks: &Hooks, swarm: &mut libp2p::Swarm<NetBehaviour>, data: &[u8]
                 },
             );
         }
+    }
+}
+
+struct Link {
+    outgoing: bool,
+    remote: String,
+    /// Hostname we dialed, when the connected socket is only its resolved IP.
+    dialed: Option<String>,
+}
+
+struct DialHint {
+    original: String,
+    expanded: Vec<String>,
+}
+
+fn note_dial(hints: &mut Vec<DialHint>, text: &str) {
+    let Ok(addr) = text.parse::<Multiaddr>() else {
+        return;
+    };
+    let dns = addr.iter().any(|proto| {
+        matches!(
+            proto,
+            Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_)
+        )
+    });
+    if !dns {
+        return;
+    }
+    if hints.iter().any(|hint| hint.original == text) {
+        return;
+    }
+    hints.push(DialHint {
+        original: text.to_string(),
+        expanded: expand_for_dial(text),
+    });
+    if hints.len() > 32 {
+        let drop_n = hints.len() - 32;
+        hints.drain(0..drop_n);
+    }
+}
+
+fn hint_matches(hint: &DialHint, remote: &str) -> bool {
+    let Some(remote) = socket_of(remote) else {
+        return false;
+    };
+    hint.expanded
+        .iter()
+        .chain(std::iter::once(&hint.original))
+        .any(|addr| socket_of(addr) == Some(remote))
+}
+
+fn remembered_after_dial(hints: &[DialHint], remote: &str, peer: PeerId) -> String {
+    let matched = hints.iter().find(|hint| hint_matches(hint, remote));
+    let base = matched.map(|hint| hint.original.as_str()).unwrap_or(remote);
+    with_peer(base, peer)
+}
+
+fn with_peer(addr: &str, peer: PeerId) -> String {
+    if peer_in_addr(addr).is_some() {
+        addr.to_string()
+    } else {
+        format!("{addr}/p2p/{peer}")
+    }
+}
+
+fn seen_for_peer(link: &Link) -> String {
+    if link.outgoing {
+        if let Some(name) = &link.dialed {
+            return name.clone();
+        }
+    }
+    link.remote.clone()
+}
+
+/// The address peers can try to dial us at, from an address one peer observed.
+/// An outgoing connection's port is the ephemeral source port, so the listen
+/// port is kept. An incoming connection reached a real listen port, so both
+/// the address and the port are kept. Private addresses are not advertised.
+pub fn external_from_observation(
+    seen: &str,
+    outgoing: bool,
+    listen_port: u16,
+    peer: &PeerId,
+) -> Option<String> {
+    let (host, port) = host_and_port(seen)?;
+    if port == 0 || port == 18621 || port == 18622 {
+        return None;
+    }
+    let port = if outgoing { listen_port } else { port };
+    if port == 0 || port == 18621 || port == 18622 {
+        return None;
+    }
+    let built = match host {
+        Host::Ip(ip) => {
+            if !globally_routable(&ip) {
+                return None;
+            }
+            format_ip_addr(ip, port, peer)
+        }
+        Host::Dns(name) => {
+            if outgoing || !dns_name_ok(&name) {
+                return None;
+            }
+            format!("/dns4/{name}/tcp/{port}/p2p/{peer}")
+        }
+    };
+    let shared = shareable_peer(&built)?;
+    if peer_in_addr(&shared) != Some(*peer) {
+        return None;
+    }
+    Some(shared)
+}
+
+enum Host {
+    Ip(IpAddr),
+    Dns(String),
+}
+
+fn host_and_port(text: &str) -> Option<(Host, u16)> {
+    if let Ok(addr) = text.parse::<Multiaddr>() {
+        let mut host = None;
+        let mut port = None;
+        for proto in addr.iter() {
+            match proto {
+                Protocol::Ip4(ip) => host = Some(Host::Ip(IpAddr::V4(ip))),
+                Protocol::Ip6(ip) => host = Some(Host::Ip(IpAddr::V6(ip))),
+                Protocol::Dns(name) | Protocol::Dns4(name) | Protocol::Dns6(name) => {
+                    host = Some(Host::Dns(name.into_owned()));
+                }
+                Protocol::Tcp(value) => port = Some(value),
+                Protocol::P2p(_) => {}
+                _ => return None,
+            }
+        }
+        return Some((host?, port?));
+    }
+    let (host, port) = split_host_port(text)?;
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        Some((Host::Ip(ip), port))
+    } else if dns_name_ok(host) {
+        Some((Host::Dns(host.to_string()), port))
+    } else {
+        None
+    }
+}
+
+fn socket_of(text: &str) -> Option<(IpAddr, u16)> {
+    match host_and_port(text)? {
+        (Host::Ip(ip), port) => Some((ip, port)),
+        (Host::Dns(_), _) => None,
     }
 }
 
@@ -564,11 +771,17 @@ fn publish_peers(
     topic: &IdentTopic,
     listen: Option<&str>,
     public_addr: Option<&str>,
+    learned: Option<&str>,
     known: &[String],
 ) {
     let mut addrs = Vec::new();
     if let Some(listen) = listen {
-        addrs.extend(advertise_self(listen, discovered_ip(), public_addr));
+        addrs.extend(advertise_self(
+            listen,
+            discovered_ip(),
+            public_addr,
+            learned,
+        ));
     }
     for addr in known.iter().take(8) {
         if let Some(addr) = shareable_peer(addr) {
@@ -591,7 +804,12 @@ fn publish_peers(
         .publish(topic.clone(), body.into_bytes());
 }
 
-fn redial(swarm: &mut libp2p::Swarm<NetBehaviour>, known: &[String], candidates: &[String]) {
+fn redial(
+    swarm: &mut libp2p::Swarm<NetBehaviour>,
+    known: &[String],
+    candidates: &[String],
+    hints: &[DialHint],
+) {
     let connected: HashSet<PeerId> = swarm.connected_peers().copied().collect();
     if connected.len() >= MAX_PEERS {
         return;
@@ -613,6 +831,13 @@ fn redial(swarm: &mut libp2p::Swarm<NetBehaviour>, known: &[String], candidates:
         dial_text(swarm, addr);
         started += 1;
     }
+    for hint in hints {
+        if started == 2 || connected.len() + started >= MAX_PEERS {
+            break;
+        }
+        dial_text(swarm, &hint.original);
+        started += 1;
+    }
 }
 
 fn dial_text(swarm: &mut libp2p::Swarm<NetBehaviour>, text: &str) {
@@ -628,12 +853,22 @@ fn dial_text(swarm: &mut libp2p::Swarm<NetBehaviour>, text: &str) {
 /// this machine is used, with the port this process actually bound. A private
 /// or carrier-grade address is not advertised: the UDP path to 1.1.1.1
 /// returns that address on a home LAN and inside a container.
-fn advertise_self(listen: &str, discovered: Option<IpAddr>, public_addr: Option<&str>) -> Vec<String> {
+fn advertise_self(
+    listen: &str,
+    discovered: Option<IpAddr>,
+    public_addr: Option<&str>,
+    learned: Option<&str>,
+) -> Vec<String> {
     let Some(peer) = peer_in_addr(listen) else {
         return Vec::new();
     };
     if let Some(set) = public_addr.map(str::trim).filter(|text| !text.is_empty()) {
         return operator_address(set, &peer).into_iter().collect();
+    }
+    if let Some(learned) = learned.and_then(shareable_peer) {
+        if peer_in_addr(&learned) == Some(peer) {
+            return vec![learned];
+        }
     }
     if listen.contains("/ip4/127.") || listen.contains("/ip6/::1") {
         return Vec::new();
@@ -868,6 +1103,11 @@ fn globally_routable_v6(ip: &Ipv6Addr) -> bool {
     true
 }
 
+/// A hostname that can be shared. `localhost` and single-label names are refused.
+pub fn acceptable_dns_name(name: &str) -> bool {
+    dns_name_ok(name)
+}
+
 fn dns_name_ok(name: &str) -> bool {
     let name = name.trim_end_matches('.').to_ascii_lowercase();
     if name.len() < 3 || name.len() > 253 || !name.contains('.') {
@@ -939,7 +1179,7 @@ fn remember(peers: &Mutex<Vec<String>>, peer: PeerId, add: bool) {
     }
 }
 
-fn answer(hooks: &Hooks, request: Req) -> Resp {
+fn answer(hooks: &Hooks, request: Req, seen: Option<String>, reach: Option<String>) -> Resp {
     match request {
         Req::Status => {
             let tip = (hooks.tip)();
@@ -948,6 +1188,8 @@ fn answer(hooks: &Hooks, request: Req) -> Resp {
                 genesis: tip.genesis,
                 tip: tip.hash,
                 height: tip.height,
+                seen,
+                reach,
             }
         }
         Req::GetBlock { height } => match (hooks.block_at)(height) {
@@ -1039,6 +1281,11 @@ fn handle_response(
     book: &mut PeerBook,
     header_wait: &mut HashMap<PeerId, HeaderAsk>,
     block_cursor: &mut HashMap<PeerId, BlockAsk>,
+    known: &mut Vec<String>,
+    candidates: &mut Vec<String>,
+    links: &HashMap<PeerId, Link>,
+    learned: &mut Option<String>,
+    listen: Option<&str>,
     peer: PeerId,
     response: Resp,
 ) -> bool {
@@ -1049,10 +1296,29 @@ fn handle_response(
             genesis,
             tip,
             height,
+            seen,
+            reach,
         } => {
             if network != local.network || genesis != local.genesis {
                 book.punish(peer, 100);
                 return false;
+            }
+            if let (Some(seen), Some(listen), Some(link)) = (seen, listen, links.get(&peer)) {
+                if let Some(port) = tcp_port(listen) {
+                    if let Some(addr) = external_from_observation(
+                        &seen,
+                        link.outgoing,
+                        port,
+                        swarm.local_peer_id(),
+                    ) {
+                        *learned = Some(addr);
+                    }
+                }
+            }
+            if let Some(addr) = reach.as_deref().and_then(shareable_peer) {
+                if peer_in_addr(&addr) == Some(peer) {
+                    prove_addr(swarm, hooks, known, candidates, &addr);
+                }
             }
             book.heights.insert(peer, height);
             let different = tip != local.hash;
@@ -1207,25 +1473,31 @@ mod tests {
         let container = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 1, 2, 3));
         let carrier = std::net::IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 8));
         let public = std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8));
-        assert!(super::advertise_self(&listen, Some(lan), None).is_empty());
-        assert!(super::advertise_self(&listen, Some(container), None).is_empty());
-        assert!(super::advertise_self(&listen, Some(carrier), None).is_empty());
-        let announced = super::advertise_self(&listen, Some(public), None);
+        assert!(super::advertise_self(&listen, Some(lan), None, None).is_empty());
+        assert!(super::advertise_self(&listen, Some(container), None, None).is_empty());
+        assert!(super::advertise_self(&listen, Some(carrier), None, None).is_empty());
+        let announced = super::advertise_self(&listen, Some(public), None, None);
         assert_eq!(announced.len(), 1, "{announced:?}");
         assert!(announced[0].contains("/ip4/8.8.8.8/tcp/18620/"));
         assert!(announced[0].contains(&id.to_string()));
 
-        let seed = super::advertise_self(&listen, Some(container), Some("iriguchi.proxy.rlwy.net:29867"));
+        let seed = super::advertise_self(
+            &listen,
+            Some(container),
+            Some("iriguchi.proxy.rlwy.net:29867"),
+            Some(&format!("/ip4/8.8.8.8/tcp/18620/p2p/{id}")),
+        );
         assert_eq!(seed.len(), 1, "{seed:?}");
         assert!(seed[0].contains("/dns4/iriguchi.proxy.rlwy.net/tcp/29867/"));
         assert!(seed[0].contains(&id.to_string()));
         assert!(!seed[0].contains("/tcp/18620"));
-        assert!(super::advertise_self(&listen, Some(public), Some("10.0.0.5:18620")).is_empty());
-        assert!(super::advertise_self(&listen, Some(public), Some("127.0.0.1:18620")).is_empty());
+        assert!(super::advertise_self(&listen, Some(public), Some("10.0.0.5:18620"), None).is_empty());
+        assert!(super::advertise_self(&listen, Some(public), Some("127.0.0.1:18620"), None).is_empty());
         assert!(super::advertise_self(
             &listen,
             Some(public),
-            Some("iriguchi.proxy.rlwy.net:18621")
+            Some("iriguchi.proxy.rlwy.net:18621"),
+            None,
         )
         .is_empty());
         let wrong = format!("iriguchi.proxy.rlwy.net:29867");
@@ -1243,5 +1515,120 @@ mod tests {
         assert!(got.iter().any(|addr| addr.contains("iriguchi.proxy.rlwy.net")));
         assert!(got.iter().all(|addr| !addr.contains("10.0.0.8") && !addr.contains("192.168")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_observed_address_keeps_the_listen_port_and_a_reached_port() {
+        let dir = std::env::temp_dir().join(format!("canary-p2p-seen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = load_or_create_keypair(&dir.join("p2p.key"))
+            .unwrap()
+            .public()
+            .to_peer_id();
+        let outgoing = super::external_from_observation("/ip4/8.8.8.8/tcp/54321", true, 18620, &id)
+            .unwrap();
+        assert!(outgoing.contains("/ip4/8.8.8.8/tcp/18620/"));
+        assert!(!outgoing.contains("54321"));
+        assert!(super::external_from_observation("/ip4/192.168.1.9/tcp/54321", true, 18620, &id).is_none());
+        assert!(super::external_from_observation("/ip4/10.1.2.3/tcp/54321", true, 18620, &id).is_none());
+        assert!(super::external_from_observation("/ip4/100.64.0.8/tcp/40000", true, 18620, &id).is_none());
+        let incoming = super::external_from_observation("/ip4/8.8.8.8/tcp/18620", false, 18620, &id)
+            .unwrap();
+        assert!(incoming.contains("/ip4/8.8.8.8/tcp/18620/"));
+        let proxy = super::external_from_observation(
+            "/dns4/iriguchi.proxy.rlwy.net/tcp/29867",
+            false,
+            18620,
+            &id,
+        )
+        .unwrap();
+        assert!(proxy.contains("/dns4/iriguchi.proxy.rlwy.net/tcp/29867/"));
+        assert!(!proxy.contains("/tcp/18620"));
+        assert!(super::external_from_observation(
+            "/dns4/iriguchi.proxy.rlwy.net/tcp/29867",
+            true,
+            18620,
+            &id,
+        )
+        .is_none());
+        assert!(super::external_from_observation("/ip4/8.8.8.8/tcp/18621", false, 18620, &id).is_none());
+
+        let hints = vec![super::DialHint {
+            original: "/dns4/iriguchi.proxy.rlwy.net/tcp/29867".into(),
+            expanded: vec!["/ip4/1.2.3.4/tcp/29867".into()],
+        }];
+        let remembered = super::remembered_after_dial(&hints, "/ip4/1.2.3.4/tcp/29867", id);
+        assert!(remembered.starts_with("/dns4/iriguchi.proxy.rlwy.net/tcp/29867/p2p/"));
+        assert!(!remembered.contains("/ip4/1.2.3.4"));
+        let link = super::Link {
+            outgoing: true,
+            remote: "/ip4/1.2.3.4/tcp/29867".into(),
+            dialed: Some("/dns4/iriguchi.proxy.rlwy.net/tcp/29867".into()),
+        };
+        assert_eq!(
+            super::seen_for_peer(&link),
+            "/dns4/iriguchi.proxy.rlwy.net/tcp/29867"
+        );
+
+        let learned = format!("/ip4/1.1.1.1/tcp/18620/p2p/{id}");
+        let listen = format!("/ip4/0.0.0.0/tcp/18620/p2p/{id}");
+        let from_peer = super::advertise_self(
+            &listen,
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5))),
+            None,
+            Some(&learned),
+        );
+        assert_eq!(from_peer, vec![learned]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_status_reply_still_decodes() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        enum OldResp {
+            Status {
+                network: u32,
+                genesis: [u8; 32],
+                tip: [u8; 32],
+                height: u64,
+            },
+            Ack,
+        }
+        let old = OldResp::Status {
+            network: 1,
+            genesis: [2; 32],
+            tip: [3; 32],
+            height: 4,
+        };
+        let bytes = cbor4ii::serde::to_vec(Vec::new(), &old).unwrap();
+        let decoded: super::Resp = cbor4ii::serde::from_slice(&bytes).unwrap();
+        match decoded {
+            super::Resp::Status {
+                height,
+                seen,
+                reach,
+                ..
+            } => {
+                assert_eq!(height, 4);
+                assert!(seen.is_none());
+                assert!(reach.is_none());
+            }
+            other => panic!("old status decoded as {other:?}"),
+        }
+        let newer = super::Resp::Status {
+            network: 1,
+            genesis: [2; 32],
+            tip: [3; 32],
+            height: 9,
+            seen: Some("/ip4/8.8.8.8/tcp/54321".into()),
+            reach: Some("/ip4/8.8.8.8/tcp/18620".into()),
+        };
+        let bytes = cbor4ii::serde::to_vec(Vec::new(), &newer).unwrap();
+        let decoded: OldResp = cbor4ii::serde::from_slice(&bytes).unwrap();
+        match decoded {
+            OldResp::Status { height, .. } => assert_eq!(height, 9),
+            OldResp::Ack => panic!("status became ack"),
+        }
     }
 }

@@ -12,3 +12,6 @@ serde = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 futures = "0.3"
 libp2p = { version = "0.56", features = ["tokio", "tcp", "noise", "yamux", "request-response", "cbor", "ping", "macros", "gossipsub"] }
+
+[dev-dependencies]
+cbor4ii = { version = "0.3.3", features = ["serde1", "use_std"] }
