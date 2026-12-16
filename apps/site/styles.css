@@ -1,0 +1,108 @@
+:root {
+  --ink: #0e1016;
+  --yellow: #fed304;
+  --paper: #f3f0e8;
+  --muted: #a3a8b2;
+  --line: rgba(255, 255, 255, 0.045);
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  min-height: 100%;
+  background: var(--ink);
+  color: var(--paper);
+}
+
+body {
+  font-family: "Avenir Next", "Segoe UI", system-ui, sans-serif;
+  background-color: var(--ink);
+  background-image:
+    linear-gradient(var(--line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--line) 1px, transparent 1px);
+  background-size: 48px 48px;
+}
+
+main {
+  position: relative;
+  z-index: 1;
+  max-width: 34rem;
+  padding: 4.5rem 2rem 6rem;
+}
+
+.mark {
+  margin: 0;
+  font-size: 0.78rem;
+  letter-spacing: 0.28em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+h1 {
+  margin: 0.45rem 0 1.1rem;
+  font-size: 2.4rem;
+  font-weight: 560;
+  letter-spacing: 0.02em;
+}
+
+h2 {
+  margin: 1.6rem 0 0.35rem;
+  font-size: 0.72rem;
+  font-weight: 650;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--yellow);
+}
+
+p {
+  margin: 0;
+  font-size: 1.05rem;
+  line-height: 1.55;
+}
+
+.soon {
+  margin-top: 0.45rem;
+  color: var(--yellow);
+}
+
+.sun {
+  position: fixed;
+  z-index: 0;
+  right: -160px;
+  bottom: -220px;
+  width: 640px;
+  height: 640px;
+  background: var(--yellow);
+  border-radius: 50%;
+}
+
+.bird {
+  position: absolute;
+  width: 168px;
+  left: 78px;
+  top: 64px;
+}
+
+@media (max-width: 720px) {
+  main {
+    padding: 1.6rem 1.15rem 15rem;
+  }
+
+  h1 { font-size: 1.85rem; }
+
+  p { font-size: 1rem; }
+
+  .sun {
+    right: -130px;
+    bottom: -170px;
+    width: 420px;
+    height: 420px;
+  }
+
+  .bird {
+    width: 118px;
+    left: 52px;
+    top: 36px;
+  }
+}

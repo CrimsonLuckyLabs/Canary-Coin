@@ -1,0 +1,6 @@
+target
+**/target
+**/*.keys
+.git
+apps/desktop/node_modules
+apps/desktop/dist
