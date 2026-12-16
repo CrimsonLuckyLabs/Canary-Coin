@@ -1012,6 +1012,30 @@ fn coinbase_extra_commits_the_height_once_the_rule_starts() {
 }
 
 #[test]
+fn an_old_coinbase_is_not_kept_as_a_side_block() {
+    let payout = Wallet::new(8).script();
+    let mut live = Chain::open(NetworkParams::devnet());
+    let first = mine_to(&live, payout.clone(), 1, vec![]);
+    apply(&mut live, first);
+    let second = mine_to(&live, payout.clone(), 1, vec![]);
+    apply(&mut live, second);
+    assert_eq!(live.height(), 2);
+
+    let mut old_params = NetworkParams::devnet();
+    old_params.coinbase_unique_from = 10_000;
+    let old = Chain::open(old_params);
+    let foreign = mine_to(&old, payout, 1, vec![]);
+    let hash = foreign.hash();
+    let err = live
+        .consider(foreign, live.tip_time())
+        .expect_err("old extra must fail before it is stored");
+    assert_eq!(err, Error::Coinbase);
+    assert!(live.block(&hash).is_none());
+    assert!(live.resting_blocks().iter().all(|block| block.hash() != hash));
+    assert_eq!(live.height(), 2);
+}
+
+#[test]
 fn a_longer_competing_branch_replaces_the_shorter_one() {
     let payout = Wallet::new(11).script();
     let mut short = Chain::open(NetworkParams::devnet());

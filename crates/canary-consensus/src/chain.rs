@@ -6,7 +6,7 @@
 
 use crate::error::Error;
 use crate::rules::{
-    advance_canary, block_work, coinbase_extra_ok, required_work, split_subsidy,
+    advance_canary, block_work, coinbase_extra_ok, required_work_for, split_subsidy,
     tag_coinbase_extra, CanaryState, CanaryStatus, NetworkParams,
 };
 use crate::types::{
@@ -57,6 +57,12 @@ pub struct Apply {
     pub result: ApplyResult,
     /// Non-coinbase transactions removed from the canonical chain by a reorg.
     pub disconnected: Vec<Tx>,
+}
+
+struct ParentView {
+    recent: Vec<Header>,
+    parent_height: u64,
+    anchor: Option<Header>,
 }
 
 pub struct Chain {
@@ -253,9 +259,14 @@ impl Chain {
         if !matches!(payout, Script::PayToKey { .. } | Script::Vault { .. }) {
             return Err(Error::Coinbase);
         }
-        let ancestors = self.ancestors_through(parent)?;
-        let work = required_work(&self.params, &ancestors)?;
-        let height = self.block_height(parent)? + 1;
+        let view = self.parent_view(parent)?;
+        let work = required_work_for(
+            &self.params,
+            view.parent_height,
+            view.anchor.as_ref(),
+            &view.recent[view.recent.len() - 1],
+        )?;
+        let height = view.parent_height + 1;
         let mut delta = if txs.is_empty() {
             Delta {
                 fee: 0,
@@ -369,8 +380,7 @@ impl Chain {
                 disconnected: Vec::new(),
             });
         }
-        let ancestors = self.ancestors_through(&block.header.prev)?;
-        self.precheck(&block, &ancestors, now, check_sigs)?;
+        self.precheck(&block, now, check_sigs)?;
         if block.header.prev == self.tip {
             self.connect_on_tip(block, now, check_sigs)?;
             let disconnected = self.drain_orphans(now, check_sigs);
@@ -457,8 +467,7 @@ impl Chain {
                     self.connect_on_tip(block.clone(), now, true)
                         .map_err(|_| Error::Message("reorg rollback failed"))?;
                 }
-                self.blocks.remove(&failed);
-                self.work.remove(&failed);
+                self.discard_branch(failed);
                 return Err(e);
             }
         }
@@ -491,8 +500,7 @@ impl Chain {
         if block.header.prev != self.tip {
             return Err(Error::BadParent);
         }
-        let ancestors = self.ancestors_through(&block.header.prev)?;
-        self.precheck(&block, &ancestors, now, check_sigs)?;
+        self.precheck(&block, now, check_sigs)?;
         let height = self.height + 1;
         let delta = self.assess(&block, height, check_sigs)?;
         if block.header.utxo_root != Self::commitment_of(&self.utxo, &delta) {
@@ -581,13 +589,7 @@ impl Chain {
         self.blocks.insert(hash, block);
     }
 
-    fn precheck(
-        &self,
-        block: &Block,
-        ancestors: &[Header],
-        now: u64,
-        _check_sigs: bool,
-    ) -> Result<(), Error> {
+    fn precheck(&self, block: &Block, now: u64, _check_sigs: bool) -> Result<(), Error> {
         let header = &block.header;
         if header.version != 1 || header.network_id != self.params.network_id {
             return Err(Error::Message("version or network"));
@@ -624,20 +626,29 @@ impl Chain {
         if header.witness_root != witness_commitment(&block.txs) {
             return Err(Error::Message("witness commitment"));
         }
-        let height = ancestors.len() as u64;
+        let view = self.parent_view(&header.prev)?;
+        let height = view.parent_height + 1;
+        if !coinbase_extra_ok(self.params.coinbase_unique_from, height, block.txs[0].extra) {
+            return Err(Error::Coinbase);
+        }
         if let Some((_, expect)) = self.params.checkpoints.iter().find(|(at, _)| *at == height) {
             if &block.hash() != expect {
                 return Err(Error::Message("checkpoint"));
             }
         }
-        let parent = ancestors.last().ok_or(Error::BadParent)?;
-        if header.time <= parent.time || header.time <= median_time(ancestors) {
+        let parent = view.recent.last().ok_or(Error::BadParent)?;
+        if header.time <= parent.time || header.time <= median_time(&view.recent) {
             return Err(Error::Time);
         }
         if header.time > now.saturating_add(self.params.max_future_ms) {
             return Err(Error::Time);
         }
-        let expect = required_work(&self.params, ancestors)?;
+        let expect = required_work_for(
+            &self.params,
+            view.parent_height,
+            view.anchor.as_ref(),
+            parent,
+        )?;
         if header.dimension != expect.dimension
             || header.f_millis != expect.f_millis
             || header.lottery_target != expect.lottery_target
@@ -871,42 +882,83 @@ impl Chain {
         utxo_commitment(&entries)
     }
 
-    fn ancestors_through(&self, parent: &Hash) -> Result<Vec<Header>, Error> {
-        let mut out = Vec::new();
-        let mut hash = *parent;
-        loop {
-            let block = self.blocks.get(&hash).ok_or(Error::BadParent)?;
-            let prev = block.header.prev;
-            out.push(block.header.clone());
-            if prev.is_zero() {
-                break;
-            }
-            hash = prev;
-            if out.len() > 1_000_000 {
-                return Err(Error::Depth);
-            }
+    /// Drop `root` and every block that hangs off it. Used when a reorg fails
+    /// so a rejected branch is not saved or relayed later.
+    fn discard_branch(&mut self, root: Hash) {
+        let mut stack = vec![root];
+        while let Some(hash) = stack.pop() {
+            self.blocks.remove(&hash);
+            self.work.remove(&hash);
+            let children: Vec<Hash> = self
+                .blocks
+                .iter()
+                .filter(|(_, block)| block.header.prev == hash)
+                .map(|(hash, _)| *hash)
+                .collect();
+            stack.extend(children);
         }
-        out.reverse();
-        Ok(out)
     }
 
-    fn block_height(&self, hash: &Hash) -> Result<u64, Error> {
-        if let Some(h) = self.height_of.get(hash) {
-            return Ok(*h);
-        }
-        let mut hash = *hash;
+    /// Parent height, the height-1 header on that chain, and the last 11
+    /// headers. Median time and ASERT need those, not a copy of every ancestor.
+    fn parent_view(&self, parent: &Hash) -> Result<ParentView, Error> {
+        let mut recent_rev = Vec::new();
+        let mut hash = *parent;
         let mut steps = 0u64;
+        let mut parent_height = None;
+        let mut anchor = None;
         loop {
-            let block = self.blocks.get(&hash).ok_or(Error::BadParent)?;
-            if block.header.prev.is_zero() {
-                return Ok(steps);
+            let header = self
+                .blocks
+                .get(&hash)
+                .ok_or(Error::BadParent)?
+                .header
+                .clone();
+            if recent_rev.len() < 11 {
+                recent_rev.push(header.clone());
             }
-            hash = block.header.prev;
+            if header.prev.is_zero() {
+                parent_height = Some(steps);
+                break;
+            }
+            let prev_is_genesis = self
+                .blocks
+                .get(&header.prev)
+                .map(|prev| prev.header.prev.is_zero())
+                .unwrap_or(false);
+            if prev_is_genesis {
+                anchor = Some(header.clone());
+            }
+            if parent_height.is_none() {
+                if let Some(height) = self.height_of.get(&hash) {
+                    parent_height = Some(*height + steps);
+                    if *height >= 1 && anchor.is_none() {
+                        if let Some(anchor_hash) = self.canon.get(1) {
+                            if let Some(found) = self.blocks.get(anchor_hash) {
+                                anchor = Some(found.header.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if parent_height.is_some() && recent_rev.len() >= 11 {
+                break;
+            }
+            hash = header.prev;
             steps += 1;
             if steps > 1_000_000 {
                 return Err(Error::Depth);
             }
         }
+        recent_rev.reverse();
+        if recent_rev.is_empty() {
+            return Err(Error::BadParent);
+        }
+        Ok(ParentView {
+            recent: recent_rev,
+            parent_height: parent_height.ok_or(Error::BadParent)?,
+            anchor,
+        })
     }
 
     fn insert_utxo(&mut self, op: OutPoint, entry: UtxoEntry) {

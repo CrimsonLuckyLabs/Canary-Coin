@@ -52,6 +52,9 @@ struct Meta {
     /// from deriving the gap again on every unlock.
     #[serde(default)]
     scanned: bool,
+    /// Chain height covered by the last rescan. Missing on older wallets.
+    #[serde(default)]
+    scanned_height: Option<u64>,
 }
 
 fn default_hrp() -> String {
@@ -306,6 +309,25 @@ impl Wallet {
 
     pub fn scanned(&self) -> bool {
         self.meta.scanned
+    }
+
+    /// Height of the chain the last rescan saw. `None` means this wallet file
+    /// was written before that height was recorded.
+    pub fn scanned_height(&self) -> Option<u64> {
+        self.meta.scanned_height
+    }
+
+    pub fn set_scanned_height(&mut self, height: u64) {
+        self.meta.scanned = true;
+        self.meta.scanned_height = Some(height);
+    }
+
+    /// True when a later block may have arrived after the last rescan.
+    pub fn scan_is_behind(&self, height: u64) -> bool {
+        self.meta
+            .scanned_height
+            .map(|seen| seen < height)
+            .unwrap_or(false)
     }
 
     /// Rebuild receive and change addresses by trying indexes until 20 in a
@@ -721,6 +743,12 @@ mod tests {
         let (mut wallet, phrase) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
         let address = wallet.new_address(SchemeId::Falcon512).unwrap();
         assert!(address.starts_with("dcanary1"), "{address}");
+        assert!(wallet.scanned_height().is_none());
+        assert!(!wallet.scan_is_behind(5));
+        wallet.set_scanned_height(2);
+        assert_eq!(wallet.scanned_height(), Some(2));
+        assert!(wallet.scan_is_behind(5));
+        assert!(!wallet.scan_is_behind(2));
         let dir = std::env::temp_dir().join(format!("canary-wallet-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("wallet.json");
@@ -730,6 +758,7 @@ mod tests {
         let mut loaded = Wallet::load(&path).unwrap();
         loaded.unlock("nope").unwrap_err();
         loaded.unlock("pw").unwrap();
+        assert_eq!(loaded.scanned_height(), Some(2));
         let again = loaded.new_address(SchemeId::Falcon512).unwrap();
         assert!(again.starts_with("dcanary1"));
         let restored = Wallet::restore(&phrase, "pw", KdfParams::fast_for_tests()).unwrap();

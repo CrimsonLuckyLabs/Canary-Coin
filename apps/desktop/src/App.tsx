@@ -1146,6 +1146,31 @@ export default function App() {
               void rpc("setautolock", [seconds]);
             }}
           />
+          <button
+            className="btn"
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setBusy(true);
+              setError("");
+              void rpc<{ added: number }>("rescan")
+                .then((result) => {
+                  const added = result?.added ?? 0;
+                  setNotice(
+                    added === 1
+                      ? "Rescan finished. 1 new address."
+                      : `Rescan finished. ${added} new addresses.`,
+                  );
+                })
+                .catch((err: unknown) => {
+                  setError(err instanceof Error ? err.message : "rescan failed");
+                })
+                .finally(() => setBusy(false));
+            }}
+          >
+            Rescan wallet
+          </button>
+          <p className="muted">Looks through the chain this wallet already stores for coins it has not counted yet.</p>
         </section>
       )}
     </main>

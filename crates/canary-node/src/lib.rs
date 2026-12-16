@@ -86,6 +86,9 @@ struct Shared {
     banned: Arc<AtomicU64>,
     /// Last failed chain save. Cleared after a save succeeds.
     save_error: Mutex<Option<String>>,
+    /// Wall time after which a quiet chain should rescan a wallet that is behind.
+    rescan_due_ms: AtomicU64,
+    scan_running: AtomicBool,
 }
 
 pub struct Node {
@@ -131,6 +134,12 @@ impl Node {
         let wallet = if wallet_path.exists() {
             let mut wallet = Wallet::load(&wallet_path).map_err(|e| e.to_string())?;
             wallet.set_hrp(&config.params.hrp);
+            // Older files recorded that a scan happened, but not at which
+            // height. Treat that scan as covering the chain already on disk.
+            if wallet.scanned() && wallet.scanned_height().is_none() {
+                wallet.set_scanned_height(chain.height());
+                let _ = wallet.save(&wallet_path);
+            }
             Some(wallet)
         } else {
             None
@@ -174,6 +183,8 @@ impl Node {
             listen: Mutex::new(String::new()),
             banned: Arc::new(AtomicU64::new(0)),
             save_error: Mutex::new(None),
+            rescan_due_ms: AtomicU64::new(0),
+            scan_running: AtomicBool::new(false),
         });
         let p2p_port = shared.params.p2p_port;
         let identity = config.datadir.join("p2p.key");
@@ -461,6 +472,12 @@ fn autolock_loop(shared: Arc<Shared>) {
         if idle >= limit {
             shared.lock_wallet();
         }
+        let due = shared.rescan_due_ms.load(Ordering::Relaxed);
+        if due > 0 && now_ms() >= due && !shared.scan_running.load(Ordering::Relaxed) {
+            shared.rescan_due_ms.store(0, Ordering::Relaxed);
+            let shared = shared.clone();
+            std::thread::spawn(move || shared.catch_up_scan());
+        }
     }
 }
 
@@ -536,7 +553,7 @@ impl Shared {
     }
 
     fn accept_block(&self, block: Block) -> Result<ApplyResult, String> {
-        let now = now_ms().max(block.header.time);
+        let now = validation_now(self.params.wall_clock, now_ms(), block.header.time);
         let hash = block.hash();
         let raw = block.encode();
         let mut chain = self.chain.lock().unwrap();
@@ -573,11 +590,15 @@ impl Shared {
             }
             drop(mem);
         }
+        let grew = matches!(apply.result, ApplyResult::Extended | ApplyResult::Reorg);
         if matches!(
             apply.result,
             ApplyResult::Extended | ApplyResult::Reorg | ApplyResult::Side
         ) {
             drop(chain);
+            if grew {
+                self.note_chain_grew();
+            }
             self.announce(Cmd::AnnounceBlock(raw));
         }
         Ok(apply.result)
@@ -652,18 +673,21 @@ impl Shared {
     }
 
     fn unlock_wallet(&self, password: &str, passphrase: &str) -> Result<(), String> {
+        let height = self.chain.lock().unwrap().height();
         let mut slot = self.wallet.lock().unwrap();
         let wallet = slot.as_mut().ok_or("no wallet")?;
         wallet
             .unlock_with_passphrase(password, passphrase)
             .map_err(|e| e.to_string())?;
-        let needs_scan = wallet.known_len() == 0 && !wallet.scanned();
+        let needs_scan =
+            (wallet.known_len() == 0 && !wallet.scanned()) || wallet.scan_is_behind(height);
         drop(slot);
-        if needs_scan && self.chain.lock().unwrap().height() > 0 {
-            let seen = self.output_scripts();
+        if needs_scan && height > 0 {
+            let (seen, scanned_at) = self.snapshot_outputs();
             let mut slot = self.wallet.lock().unwrap();
             if let Some(wallet) = slot.as_mut() {
                 wallet.rescan_scripts(&seen).map_err(|e| e.to_string())?;
+                wallet.set_scanned_height(scanned_at);
                 Self::save_wallet(wallet, &self.wallet_path)?;
             }
         }
@@ -671,10 +695,12 @@ impl Shared {
         Ok(())
     }
 
-    fn output_scripts(&self) -> HashSet<Script> {
+    fn snapshot_outputs(&self) -> (HashSet<Script>, u64) {
         let mut seen = HashSet::new();
+        let height;
         {
             let chain = self.chain.lock().unwrap();
+            height = chain.height();
             for hash in chain.canon_hashes() {
                 let Some(block) = chain.block(hash) else {
                     continue;
@@ -692,7 +718,7 @@ impl Shared {
                 seen.insert(output.script.clone());
             }
         }
-        seen
+        (seen, height)
     }
 
     fn migrate(&self) -> Result<(String, String), String> {
@@ -726,6 +752,61 @@ impl Shared {
         } else {
             KdfParams::recommended()
         }
+    }
+
+    fn note_chain_grew(&self) {
+        let height = self.chain.lock().unwrap().height();
+        let behind = self
+            .wallet
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|wallet| wallet.is_unlocked() && wallet.scan_is_behind(height))
+            .unwrap_or(false);
+        if behind {
+            self.rescan_due_ms
+                .store(now_ms().saturating_add(20_000), Ordering::Relaxed);
+        }
+    }
+
+    fn catch_up_scan(&self) {
+        if self
+            .scan_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let result = self.scan_unlocked();
+        self.scan_running.store(false, Ordering::Release);
+        if let Err(err) = result {
+            *self.note.lock().unwrap() = err;
+        }
+    }
+
+    fn scan_unlocked(&self) -> Result<(), String> {
+        let height = self.chain.lock().unwrap().height();
+        let behind = self
+            .wallet
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|wallet| wallet.is_unlocked() && wallet.scan_is_behind(height))
+            .unwrap_or(false);
+        if !behind || height == 0 {
+            return Ok(());
+        }
+        let (seen, scanned_at) = self.snapshot_outputs();
+        let mut slot = self.wallet.lock().unwrap();
+        let Some(wallet) = slot.as_mut() else {
+            return Ok(());
+        };
+        if !wallet.is_unlocked() || !wallet.scan_is_behind(scanned_at) {
+            return Ok(());
+        }
+        wallet.rescan_scripts(&seen).map_err(|e| e.to_string())?;
+        wallet.set_scanned_height(scanned_at);
+        Self::save_wallet(wallet, &self.wallet_path)
     }
 
     fn save_wallet(wallet: &Wallet, path: &Path) -> Result<(), String> {
@@ -1033,6 +1114,17 @@ pub fn resolve_seed(seed: &str, default_port: u16) -> Option<String> {
     }
 }
 
+/// Wall-clock networks reject a timestamp more than two hours ahead. Devnet
+/// stamps blocks from the parent, so the check uses the later of the wall and
+/// the block time and a synthetic chain still connects.
+pub fn validation_now(wall_clock: bool, wall_ms: u64, block_time: u64) -> u64 {
+    if wall_clock {
+        wall_ms
+    } else {
+        wall_ms.max(block_time)
+    }
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1232,6 +1324,16 @@ fn wait_until(label: &str, mut pred: impl FnMut() -> bool) -> Result<(), String>
 mod tests {
     use super::*;
     use canary_p2p::HeaderPlan;
+
+    #[test]
+    fn future_blocks_use_the_wall_clock_only_on_wall_clock_networks() {
+        let wall = 1_000_000u64;
+        let ahead = wall + 3 * 60 * 60 * 1000;
+        assert_eq!(validation_now(true, wall, ahead), wall);
+        assert!(ahead > validation_now(true, wall, ahead) + 2 * 60 * 60 * 1000);
+        assert_eq!(validation_now(false, wall, ahead), ahead);
+        assert_eq!(validation_now(false, ahead, wall), ahead);
+    }
 
     #[test]
     fn three_node_devnet_confirms_a_payment() {

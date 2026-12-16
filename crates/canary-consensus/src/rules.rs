@@ -637,17 +637,38 @@ pub fn required_work(params: &NetworkParams, ancestors: &[Header]) -> Result<Wor
     if ancestors.is_empty() {
         return Err(Error::BadParent);
     }
+    let parent_height = ancestors.len() as u64 - 1;
+    let anchor = if parent_height >= 1 {
+        Some(&ancestors[1])
+    } else {
+        None
+    };
+    required_work_for(
+        params,
+        parent_height,
+        anchor,
+        ancestors.last().expect("ancestors is not empty"),
+    )
+}
+
+/// Work required of the child of a block at `parent_height`.
+/// `anchor` is the height-1 header on that same chain when `parent_height` is
+/// at least 1. Height 1 uses the launch target.
+pub fn required_work_for(
+    params: &NetworkParams,
+    parent_height: u64,
+    anchor: Option<&Header>,
+    parent: &Header,
+) -> Result<WorkParams, Error> {
     let fixed = WorkParams {
         dimension: params.initial_dimension,
         f_millis: params.initial_f_millis,
         lottery_target: params.initial_target,
     };
-    if ancestors.len() < 2 {
+    if parent_height == 0 {
         return Ok(fixed);
     }
-    let anchor = &ancestors[1];
-    let parent = ancestors.last().unwrap();
-    let parent_height = ancestors.len() as u64 - 1;
+    let anchor = anchor.ok_or(Error::BadParent)?;
     let height_diff = parent_height - 1;
     Ok(WorkParams {
         lottery_target: asert_target(

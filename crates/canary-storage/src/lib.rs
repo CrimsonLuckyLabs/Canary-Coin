@@ -130,20 +130,51 @@ impl Store {
         {
             let mut blocks = write.open_table(BLOCKS)?;
             let mut heights = write.open_table(HEIGHTS)?;
-            for (height, hash) in chain.canon_hashes().iter().enumerate().skip(1) {
-                let Some(block) = chain.block(hash) else {
+            let tip = chain.height();
+            let mut rewrite_from = 1u64;
+            if tip >= 1 {
+                for height in (1..=tip).rev() {
+                    let Some(hash) = chain.canon_hashes().get(height as usize) else {
+                        break;
+                    };
+                    let stored = heights.get(height)?;
+                    let same = stored
+                        .as_ref()
+                        .map(|row| row.value() == hash.0.as_slice())
+                        .unwrap_or(false);
+                    drop(stored);
+                    if same {
+                        rewrite_from = height + 1;
+                        break;
+                    }
+                }
+            }
+            for height in rewrite_from..=tip {
+                let Some(hash) = chain.canon_hashes().get(height as usize) else {
                     continue;
                 };
-                let raw = block.encode();
-                blocks.insert(hash.0.as_slice(), raw.as_slice())?;
-                heights.insert(height as u64, hash.0.as_slice())?;
+                let have = blocks.get(hash.0.as_slice())?;
+                let missing = have.is_none();
+                drop(have);
+                if missing {
+                    let Some(block) = chain.block(hash) else {
+                        continue;
+                    };
+                    let raw = block.encode();
+                    blocks.insert(hash.0.as_slice(), raw.as_slice())?;
+                }
+                heights.insert(height, hash.0.as_slice())?;
             }
             for block in chain.resting_blocks() {
                 let hash = block.hash();
-                let raw = block.encode();
-                blocks.insert(hash.0.as_slice(), raw.as_slice())?;
+                let have = blocks.get(hash.0.as_slice())?;
+                let missing = have.is_none();
+                drop(have);
+                if missing {
+                    let raw = block.encode();
+                    blocks.insert(hash.0.as_slice(), raw.as_slice())?;
+                }
             }
-            let tip = chain.height();
             let stale: Vec<u64> = heights
                 .range((tip + 1)..)?
                 .filter_map(|item| item.ok().map(|(k, _)| k.value()))

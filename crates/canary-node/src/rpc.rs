@@ -268,18 +268,20 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
             )
             .map_err(|e| e.to_string())?;
             wallet.set_hrp(&shared.params.hrp);
-            let seen = shared.output_scripts();
+            let (seen, height) = shared.snapshot_outputs();
             wallet.rescan_scripts(&seen).map_err(|e| e.to_string())?;
+            wallet.set_scanned_height(height);
             canary_wallet::Wallet::save(&wallet, &shared.wallet_path).map_err(|e| e.to_string())?;
             *shared.wallet.lock().unwrap() = Some(wallet);
             shared.touch();
             Ok(json!(true))
         }
         "rescan" => {
-            let seen = shared.output_scripts();
+            let (seen, height) = shared.snapshot_outputs();
             let mut slot = shared.wallet.lock().unwrap();
             let wallet = slot.as_mut().ok_or("no wallet")?;
             let added = wallet.rescan_scripts(&seen).map_err(|e| e.to_string())?;
+            wallet.set_scanned_height(height);
             wallet
                 .save(&shared.wallet_path)
                 .map_err(|e| e.to_string())?;
