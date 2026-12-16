@@ -16,6 +16,7 @@ http {
     listen __PORT__;
     server_name _;
     root /usr/share/nginx/html;
+    include /tmp/explorer-api.snippet;
     location / {
       try_files $uri $uri/ /index.html;
     }

@@ -1,8 +1,12 @@
 :root {
   --ink: #0e1016;
   --yellow: #fed304;
+  --bird: #FDD303;
+  --beak: #e07a1f;
   --paper: #f3f0e8;
   --muted: #a3a8b2;
+  --hero: #111111;
+  --hero-ink: #f7f4ea;
   --line: rgba(255, 255, 255, 0.045);
 }
 
@@ -13,6 +17,7 @@ html, body {
   min-height: 100%;
   background: var(--ink);
   color: var(--paper);
+  overflow-x: hidden;
 }
 
 body {
@@ -27,82 +32,396 @@ body {
 main {
   position: relative;
   z-index: 1;
-  max-width: 34rem;
-  padding: 4.5rem 2rem 6rem;
+  max-width: 28rem;
+  margin: 0 auto;
+  padding: 1.4rem 1rem 7rem;
+}
+
+.top {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+}
+
+.badge {
+  width: 58px;
+  height: 58px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--bird);
+  border: 2px solid #111;
+  overflow: hidden;
+}
+
+.badge svg {
+  width: 46px;
+  height: 52px;
 }
 
 .mark {
   margin: 0;
-  font-size: 0.78rem;
+  font-size: 0.72rem;
   letter-spacing: 0.28em;
   text-transform: uppercase;
   color: var(--muted);
 }
 
 h1 {
-  margin: 0.45rem 0 1.1rem;
-  font-size: 2.4rem;
-  font-weight: 560;
-  letter-spacing: 0.02em;
+  margin: 0.1rem 0 0;
+  font-size: 1.7rem;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+}
+
+.lede, .quiet p {
+  margin: 0.85rem 0 0;
+  color: var(--muted);
+  font-size: 0.98rem;
+  line-height: 1.45;
 }
 
 h2 {
-  margin: 1.6rem 0 0.35rem;
+  margin: 1.15rem 0 0.55rem;
   font-size: 0.72rem;
-  font-weight: 650;
+  font-weight: 700;
   letter-spacing: 0.16em;
   text-transform: uppercase;
   color: var(--yellow);
 }
 
-p {
-  margin: 0;
-  font-size: 1.05rem;
-  line-height: 1.55;
-}
-
-.soon {
-  margin-top: 0.45rem;
+#ex-note {
+  margin-top: 1.2rem;
   color: var(--yellow);
 }
 
-.sun {
-  position: fixed;
+.hero {
+  position: relative;
+  overflow: hidden;
+  margin-top: 0.85rem;
+  border-radius: 28px;
+  background: var(--hero);
+  color: var(--hero-ink);
+  padding: 18px 18px 16px;
+}
+
+.hero::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: repeating-linear-gradient(
+    -32deg,
+    transparent 0 12px,
+    rgba(253, 211, 3, 0.55) 12px 13px
+  );
+  -webkit-mask-image: linear-gradient(#000 0%, #000 22%, transparent 62%);
+  mask-image: linear-gradient(#000 0%, #000 22%, transparent 62%);
+  pointer-events: none;
+}
+
+.hero > * { position: relative; z-index: 1; }
+
+.eyebrow {
+  margin: 0;
+  color: var(--bird);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
+
+.balance {
+  margin: 0.35rem 0 0;
+  font-size: 2.7rem;
+  font-weight: 750;
+  letter-spacing: -0.05em;
+  line-height: 0.95;
+}
+
+.balance-sm { font-size: 2rem; }
+
+.hero-foot {
+  margin: 0.45rem 0 0;
+  color: #d9d3c3;
+  font-weight: 600;
+  font-size: 0.92rem;
+}
+
+.odds {
+  margin: 0.2rem 0 0;
+  font-size: 1.8rem;
+  font-weight: 750;
+  letter-spacing: -0.04em;
+}
+
+.meter {
+  display: flex;
+  gap: 3px;
+  height: 14px;
+  margin-top: 0.9rem;
+  border-radius: 999px;
+  overflow: hidden;
+  background: #2a2a2a;
+}
+
+.meter span {
+  display: block;
+  min-width: 4px;
+  height: 100%;
+}
+
+.legend {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.25rem 0.7rem;
+  margin-top: 0.55rem;
+}
+
+.legend p {
+  display: grid;
+  grid-template-columns: 9px 1fr;
+  column-gap: 0.4rem;
+  align-items: center;
+  margin: 0;
+  color: #d9d3c3;
+  font-size: 0.75rem;
+  line-height: 1.2;
+}
+
+.legend b, .legend em {
+  display: block;
+  font-style: normal;
+  font-weight: 600;
+}
+
+.legend i {
+  width: 9px;
+  height: 9px;
+  border-radius: 99px;
+  flex: none;
+}
+
+.dial { width: min(220px, 78%); margin: 0 auto; }
+.dial svg { display: block; width: 100%; height: auto; }
+.dial-label { margin-top: -16px; text-align: center; }
+.dial-label strong {
+  display: block;
+  font-size: 1.7rem;
+  letter-spacing: -0.04em;
+  line-height: 1;
+}
+.dial-label span {
+  display: block;
+  margin-top: 4px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: #cfc8b6;
+}
+.zone { fill: none; stroke-width: 12; stroke-linecap: round; }
+.zone-green { stroke: #3ddc84; }
+.zone-amber { stroke: #f0c400; }
+.zone-red { stroke: #ff5d54; }
+.needle { stroke: #f7f4ea; stroke-width: 4; stroke-linecap: round; }
+.hub { fill: var(--bird); }
+.green { color: #3ddc84; }
+.amber { color: #f0c400; }
+.red { color: #ff5d54; }
+
+#ex-chart {
+  display: block;
+  width: 100%;
+  height: 86px;
+  margin-top: 0.2rem;
+}
+
+.rail {
+  display: flex;
+  gap: 10px;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  scroll-snap-type: x mandatory;
+  padding-bottom: 4px;
+  scrollbar-width: none;
+}
+.rail::-webkit-scrollbar { display: none; }
+
+.block {
+  position: relative;
+  flex: 0 0 128px;
+  height: 148px;
+  scroll-snap-align: start;
+  overflow: hidden;
+  border-radius: 22px;
+  background: #111;
+  color: var(--hero-ink);
+  padding: 12px;
+}
+.block.latest { box-shadow: inset 0 0 0 2px var(--bird); }
+.block .fill {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: rgba(253, 211, 3, 0.18);
+}
+.block strong, .block em, .block small { position: relative; z-index: 1; display: block; }
+.block strong {
+  font-size: 1.8rem;
+  letter-spacing: -0.04em;
+  line-height: 1;
+}
+.block em {
+  margin-top: 6px;
+  font-style: normal;
+  color: #d9d3c3;
+  font-size: 0.75rem;
+}
+.block small {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 12px;
+  color: var(--bird);
+  font-weight: 700;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.pot {
+  min-height: 108px;
+  border-radius: 22px;
+  background: #f7f4ea;
+  color: #111;
+  padding: 12px;
+}
+.pot span {
+  display: block;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #6f6c64;
+}
+.pot strong {
+  display: block;
+  margin-top: 4px;
+  font-size: 1.05rem;
+  letter-spacing: -0.03em;
+}
+.pot i {
+  display: block;
+  height: 6px;
+  margin-top: 8px;
+  border-radius: 99px;
+  background: var(--beak);
+  max-width: 100%;
+}
+.pot em {
+  display: block;
+  margin-top: 6px;
+  font-style: normal;
+  font-size: 0.75rem;
+  color: #6f6c64;
+}
+
+.pills { display: flex; flex-direction: column; gap: 8px; }
+.pill {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 58px;
+  margin: 0;
+  padding: 8px 14px 8px 10px;
+  border-radius: 999px;
+  background: #f7f4ea;
+  color: #111;
+}
+.pill b {
+  width: 36px;
+  height: 36px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: #111;
+  color: var(--bird);
+}
+.pill span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 650;
+}
+.pill strong { margin-left: auto; font-size: 0.92rem; white-space: nowrap; }
+
+.lookup {
+  display: flex;
+  gap: 8px;
+}
+.lookup input, .lookup button {
+  font: inherit;
+  border: 0;
+  border-radius: 999px;
+}
+.lookup input {
+  flex: 1;
+  min-width: 0;
+  padding: 0.85rem 1rem;
+  background: #f7f4ea;
+  color: #111;
+}
+.lookup button {
+  width: 52px;
+  flex: none;
+  background: var(--bird);
+  color: #111;
+  font-size: 1.3rem;
+  font-weight: 750;
+}
+
+.sky {
+  position: absolute;
   z-index: 0;
-  right: -160px;
-  bottom: -220px;
-  width: 640px;
-  height: 640px;
-  background: var(--yellow);
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 240px;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.sun {
+  position: absolute;
+  top: -150px;
+  right: -110px;
+  width: 300px;
+  height: 300px;
+  background: var(--bird);
   border-radius: 50%;
 }
 
 .bird {
   position: absolute;
-  width: 168px;
-  left: 78px;
-  top: 64px;
+  width: 140px;
+  left: 62px;
+  top: 48px;
 }
 
 @media (max-width: 720px) {
-  main {
-    padding: 1.6rem 1.15rem 15rem;
-  }
-
-  h1 { font-size: 1.85rem; }
-
-  p { font-size: 1rem; }
-
   .sun {
-    right: -130px;
-    bottom: -170px;
-    width: 420px;
-    height: 420px;
+    top: -120px;
+    right: -100px;
+    width: 240px;
+    height: 240px;
   }
-
-  .bird {
-    width: 118px;
-    left: 52px;
-    top: 36px;
-  }
+  .bird { width: 64px; left: 28px; top: 18px; }
 }

@@ -4,6 +4,7 @@
 //! optional password. Seeds are read from `datadir/seeds.txt` by the desktop
 //! app and can be added later with `addnode`.
 
+mod explorer_http;
 mod rpc;
 
 use canary_consensus::{ApplyResult, Block, Chain, NetworkParams, OutPoint, Script, Tx};
@@ -197,6 +198,11 @@ impl Node {
 
     pub fn rpc_addr(&self) -> SocketAddr {
         self.rpc
+    }
+
+    /// Read-only chain HTTP. Not JSON-RPC, and not the wallet.
+    pub fn serve_explorer(&self, addr: SocketAddr) -> Result<SocketAddr, String> {
+        explorer_http::serve(self.shared.clone(), addr)
     }
 
     pub fn rpc(
@@ -411,7 +417,13 @@ fn miner_loop(shared: Arc<Shared>) {
         );
         cursor = cursor.saturating_add(found.nonces);
         let elapsed = started.elapsed().as_millis() as u64;
-        note_mine(&shared, found.attempts, found.tickets, elapsed, found.block.is_some());
+        note_mine(
+            &shared,
+            found.attempts,
+            found.tickets,
+            elapsed,
+            found.block.is_some(),
+        );
         if let Some(block) = found.block {
             cursor = 0;
             if let Err(err) = shared.accept_block(block) {
@@ -1025,6 +1037,55 @@ mod tests {
     }
 
     #[test]
+    fn explorer_http_is_read_only_mainnet_data() {
+        let dir = std::env::temp_dir().join(format!("canary-explorer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let node = Node::start(NodeConfig {
+            datadir: dir.clone(),
+            rpc_port: 0,
+            params: NetworkParams::mainnet_draft(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 0,
+            eco: false,
+        })
+        .expect("mainnet starts");
+        let bound = node
+            .serve_explorer("127.0.0.1:0".parse().unwrap())
+            .expect("explorer");
+        let body = http_get(&bound, "GET", "/api/explorer");
+        assert!(body.contains("\"network\":\"mainnet\""), "{body}");
+        assert!(body.contains("2e3eda3849a528b9496cb3d9c258523dade38bbb1ee1a3e741e959c85d3bb1db"));
+        assert!(body.contains("\"status\":\"green\""));
+        assert!(body.contains("\"one_in\":\"2791\""));
+        assert!(!body.to_lowercase().contains("cookie"));
+        assert!(!body.contains("wallet"));
+        let denied = http_get(&bound, "POST", "/api/explorer");
+        assert!(denied.contains("read requests"), "{denied}");
+        let missing = http_get(&bound, "GET", "/api/sendtoaddress");
+        assert!(missing.contains("Not found"), "{missing}");
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn http_get(addr: &std::net::SocketAddr, method: &str, path: &str) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .ok();
+        let req =
+            format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut buf = String::new();
+        stream.read_to_string(&mut buf).unwrap();
+        buf
+    }
+
+    #[test]
     fn mainnet_draft_starts() {
         let dir = std::env::temp_dir().join(format!("canary-mainnet-{}", std::process::id()));
         let started = Node::start(NodeConfig {
@@ -1039,7 +1100,10 @@ mod tests {
             eco: false,
         });
         let node = started.expect("pinned mainnet starts");
-        assert!(!node.shared.mining.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!node
+            .shared
+            .mining
+            .load(std::sync::atomic::Ordering::Relaxed));
         drop(node);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1072,7 +1136,10 @@ mod tests {
     #[test]
     fn seed_lines_skip_comments_and_the_dns_prefix() {
         let lines = super::read_seed_lines("# note\n\ndns:seed.example\n host:9 \n");
-        assert_eq!(lines, vec!["seed.example".to_string(), "host:9".to_string()]);
+        assert_eq!(
+            lines,
+            vec!["seed.example".to_string(), "host:9".to_string()]
+        );
         let missing = std::env::temp_dir().join(format!("canary-no-seeds-{}", std::process::id()));
         let _ = std::fs::remove_file(&missing);
         assert!(super::read_seed_file(&missing).unwrap().is_empty());

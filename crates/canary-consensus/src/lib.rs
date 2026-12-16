@@ -7,18 +7,23 @@
 
 mod chain;
 mod error;
+mod explorer;
 mod rules;
 mod types;
 
 pub use chain::{Apply, ApplyResult, Chain, UtxoEntry};
 pub use error::Error;
+pub use explorer::{
+    coinbase_is_mature, lottery_odds, AddressBalance, BlockRow, DifficultyPoint, ExplorerView,
+    HoneypotRow, RankedAddress, Supply,
+};
 pub use rules::{
-    asert_target, block_work, canary_status, deterministic_interval_ms, main_subsidy, required_work,
-    split_subsidy, subsidy, target_one_in, CanaryState, CanaryStatus, NetworkParams, WorkParams,
-    ASERT_HALF_LIFE_MS, DEVNET_HEADLINE, DEVNET_HRP, DEVNET_ID, HALVING_INTERVAL, INITIAL_SUBSIDY,
-    LAUNCH_LOTTERY_ODDS, MAINNET_HEADLINE, MAINNET_HONEYPOT_PUBLIC, MAINNET_HRP, MAINNET_ID,
-    MAIN_SUPPLY_FEATHERS, SVP_AMBER_DEN, SVP_AMBER_NUM, SVP_RED_DEN, SVP_RED_NUM, TAIL_SUBSIDY,
-    TESTNET_HEADLINE, TESTNET_HRP, TESTNET_ID,
+    asert_target, block_work, canary_status, deterministic_interval_ms, main_subsidy,
+    required_work, split_subsidy, subsidy, target_one_in, CanaryState, CanaryStatus, NetworkParams,
+    WorkParams, ASERT_HALF_LIFE_MS, DEVNET_HEADLINE, DEVNET_HRP, DEVNET_ID, HALVING_INTERVAL,
+    INITIAL_SUBSIDY, LAUNCH_LOTTERY_ODDS, MAINNET_HEADLINE, MAINNET_HONEYPOT_PUBLIC, MAINNET_HRP,
+    MAINNET_ID, MAIN_SUPPLY_FEATHERS, SVP_AMBER_DEN, SVP_AMBER_NUM, SVP_RED_DEN, SVP_RED_NUM,
+    TAIL_SUBSIDY, TESTNET_HEADLINE, TESTNET_HRP, TESTNET_ID,
 };
 #[cfg(test)]
 mod tests;

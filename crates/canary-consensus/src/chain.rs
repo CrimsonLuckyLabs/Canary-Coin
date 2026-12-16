@@ -167,6 +167,10 @@ impl Chain {
         self.utxo.get(op)
     }
 
+    pub fn utxos(&self) -> impl Iterator<Item = (&OutPoint, &UtxoEntry)> {
+        self.utxo.iter()
+    }
+
     pub fn balance(&self, script: &Script) -> u64 {
         self.unspent(script)
             .into_iter()
@@ -804,33 +808,33 @@ impl Chain {
     }
 
     fn commitment_of(base: &HashMap<OutPoint, UtxoEntry>, delta: &Delta) -> Hash {
-    let spent: HashSet<&OutPoint> = delta.spent.iter().map(|(op, _)| op).collect();
-    let mut entries = Vec::new();
-    for (op, entry) in base {
-        if spent.contains(op) {
-            continue;
+        let spent: HashSet<&OutPoint> = delta.spent.iter().map(|(op, _)| op).collect();
+        let mut entries = Vec::new();
+        for (op, entry) in base {
+            if spent.contains(op) {
+                continue;
+            }
+            entries.push((
+                op.txid,
+                op.vout,
+                entry.value,
+                &entry.script,
+                entry.height,
+                entry.coinbase,
+            ));
         }
-        entries.push((
-            op.txid,
-            op.vout,
-            entry.value,
-            &entry.script,
-            entry.height,
-            entry.coinbase,
-        ));
+        for (op, entry) in &delta.inserted {
+            entries.push((
+                op.txid,
+                op.vout,
+                entry.value,
+                &entry.script,
+                entry.height,
+                entry.coinbase,
+            ));
+        }
+        utxo_commitment(&entries)
     }
-    for (op, entry) in &delta.inserted {
-        entries.push((
-            op.txid,
-            op.vout,
-            entry.value,
-            &entry.script,
-            entry.height,
-            entry.coinbase,
-        ));
-    }
-    utxo_commitment(&entries)
-}
 
     fn ancestors_through(&self, parent: &Hash) -> Result<Vec<Header>, Error> {
         let mut out = Vec::new();

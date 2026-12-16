@@ -54,4 +54,4 @@ This tree has a self-review in [docs/SECURITY.md](docs/SECURITY.md). That is not
 
 ## Still not built
 
-Signed gossipsub peer scores, public checkpoints, STARK aggregation, a spendable ladder output, and a block explorer. The miner runs on several threads. The bounty output is a honeypot, not a treasury that a foundation can spend.
+Signed gossipsub peer scores, public checkpoints, STARK aggregation, and a spendable ladder output. The website explorer is a read-only view of the chain. The miner runs on several threads. The bounty output is a honeypot, not a treasury that a foundation can spend.

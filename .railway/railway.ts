@@ -8,7 +8,9 @@ import { defineRailway, project, service, volume } from "railway/iac";
 //   canary-seed  — the root Dockerfile, mainnet libp2p on internal port 18620
 //
 // The seed image entrypoint is `canary node --network mainnet --listen-public`.
-// RPC stays on 127.0.0.1:18621 and is not published. The headline and honeypot
+// RPC stays on 127.0.0.1:18621 and is not published. The seed also listens
+// on 18622 for a read-only explorer. The site shows it only when
+// EXPLORER_UPSTREAM points at that port. The headline and honeypot
 // public keys are pinned in the source this image would copy. This file has
 // not been applied, and the seed has not been deployed.
 //

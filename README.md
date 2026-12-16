@@ -12,7 +12,7 @@ This repository is a private draft. It is not a public network. Mainnet will not
 - A desktop UI (Tauri 2, React, Tailwind) for macOS and Windows. CI builds unsigned installers. Code signing is not done.
 - `cargo test`, including a three-node devnet that mines and confirms a Falcon-512 payment.
 
-The block explorer and indexer are a separate project. The node exposes the read methods that indexer will need.
+The website has a basic mainnet explorer. It reads a separate read-only HTTP port on the node, not the localhost wallet RPC. An indexer is still a separate project.
 
 ## Run the three-node devnet
 

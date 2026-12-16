@@ -60,6 +60,9 @@ enum Command {
         /// Cap the miner at about a quarter of one core.
         #[arg(long)]
         eco: bool,
+        /// Read-only explorer, for example 127.0.0.1:18622. Not the wallet RPC.
+        #[arg(long)]
+        explorer: Option<String>,
     },
     /// Generate honeypot keypairs. Prints public keys. Writes secrets only to an encrypted file.
     Honeypot {
@@ -143,6 +146,7 @@ fn run(cli: Cli) -> Result<(), String> {
             listen_public,
             threads,
             eco,
+            explorer,
         } => {
             let params = params_for(&network)?;
             if let Some(path) = seed_file {
@@ -165,6 +169,13 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("p2p  {}", node.listen());
             println!("rpc  http://{}/", node.rpc_addr());
             println!("cookie {}", node_cookie_hint());
+            if let Some(explorer) = explorer {
+                let addr: std::net::SocketAddr = explorer
+                    .parse()
+                    .map_err(|_| format!("explorer address must be host:port, not {explorer}"))?;
+                let bound = node.serve_explorer(addr)?;
+                println!("explorer http://{bound}/api/explorer");
+            }
             if !params.launchable {
                 println!("this network refused to start");
             }
@@ -191,11 +202,15 @@ fn honeypot_keygen(network: &str, password_file: &PathBuf, out: &PathBuf) -> Res
     write_secret_file(out, &file)?;
     println!("OFFLINE BACKUP WARNING");
     println!("The file {} holds the honeypot secret keys.", out.display());
-    println!("Whoever has this file and its password can spend the bounty and turn that scheme red.");
+    println!(
+        "Whoever has this file and its password can spend the bounty and turn that scheme red."
+    );
     println!("A stolen key lets an attacker do the same. Keep the file offline. This command does not print or log the secrets.");
     if network != "mainnet" {
         println!("Devnet and testnet in this binary already use published TEST-ONLY keys.");
-        println!("These new keys are not the consensus keys unless you pin the public keys and rebuild.");
+        println!(
+            "These new keys are not the consensus keys unless you pin the public keys and rebuild."
+        );
     } else {
         println!("Pin these public keys in MAINNET_HONEYPOT_PUBLIC and rebuild. Empty keys are not accepted.");
     }
