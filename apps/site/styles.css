@@ -34,7 +34,7 @@ main {
   z-index: 1;
   max-width: 28rem;
   margin: 0 auto;
-  padding: 1.4rem 1rem 7rem;
+  padding: 1.25rem 1rem 3rem;
 }
 
 .top {
@@ -44,11 +44,12 @@ main {
 }
 
 .badge {
-  width: 58px;
-  height: 58px;
+  width: 62px;
+  height: 62px;
   flex: none;
   display: grid;
   place-items: center;
+  padding: 6px;
   border-radius: 50%;
   background: var(--bird);
   border: 2px solid #111;
@@ -56,8 +57,9 @@ main {
 }
 
 .badge svg {
-  width: 46px;
-  height: 52px;
+  display: block;
+  width: 100%;
+  height: 100%;
 }
 
 .mark {
@@ -76,14 +78,14 @@ h1 {
 }
 
 .lede, .quiet p {
-  margin: 0.85rem 0 0;
+  margin: 0.7rem 0 0;
   color: var(--muted);
   font-size: 0.98rem;
   line-height: 1.45;
 }
 
 h2 {
-  margin: 1.15rem 0 0.55rem;
+  margin: 1.25rem 0 0.5rem;
   font-size: 0.72rem;
   font-weight: 700;
   letter-spacing: 0.16em;
@@ -181,8 +183,8 @@ h2 {
 .legend p {
   display: grid;
   grid-template-columns: 9px 1fr;
-  column-gap: 0.4rem;
-  align-items: center;
+  column-gap: 0.45rem;
+  align-items: start;
   margin: 0;
   color: #d9d3c3;
   font-size: 0.75rem;
@@ -198,11 +200,13 @@ h2 {
 .legend i {
   width: 9px;
   height: 9px;
+  margin-top: 0.22rem;
   border-radius: 99px;
   flex: none;
 }
 
-.dial { width: min(220px, 78%); margin: 0 auto; }
+.dial { width: min(232px, 84%); margin: 0 auto; }
+.dial-card .hero-foot { margin-top: 0.7rem; text-align: center; }
 .dial svg { display: block; width: 100%; height: auto; }
 .dial-label { margin-top: -16px; text-align: center; }
 .dial-label strong {
@@ -234,12 +238,12 @@ h2 {
   display: block;
   width: 100%;
   height: 86px;
-  margin-top: 0.2rem;
+  margin-top: 0.45rem;
 }
 
 .rail {
   display: flex;
-  gap: 10px;
+  gap: 12px;
   width: 100%;
   max-width: 100%;
   overflow-x: auto;
@@ -292,7 +296,7 @@ h2 {
 .grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 10px;
+  gap: 12px;
 }
 
 .pot {
@@ -300,7 +304,7 @@ h2 {
   border-radius: 22px;
   background: #f7f4ea;
   color: #111;
-  padding: 12px;
+  padding: 13px 14px;
 }
 .pot span {
   display: block;
@@ -332,7 +336,7 @@ h2 {
   color: #6f6c64;
 }
 
-.pills { display: flex; flex-direction: column; gap: 8px; }
+.pills { display: flex; flex-direction: column; gap: 10px; }
 .pill {
   display: flex;
   align-items: center;
@@ -365,9 +369,11 @@ h2 {
 
 .lookup {
   display: flex;
+  align-items: center;
   gap: 8px;
 }
 .lookup input, .lookup button {
+  height: 48px;
   font: inherit;
   border: 0;
   border-radius: 999px;
@@ -375,16 +381,20 @@ h2 {
 .lookup input {
   flex: 1;
   min-width: 0;
-  padding: 0.85rem 1rem;
+  padding: 0 1rem;
   background: #f7f4ea;
   color: #111;
 }
 .lookup button {
-  width: 52px;
+  width: 48px;
   flex: none;
+  display: grid;
+  place-items: center;
+  padding: 0;
   background: var(--bird);
   color: #111;
-  font-size: 1.3rem;
+  font-size: 1.25rem;
+  line-height: 1;
   font-weight: 750;
 }
 
@@ -394,34 +404,55 @@ h2 {
   top: 0;
   left: 0;
   right: 0;
-  height: 240px;
+  height: 260px;
   overflow: hidden;
   pointer-events: none;
 }
 
 .sun {
   position: absolute;
-  top: -150px;
-  right: -110px;
-  width: 300px;
-  height: 300px;
+  top: -64px;
+  right: -56px;
+  width: 240px;
+  height: 240px;
   background: var(--bird);
   border-radius: 50%;
 }
 
 .bird {
   position: absolute;
-  width: 140px;
-  left: 62px;
-  top: 48px;
+  display: block;
+  width: 112px;
+  height: auto;
+  left: 22px;
+  top: 74px;
+}
+
+@media (max-width: 980px) {
+  .sun {
+    top: -52px;
+    right: -64px;
+    width: 200px;
+    height: 200px;
+  }
+  .bird {
+    width: 92px;
+    left: 16px;
+    top: 60px;
+  }
 }
 
 @media (max-width: 720px) {
+  .sky { height: 120px; }
   .sun {
-    top: -120px;
-    right: -100px;
-    width: 240px;
-    height: 240px;
+    top: -34px;
+    right: -30px;
+    width: 124px;
+    height: 124px;
   }
-  .bird { width: 64px; left: 28px; top: 18px; }
+  .bird {
+    width: 60px;
+    left: 8px;
+    top: 38px;
+  }
 }

@@ -214,15 +214,36 @@ function show(data) {
   }
 }
 
-async function load() {
-  try {
-    const response = await fetch("/api/explorer");
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "The explorer is not connected to a node.");
-    show(data);
-  } catch (err) {
-    note.textContent = err instanceof Error ? err.message : "The explorer is not connected to a node.";
-  }
+// Two-minute blocks. Ten seconds shows a new one soon after it lands.
+const REFRESH_MS = 10000;
+let snapshot = "";
+let addressSnapshot = "";
+let activeQuery = "";
+let lookupSerial = 0;
+let timer = 0;
+let loading = false;
+
+function paintAddress(data) {
+  const out = document.querySelector("#ex-addr");
+  let extra = data.outputs + (data.outputs === 1 ? " output" : " outputs");
+  if (data.spendable_feathers !== data.feathers) extra += " · spendable " + data.spendable;
+  const signature = data.amount + "\n" + extra;
+  if (signature === addressSnapshot && out.querySelector(".hero")) return;
+  addressSnapshot = signature;
+  out.replaceChildren();
+  const card = document.createElement("section");
+  card.className = "hero";
+  const eye = document.createElement("p");
+  eye.className = "eyebrow";
+  eye.textContent = "Address";
+  const amount = document.createElement("p");
+  amount.className = "balance balance-sm";
+  amount.textContent = data.amount;
+  const foot = document.createElement("p");
+  foot.className = "hero-foot";
+  foot.textContent = extra;
+  card.append(eye, amount, foot);
+  out.append(card);
 }
 
 document.querySelector("#ex-form").addEventListener("submit", async (event) => {
@@ -230,34 +251,75 @@ document.querySelector("#ex-form").addEventListener("submit", async (event) => {
   const q = document.querySelector("#ex-q").value.trim();
   const out = document.querySelector("#ex-addr");
   if (!q) return;
+  activeQuery = q;
+  const serial = ++lookupSerial;
+  addressSnapshot = "";
   out.replaceChildren();
   const pending = document.createElement("p");
   pending.className = "hero-foot";
   pending.textContent = "Looking up…";
   out.append(pending);
   try {
-    const response = await fetch("/api/address?q=" + encodeURIComponent(q));
+    const response = await fetch("/api/address?q=" + encodeURIComponent(q), { cache: "no-store" });
     const data = await response.json();
+    if (serial !== lookupSerial) return;
     if (!response.ok) throw new Error(data.error || "Lookup failed.");
-    out.replaceChildren();
-    const card = document.createElement("section");
-    card.className = "hero";
-    const eye = document.createElement("p");
-    eye.className = "eyebrow";
-    eye.textContent = "Address";
-    const amount = document.createElement("p");
-    amount.className = "balance balance-sm";
-    amount.textContent = data.amount;
-    const foot = document.createElement("p");
-    foot.className = "hero-foot";
-    let extra = data.outputs + (data.outputs === 1 ? " output" : " outputs");
-    if (data.spendable_feathers !== data.feathers) extra += " · spendable " + data.spendable;
-    foot.textContent = extra;
-    card.append(eye, amount, foot);
-    out.append(card);
+    paintAddress(data);
   } catch (err) {
+    if (serial !== lookupSerial) return;
     pending.textContent = err instanceof Error ? err.message : "Lookup failed.";
   }
 });
 
-load();
+async function refreshLookup() {
+  const q = activeQuery;
+  if (!q) return;
+  const serial = lookupSerial;
+  try {
+    const response = await fetch("/api/address?q=" + encodeURIComponent(q), { cache: "no-store" });
+    const data = await response.json();
+    if (serial !== lookupSerial) return;
+    if (!response.ok) return;
+    paintAddress(data);
+  } catch {
+    // Keep the result already on screen.
+  }
+}
+
+async function load() {
+  if (loading) return;
+  loading = true;
+  try {
+    const response = await fetch("/api/explorer", { cache: "no-store" });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "The explorer is not connected to a node.");
+    const next = JSON.stringify(data);
+    if (next !== snapshot) {
+      show(data);
+      snapshot = next;
+      await refreshLookup();
+    }
+  } catch (err) {
+    if (live.hidden) {
+      note.textContent = err instanceof Error ? err.message : "The explorer is not connected to a node.";
+    }
+  } finally {
+    loading = false;
+  }
+}
+
+function schedule() {
+  window.clearTimeout(timer);
+  timer = window.setTimeout(async () => {
+    if (!document.hidden) await load();
+    schedule();
+  }, REFRESH_MS);
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  window.clearTimeout(timer);
+  load().finally(schedule);
+});
+
+load().finally(schedule);
