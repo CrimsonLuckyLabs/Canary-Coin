@@ -30,7 +30,7 @@ The test starts three nodes, mines a coinbase, pays `1 CANARY` from one wallet t
 cargo run -p canary-cli -- node --network devnet --datadir .canary --rpc-port 18421
 ```
 
-`canary node` with no `--network` selects mainnet. That start is refused while `MAINNET_HEADLINE` contains PLACEHOLDER or `MAINNET_HONEYPOT_PUBLIC` is empty. Devnet is the command above. RPC binds to localhost only. The node writes `datadir/rpc.cookie`. Send HTTP Basic auth as user `__cookie__` with that secret, or user `canary` with `--rpc-password`. Do not publish the port.
+`canary node` with no `--network` selects mainnet. The headline and honeypot public keys are pinned, so that start is no longer refused for missing keys. Devnet is the command above. RPC binds to localhost only. The node writes `datadir/rpc.cookie`. Send HTTP Basic auth as user `__cookie__` with that secret, or user `canary` with `--rpc-password`. Do not publish the port.
 
 ```bash
 canary node --network testnet --datadir .canary-testnet --listen-public --seed-file seeds.txt

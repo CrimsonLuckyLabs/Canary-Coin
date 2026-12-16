@@ -6,7 +6,7 @@ use canary_primitives::{Hash, SchemeId, FEATHERS_PER_CANARY};
 /// devnet genesis commitment moved.
 const DEVNET_GENESIS: &str = "211831479b14bbe451a6e56317fc3e4b61956105f794dd444026482cb9d2fb08";
 const TESTNET_GENESIS: &str = "234d281f21f1ae73262946f87d591a7b2a294d4d41fbf1c2327551ad4ab3c78f";
-const MAINNET_GENESIS: &str = "14de862f9928fc9edf3be566fc3f47b59644dcddf1150bc07ede9ea785bb2743";
+const MAINNET_GENESIS: &str = "2e3eda3849a528b9496cb3d9c258523dade38bbb1ee1a3e741e959c85d3bb1db";
 
 fn keys_at(master: &[u8; 64], scheme: SchemeId, index: u32) -> canary_crypto::Keypair {
     let seed = subseed(master, scheme, index);
@@ -144,8 +144,40 @@ fn emission_matches_the_published_schedule() {
     }
 }
 
+fn hex_bytes(raw: &str) -> Vec<u8> {
+    let hex = raw.trim();
+    assert!(
+        hex.len() % 2 == 0 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        "pinned hex is not even-length hexadecimal"
+    );
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
 #[test]
-fn devnet_genesis_is_stable_and_mainnet_is_not_launchable() {
+fn mainnet_honeypot_keys_match_the_supplied_hex_and_decode() {
+    let supplied = [
+        include_str!("keys/falcon512.hex"),
+        include_str!("keys/mldsa65.hex"),
+        include_str!("keys/falcon1024.hex"),
+        include_str!("keys/slh128s.hex"),
+    ];
+    for (i, scheme) in SchemeId::all().into_iter().enumerate() {
+        let decoded = hex_bytes(supplied[i]);
+        assert_eq!(decoded.as_slice(), MAINNET_HONEYPOT_PUBLIC[i]);
+        assert_eq!(decoded.len(), canary_crypto::public_len(scheme));
+        canary_crypto::parse_public(scheme, &decoded).expect("public key decodes");
+    }
+    assert_eq!(
+        MAINNET_HEADLINE,
+        "2026-12-05 UK backs 11 firms with over 140m pounds for quantum testbeds"
+    );
+}
+
+#[test]
+fn genesis_hashes_stay_pinned() {
     let genesis = NetworkParams::devnet().genesis_block();
     assert!(genesis.header.vector.is_empty());
     assert!(genesis.header.aux.is_zero());
@@ -181,12 +213,12 @@ fn devnet_genesis_is_stable_and_mainnet_is_not_launchable() {
     ));
     assert!(NetworkParams::devnet().honeypot_keys_configured());
     assert!(NetworkParams::testnet().honeypot_keys_configured());
-    assert!(!NetworkParams::mainnet_draft().honeypot_keys_configured());
-    assert!(MAINNET_HONEYPOT_PUBLIC.iter().all(|key| key.is_empty()));
-    assert!(!NetworkParams::mainnet_draft().launchable);
-    assert!(NetworkParams::mainnet_draft()
-        .headline
-        .contains("PLACEHOLDER"));
+    assert!(NetworkParams::mainnet_draft().honeypot_keys_configured());
+    assert!(NetworkParams::mainnet_draft().launchable);
+    assert_eq!(
+        NetworkParams::mainnet_draft().headline,
+        "2026-12-05 UK backs 11 firms with over 140m pounds for quantum testbeds"
+    );
     assert!(NetworkParams::testnet().launchable);
     assert!(NetworkParams::devnet().launchable);
     assert_eq!(NetworkParams::devnet().hrp, "dcanary");

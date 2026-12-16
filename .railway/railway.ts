@@ -8,9 +8,9 @@ import { defineRailway, project, service, volume } from "railway/iac";
 //   canary-seed  — the root Dockerfile, mainnet libp2p on internal port 18620
 //
 // The seed image entrypoint is `canary node --network mainnet --listen-public`.
-// RPC stays on 127.0.0.1:18621 and is not published. Mainnet still refuses to
-// start while MAINNET_HEADLINE contains PLACEHOLDER or MAINNET_HONEYPOT_PUBLIC
-// is empty. This file does not set either.
+// RPC stays on 127.0.0.1:18621 and is not published. The headline and honeypot
+// public keys are pinned in the source this image would copy. This file has
+// not been applied, and the seed has not been deployed.
 //
 // Railway's public HTTP domain does not carry this node's TCP. libp2p here is
 // TCP + Noise + Yamux only; there is no websocket transport. After a later

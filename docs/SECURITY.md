@@ -1,6 +1,6 @@
 # Security notes for v0.1
 
-Nothing in this repository has been audited. The devnet is for development on one machine. Do not send it coins that matter. Do not expose the RPC port. Mainnet parameters exist so the identifiers stay stable, and the node refuses to start them.
+Nothing in this repository has been audited. The devnet is for development on one machine. Do not send it coins that matter. Do not expose the RPC port. The mainnet headline and honeypot public keys are pinned. A public network has not been started.
 
 ## Self-review, December 2026
 
@@ -38,7 +38,7 @@ Do not describe these dependencies as audited because they appear in this list.
 
 ## Open risks
 
-- A public deployment has not been made. Mainnet refuses to start while the genesis headline contains `PLACEHOLDER`. The launch lottery is one machine's measurement, not a worldwide calibration.
+- A public deployment has not been made. The genesis headline and the four honeypot public keys are pinned in this tree. The launch lottery is one machine's measurement, not a worldwide calibration.
 - The gauge uses a published SVP-challenge dimension as a policy ratio. It does not detect a Falcon break.
 - An attacker who can write `chain.redb` can still substitute a fully re-mined history. A one-block edit fails the witness commitment, the UTXO commitment, or the proof of work.
 - An attacker who can read `rpc.cookie`, or who is on localhost while the wallet is unlocked, can call `sendtoaddress`.

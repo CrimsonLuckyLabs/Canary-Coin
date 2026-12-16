@@ -977,10 +977,10 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_refuses_to_start() {
+    fn mainnet_draft_starts() {
         let dir = std::env::temp_dir().join(format!("canary-mainnet-{}", std::process::id()));
         let started = Node::start(NodeConfig {
-            datadir: dir,
+            datadir: dir.clone(),
             rpc_port: 0,
             params: NetworkParams::mainnet_draft(),
             fast_kdf: true,
@@ -990,10 +990,10 @@ mod tests {
             threads: 0,
             eco: false,
         });
-        match started {
-            Err(err) => assert!(err.contains("missing honeypot"), "{err}"),
-            Ok(_) => panic!("mainnet started"),
-        }
+        let node = started.expect("pinned mainnet starts");
+        assert!(!node.shared.mining.load(std::sync::atomic::Ordering::Relaxed));
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1001,6 +1001,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("canary-mainnet-keys-{}", std::process::id()));
         let mut params = NetworkParams::mainnet_draft();
         params.headline = "Canary launch headline".into();
+        params.honeypot_public = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         params.launchable = true;
         assert!(!params.honeypot_keys_configured());
         let started = Node::start(NodeConfig {

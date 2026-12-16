@@ -89,6 +89,50 @@ extern "C" {
         mlen: usize,
         pk: *const u8,
     ) -> i32;
+    fn PQCLEAN_FALCON512_CLEAN_modq_decode(
+        x: *mut u16,
+        logn: u32,
+        input: *const u8,
+        max_in_len: usize,
+    ) -> usize;
+    fn PQCLEAN_FALCON1024_CLEAN_modq_decode(
+        x: *mut u16,
+        logn: u32,
+        input: *const u8,
+        max_in_len: usize,
+    ) -> usize;
+}
+
+/// Header byte plus the modulus-q body. This is the decode `crypto_sign_verify` uses.
+pub fn parse_public(logn: u32, public: &[u8]) -> Result<(), Error> {
+    let expect = if logn == 9 { PK512 } else { PK1024 };
+    if public.len() != expect || public.first().copied() != Some(logn as u8) {
+        return Err(Error::Length);
+    }
+    let n = 1usize << logn;
+    let mut h = vec![0u16; n];
+    let got = unsafe {
+        if logn == 9 {
+            PQCLEAN_FALCON512_CLEAN_modq_decode(
+                h.as_mut_ptr(),
+                logn,
+                public.as_ptr().add(1),
+                public.len() - 1,
+            )
+        } else {
+            PQCLEAN_FALCON1024_CLEAN_modq_decode(
+                h.as_mut_ptr(),
+                logn,
+                public.as_ptr().add(1),
+                public.len() - 1,
+            )
+        }
+    };
+    if got != public.len() - 1 {
+        Err(Error::Length)
+    } else {
+        Ok(())
+    }
 }
 
 fn with_tape<R>(label: &[u8], parts: &[&[u8]], f: impl FnOnce() -> R) -> Result<R, Error> {

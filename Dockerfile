@@ -1,7 +1,7 @@
 # Headless Canary node for a mainnet seed. This file is not deployed.
 # The entrypoint is mainnet. RPC stays on 127.0.0.1:18621 inside the container.
-# The process listens for peers on 0.0.0.0:18620. It still refuses to start
-# while the headline contains PLACEHOLDER or the honeypot keys are empty.
+# The process listens for peers on 0.0.0.0:18620. The headline and honeypot
+# public keys are pinned in the source this image copies. It has not been deployed.
 # Build: docker build -t canaryd .
 # Run:   docker run --rm -p 18620:18620 -v canary-data:/data canaryd
 FROM rust:1.85-bookworm AS build

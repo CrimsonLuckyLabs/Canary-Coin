@@ -1,6 +1,6 @@
 #!/bin/sh
-# Mainnet seed. It refuses to start while the headline is a placeholder
-# or the honeypot public keys are empty.
+# Mainnet seed. The headline and honeypot public keys are pinned in the binary.
+# This script has not been deployed.
 # A Railway volume mounted at /data is root-owned; fix that, then drop privileges.
 set -eu
 mkdir -p /data

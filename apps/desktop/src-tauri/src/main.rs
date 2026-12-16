@@ -1,6 +1,6 @@
 //! Desktop shell. Starts a mainnet node on 127.0.0.1:18621 and leaves it running.
-//! Mainnet refuses to start while MAINNET_HEADLINE contains PLACEHOLDER or
-//! MAINNET_HONEYPOT_PUBLIC is empty. Devnet and testnet stay on the CLI.
+//! The headline and honeypot public keys are the pinned mainnet constants.
+//! Devnet and testnet stay on the CLI.
 
 use canary_consensus::NetworkParams;
 use canary_node::{Node, NodeConfig};

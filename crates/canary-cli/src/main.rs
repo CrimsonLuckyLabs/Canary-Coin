@@ -1,8 +1,8 @@
 //! `canary node` runs a node. `canary devnet` runs the three-node payment and exits.
 //! `canary genesis` prints a genesis hash and does not start a network.
 //! `canary honeypot keygen` writes an encrypted secret file and prints public keys.
-//! Mainnet refuses to start while the headline contains PLACEHOLDER or the
-//! honeypot public keys are missing.
+//! Mainnet uses the pinned headline and honeypot public keys. A start with
+//! those keys missing is still refused.
 
 use canary_consensus::NetworkParams;
 use canary_crypto::{seal_honeypot_keys, KdfParams};
@@ -27,15 +27,13 @@ enum Command {
         /// devnet, testnet, or mainnet
         #[arg(long, default_value = "mainnet")]
         network: String,
-        /// Preview a headline without changing the binary. Mainnet's committed
-        /// string is still the placeholder until you edit MAINNET_HEADLINE and rebuild.
+        /// Preview a headline. The hash uses this text and the keys in the binary.
         #[arg(long)]
         headline: Option<String>,
     },
     /// Run one node. RPC stays on 127.0.0.1. Use --listen-public for a seed.
     Node {
-        /// devnet, testnet, or mainnet. Mainnet refuses to start until its headline
-        /// and honeypot public keys are pinned.
+        /// devnet, testnet, or mainnet. Mainnet uses the pinned headline and keys.
         #[arg(long, default_value = "mainnet")]
         network: String,
         #[arg(long, default_value = ".canary")]
@@ -114,15 +112,18 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("headline: {}", params.headline);
             println!("genesis: {}", genesis.hash());
             println!("launchable: {}", params.launchable);
-            println!(
-                "Finalise by setting MAINNET_HEADLINE in crates/canary-consensus/src/rules.rs"
-            );
-            println!("to this headline, pinning this genesis hash in the consensus test, and rebuilding.");
-            println!("Until that constant drops the word PLACEHOLDER, `canary node --network mainnet` refuses to start.");
-            println!(
-                "Mainnet also refuses to start until MAINNET_HONEYPOT_PUBLIC holds the four public keys"
-            );
-            println!("from `canary honeypot keygen --network mainnet --password-file <path> --out <path>`.");
+            let committed = NetworkParams::mainnet_draft();
+            if params.name == "mainnet" && !committed.launchable {
+                println!(
+                    "Finalise by setting MAINNET_HEADLINE in crates/canary-consensus/src/rules.rs"
+                );
+                println!("to this headline, pinning this genesis hash in the consensus test, and rebuilding.");
+                println!("Until that constant drops the word PLACEHOLDER, `canary node --network mainnet` refuses to start.");
+                println!(
+                    "Mainnet also refuses to start until MAINNET_HONEYPOT_PUBLIC holds the four public keys"
+                );
+                println!("from `canary honeypot keygen --network mainnet --password-file <path> --out <path>`.");
+            }
             Ok(())
         }
         Command::Honeypot { command } => match command {

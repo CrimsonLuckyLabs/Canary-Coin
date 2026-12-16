@@ -509,7 +509,7 @@ export default function App() {
       {screen === "offline" && (
         <section className="panel stack">
           <p>The wallet talks only to a Canary node on this computer.</p>
-          <p className="muted">This app starts a mainnet node on 127.0.0.1:18621. Mainnet stays stopped while the genesis headline contains PLACEHOLDER or the honeypot public keys are empty.</p>
+          <p className="muted">This app starts a mainnet node on 127.0.0.1:18621. Mining stays off until you turn it on. Mainnet has not been launched on a public network.</p>
         </section>
       )}
 

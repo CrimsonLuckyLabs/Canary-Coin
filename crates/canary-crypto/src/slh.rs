@@ -60,6 +60,15 @@ pub fn sign(secret: &[u8], message: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(sig.to_vec())
 }
 
+pub fn parse_public(public: &[u8]) -> Result<(), Error> {
+    if public.len() != PK {
+        return Err(Error::Length);
+    }
+    let mut pk_arr = [0u8; PK];
+    pk_arr.copy_from_slice(public);
+    PublicKey::try_from_bytes(pk_arr).map(|_| ()).map_err(|_| Error::Length)
+}
+
 pub fn verify(public: &[u8], message: &[u8], signature: &[u8]) -> Result<(), Error> {
     if public.len() != PK || signature.len() != SIG {
         return Err(Error::Length);

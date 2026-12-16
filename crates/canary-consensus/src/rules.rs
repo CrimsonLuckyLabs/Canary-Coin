@@ -48,9 +48,9 @@ pub const MAINNET_HRP: &str = "canary";
 
 pub const DEVNET_HEADLINE: &str = "canary-devnet-1";
 pub const TESTNET_HEADLINE: &str = "canary-testnet-1";
-/// Replace this before launch. The genesis hash changes with the string.
-/// `canary genesis --network mainnet --headline "..."` prints the new hash.
-pub const MAINNET_HEADLINE: &str = "CANARY-GENESIS-HEADLINE-PLACEHOLDER";
+/// Owner-pinned genesis headline. The genesis hash changes if this string changes.
+pub const MAINNET_HEADLINE: &str =
+    "2026-12-05 UK backs 11 firms with over 140m pounds for quantum testbeds";
 
 /// Lottery odds for the dimension-16 launch point.
 ///
@@ -71,10 +71,14 @@ pub const LAUNCH_LOTTERY_ODDS: u64 = 2_791;
 pub const ASERT_HALF_LIFE_MS: u64 = 8 * 60 * 60 * 1000;
 
 /// Mainnet honeypot public keys, ladder order: Falcon-512, ML-DSA-65,
-/// Falcon-1024, SLH-DSA-SHAKE-128s. Empty until the owner pastes the public
-/// keys printed by `canary honeypot keygen --network mainnet`. A placeholder
-/// is not a key. Devnet and testnet do not use these constants.
-pub const MAINNET_HONEYPOT_PUBLIC: [&[u8]; 4] = [&[], &[], &[], &[]];
+/// Falcon-1024, SLH-DSA-SHAKE-128s. The matching hex is in `src/keys/`.
+/// The secret file is not in this tree. Devnet and testnet do not use these.
+pub const MAINNET_HONEYPOT_PUBLIC: [&[u8]; 4] = [
+    include_bytes!("keys/falcon512.bin"),
+    include_bytes!("keys/mldsa65.bin"),
+    include_bytes!("keys/falcon1024.bin"),
+    include_bytes!("keys/slh128s.bin"),
+];
 
 /// Amber when solved/scheme_dim >= 180/512.
 /// Red when solved/scheme_dim >= 210/512.

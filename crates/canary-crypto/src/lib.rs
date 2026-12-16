@@ -63,6 +63,16 @@ impl std::fmt::Debug for Keypair {
     }
 }
 
+/// Accept a public key only when the scheme's own decoder accepts it.
+pub fn parse_public(scheme: SchemeId, public: &[u8]) -> Result<(), Error> {
+    match scheme {
+        SchemeId::Falcon512 => falcon::parse_public(9, public),
+        SchemeId::Falcon1024 => falcon::parse_public(10, public),
+        SchemeId::MlDsa65 => mldsa::parse_public(public),
+        SchemeId::SlhDsaShake128s => slh::parse_public(public),
+    }
+}
+
 pub fn public_len(scheme: SchemeId) -> usize {
     match scheme {
         SchemeId::Falcon512 => falcon::PK512,
