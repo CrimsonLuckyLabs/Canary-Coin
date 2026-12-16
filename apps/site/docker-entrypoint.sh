@@ -4,7 +4,9 @@ PORT="${PORT:-8080}"
 if [ -n "${EXPLORER_UPSTREAM:-}" ]; then
   cat > /tmp/explorer-api.snippet <<EOF
     location /api/ {
-      proxy_pass ${EXPLORER_UPSTREAM};
+      resolver [fd12::10] valid=10s ipv6=on;
+      set \$explorer_upstream ${EXPLORER_UPSTREAM};
+      proxy_pass \$explorer_upstream;
       proxy_http_version 1.1;
       proxy_set_header Host \$host;
     }
