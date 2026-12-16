@@ -40,7 +40,7 @@ Desktop installers are unsigned. Buy and install an Apple Developer ID certifica
 canary node --network mainnet --datadir /var/lib/canary --listen-public --seed-file /etc/canary/seeds.txt
 ```
 
-RPC stays on 127.0.0.1:18621. Peers listen on 18620. `Dockerfile` builds that process and has not been deployed. The libp2p key is `datadir/p2p.key`, so the peer id survives a restart. An empty seed list means a node talks only to peers you dial by hand.
+RPC stays on 127.0.0.1:18621. Peers listen on 18620. `Dockerfile` builds that process and has not been deployed. The libp2p key is `datadir/p2p.key`, so the peer id survives a restart. The desktop app reads `seeds.txt` in its data directory and can save a peer from the Network screen. The Railway public host and port are written there after the TCP proxy exists. They are not compiled into the installer. A line must be `host:port` or a multiaddr. The proxy’s public port is not 18620.
 
 ## Before a public chain
 

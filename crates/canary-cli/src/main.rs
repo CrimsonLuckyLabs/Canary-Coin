@@ -147,14 +147,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let params = params_for(&network)?;
             if let Some(path) = seed_file {
                 let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-                for line in text.lines() {
-                    let line = line.trim();
-                    if line.is_empty() || line.starts_with('#') {
-                        continue;
-                    }
-                    let line = line.strip_prefix("dns:").unwrap_or(line);
-                    seeds.push(line.to_string());
-                }
+                seeds.extend(canary_node::read_seed_lines(&text));
             }
             let rpc_port = rpc_port.unwrap_or(params.rpc_port);
             let node = Node::start(NodeConfig {

@@ -1,8 +1,8 @@
 //! Local Canary node.
 //!
 //! JSON-RPC binds to 127.0.0.1 and requires the cookie in `rpc.cookie`, or the
-//! optional password. Mainnet stays refused while its genesis headline is the
-//! placeholder.
+//! optional password. Seeds are read from `datadir/seeds.txt` by the desktop
+//! app and can be added later with `addnode`.
 
 mod rpc;
 
@@ -701,6 +701,54 @@ fn write_cookie(path: &Path, cookie: &str) -> Result<(), String> {
     writeln!(file, "__cookie__:{cookie}").map_err(|e| e.to_string())
 }
 
+/// Lines from a seed file. Blank lines and `#` comments are skipped.
+/// A `dns:` prefix is removed; the name then uses the network p2p port.
+pub fn read_seed_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| line.strip_prefix("dns:").unwrap_or(line).to_string())
+        .collect()
+}
+
+/// Seeds in `path`. A missing file is an empty list.
+pub fn read_seed_file(path: &Path) -> Result<Vec<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(read_seed_lines(&text)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+/// Append `seed` to `path` when that peer is not already listed. Returns
+/// whether a new line was written.
+pub fn append_seed_line(path: &Path, seed: &str) -> Result<bool, String> {
+    let seed = seed.trim();
+    if seed.is_empty() || seed.starts_with('#') {
+        return Err("empty seed".into());
+    }
+    let key = seed.strip_prefix("dns:").unwrap_or(seed);
+    if read_seed_file(path)?.iter().any(|line| line == key) {
+        return Ok(false);
+    }
+    let mut body = if path.exists() {
+        std::fs::read_to_string(path).map_err(|e| e.to_string())?
+    } else {
+        "# One peer per line: host:port or a multiaddr.\n# A Railway TCP proxy uses its public port, not 18620.\n"
+            .to_string()
+    };
+    if !body.is_empty() && !body.ends_with('\n') {
+        body.push('\n');
+    }
+    body.push_str(seed);
+    body.push('\n');
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, body).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 /// `seed` is a multiaddr, `host:port`, or a DNS name. DNS uses the network p2p port.
 pub fn resolve_seed(seed: &str, default_port: u16) -> Option<String> {
     let seed = seed.trim();
@@ -1019,5 +1067,54 @@ mod tests {
             Err(err) => assert!(err.contains("missing honeypot"), "{err}"),
             Ok(_) => panic!("mainnet started without honeypot keys"),
         }
+    }
+
+    #[test]
+    fn seed_lines_skip_comments_and_the_dns_prefix() {
+        let lines = super::read_seed_lines("# note\n\ndns:seed.example\n host:9 \n");
+        assert_eq!(lines, vec!["seed.example".to_string(), "host:9".to_string()]);
+        let missing = std::env::temp_dir().join(format!("canary-no-seeds-{}", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        assert!(super::read_seed_file(&missing).unwrap().is_empty());
+    }
+
+    #[test]
+    fn addnode_dials_and_saves_the_seed() {
+        let dir = std::env::temp_dir().join(format!("canary-addnode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let node = Node::start(NodeConfig {
+            datadir: dir.clone(),
+            rpc_port: 0,
+            params: NetworkParams::devnet(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 0,
+            eco: false,
+        })
+        .expect("devnet starts");
+        let first = node
+            .rpc("addnode", serde_json::json!(["/ip4/127.0.0.1/tcp/9"]))
+            .expect("rpc");
+        assert_eq!(first["result"]["dial"], "/ip4/127.0.0.1/tcp/9");
+        assert_eq!(first["result"]["saved"], true);
+        let again = node
+            .rpc("addnode", serde_json::json!(["/ip4/127.0.0.1/tcp/9"]))
+            .expect("rpc");
+        assert_eq!(again["result"]["saved"], false);
+        let skipped = node
+            .rpc("addnode", serde_json::json!(["# skip"]))
+            .expect("rpc");
+        assert!(skipped.get("error").is_some(), "{skipped}");
+        let saved = std::fs::read_to_string(dir.join("seeds.txt")).unwrap();
+        assert_eq!(
+            super::read_seed_lines(&saved),
+            vec!["/ip4/127.0.0.1/tcp/9".to_string()]
+        );
+        let info = node.rpc("getnetworkinfo", serde_json::json!([])).unwrap();
+        assert_eq!(info["result"]["seeds"][0], "/ip4/127.0.0.1/tcp/9");
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

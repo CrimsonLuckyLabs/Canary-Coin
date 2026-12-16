@@ -49,7 +49,7 @@ npm run dev
 
 Open `http://127.0.0.1:1420`. Create a wallet, write down the 24 words, then mine and send. The UI reads the live node. It does not ship demo balances. Creation shows the entropy, Argon2id, and key-derivation stages as each one finishes. The first address also derives the SLH-DSA backup key. Debug builds compile that library optimized, so the wait is the algorithm, not an unoptimized interpreter loop. The node remembers the address after that. Lock wipes the seed from memory. It locks itself after 10 minutes without a wallet action. An optional BIP39 passphrase is not stored in the wallet file.
 
-The Tauri shell (`apps/desktop/src-tauri`) starts a mainnet node in-process on `127.0.0.1:18621`. That start is refused until the headline and honeypot public keys are pinned. The page reads that port. `.github/workflows/ci.yml` is a GitHub Actions workflow for an unsigned Apple silicon `.dmg`, an unsigned Intel `.dmg`, and an unsigned Windows NSIS installer. This repository is a private Origin draft, so that workflow does not run on push. See [docs/SIGNING.md](docs/SIGNING.md).
+The Tauri shell (`apps/desktop/src-tauri`) starts a mainnet node in-process on `127.0.0.1:18621`. It dials the peers in `seeds.txt` in the app data directory. The page reads that port. `.github/workflows/ci.yml` is a GitHub Actions workflow for an unsigned Apple silicon `.dmg`, an unsigned Intel `.dmg`, and an unsigned Windows NSIS installer. This repository is a private Origin draft, so that workflow does not run on push. See [docs/SIGNING.md](docs/SIGNING.md).
 
 ## Tests
 

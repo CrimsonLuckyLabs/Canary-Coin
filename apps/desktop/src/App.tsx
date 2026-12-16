@@ -47,7 +47,15 @@ type MineInfo = {
   last_interval_seconds: number | null;
   last_interval_ms: number | null;
 };
-type NetInfo = { network: string; peers: number; banned: number; height: number; sync: string; listen: string };
+type NetInfo = {
+  network: string;
+  peers: number;
+  banned: number;
+  height: number;
+  sync: string;
+  listen: string;
+  seeds?: string[];
+};
 type BookEntry = { label: string; address: string };
 type Screen =
   | "boot"
@@ -143,6 +151,7 @@ export default function App() {
   const [autolock, setAutolock] = useState(600);
   const [rpcUser, setRpcUser] = useState("__cookie__");
   const [rpcPass, setRpcPass] = useState("");
+  const [peer, setPeer] = useState("");
   const addressRef = useRef("");
   const refreshing = useRef(false);
 
@@ -150,6 +159,7 @@ export default function App() {
     screenRef.current = next;
     setScreen(next);
     setError("");
+    setNotice("");
   }
 
   function show(amountText: string, feathers: number) {
@@ -833,6 +843,46 @@ export default function App() {
           <p>Banned this session: {net?.banned ?? 0}</p>
           <p className="muted">{net?.sync ?? "Peer height is known. A sync percent is not computed."}</p>
           <p className="break-all text-sm muted">{net?.listen}</p>
+          {net?.seeds && net.seeds.length > 0 && (
+            <p className="break-all text-sm">{net.seeds.join("\n")}</p>
+          )}
+          <form
+            className="stack"
+            onSubmit={(event) => {
+              event.preventDefault();
+              setError("");
+              setNotice("");
+              void rpc<{ dial: string; saved: boolean }>("addnode", [peer.trim()])
+                .then(async (added) => {
+                  setNotice(
+                    added.saved
+                      ? `Dialing ${added.dial}. Saved for the next start.`
+                      : `Dialing ${added.dial}. Already saved.`
+                  );
+                  setPeer("");
+                  setNet(await rpc<NetInfo>("getnetworkinfo"));
+                })
+                .catch((err: unknown) => {
+                  setError(err instanceof Error ? err.message : "Could not add that peer.");
+                });
+            }}
+          >
+            <label className="stack">
+              <span className="muted">Seed</span>
+              <input
+                className="field"
+                value={peer}
+                onChange={(event) => setPeer(event.target.value)}
+                placeholder="host:port"
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </label>
+            <p className="muted">Paste the Railway TCP proxy as host:port. Its public port is not 18620. The address is saved in this computer’s data directory and dialed again on the next start.</p>
+            <button className="btn btn-primary" type="submit" disabled={!peer.trim()}>Add peer</button>
+          </form>
+          {error && <p className="error">{error}</p>}
+          {notice && <p className="ok">{notice}</p>}
           <button className="linkish" type="button" onClick={() => go("home")}>Back</button>
         </section>
       )}

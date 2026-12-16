@@ -371,14 +371,46 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
         }
         "getmininginfo" => mining_info(shared),
         "getpeerinfo" => Ok(json!(shared.peers.lock().unwrap().clone())),
-        "getnetworkinfo" => Ok(json!({
-            "network": shared.params.name,
-            "peers": shared.peers.lock().unwrap().len(),
-            "banned": shared.net_banned(),
-            "listen": shared.listen.lock().unwrap().clone(),
-            "height": shared.chain.lock().unwrap().height(),
-            "sync": "peer height is known; a percent is not computed",
-        })),
+        "addnode" => {
+            let seed = text(0)?;
+            let seed = seed.trim();
+            if seed.is_empty() || seed.starts_with('#') {
+                return Err("empty seed".into());
+            }
+            let resolved = crate::resolve_seed(seed, shared.params.p2p_port)
+                .ok_or_else(|| format!("seed not resolved: {seed}"))?;
+            let cmd = shared
+                .cmd
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or("network is not up")?;
+            cmd.send(crate::Cmd::Dial(resolved.clone()))
+                .map_err(|_| "network is not up".to_string())?;
+            let path = shared
+                .wallet_path
+                .parent()
+                .unwrap_or(std::path::Path::new("."))
+                .join("seeds.txt");
+            let saved = crate::append_seed_line(&path, seed)?;
+            Ok(json!({"dial": resolved, "saved": saved}))
+        }
+        "getnetworkinfo" => {
+            let path = shared
+                .wallet_path
+                .parent()
+                .unwrap_or(std::path::Path::new("."))
+                .join("seeds.txt");
+            Ok(json!({
+                "network": shared.params.name,
+                "peers": shared.peers.lock().unwrap().len(),
+                "banned": shared.net_banned(),
+                "listen": shared.listen.lock().unwrap().clone(),
+                "height": shared.chain.lock().unwrap().height(),
+                "sync": "peer height is known; a percent is not computed",
+                "seeds": crate::read_seed_file(&path).unwrap_or_default(),
+            }))
+        }
         _ => Err(format!("unknown method {method}")),
     }
 }

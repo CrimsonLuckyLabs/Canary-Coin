@@ -18,8 +18,9 @@ import { defineRailway, project, service, volume } from "railway/iac";
 //   railway tcp-proxy create --port 18620
 // Railway assigns the public host and port (they are not 18620). The process
 // advertises /ip4/0.0.0.0/tcp/18620. The peer id is the key in /data/p2p.key,
-// which stays across restarts. The dial address is the proxy host and port
-// plus that peer id, written down after boot.
+// which stays across restarts. After the proxy exists, put host:port in the
+// desktop app's seeds.txt, or add it on the Network screen. The installer
+// does not contain that address. A peer id on the multiaddr is optional.
 // One replica: a TCP proxy balances across replicas at random.
 
 export default defineRailway(() => {

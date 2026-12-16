@@ -1,6 +1,7 @@
 # Canary seed list. One peer per line.
 # A line is a multiaddr, host:port, a bare DNS name, or dns:host.
 # DNS names use the network's default p2p port (testnet 18520, mainnet 18620, devnet 18420).
+# A Railway TCP proxy is host:port. Its public port is not 18620.
 # Blank lines and lines starting with # are ignored.
 #
 # /ip4/203.0.113.10/tcp/18520/p2p/12D3KooW...
