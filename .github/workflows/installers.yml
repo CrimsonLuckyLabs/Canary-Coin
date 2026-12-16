@@ -1,14 +1,9 @@
 name: installers
 
-# workflow_dispatch is the normal trigger. The integration token that can
-# push this private repo cannot send that event, so this file also runs when
-# it itself is pushed to main. Other pushes do not start it.
+# Manual only. A push does not start this workflow.
+# The installer run that produced the artifacts is Actions run 49724427692.
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/installers.yml
 
 permissions:
   contents: read
