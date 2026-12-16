@@ -1,9 +1,14 @@
 name: installers
 
-# Manual only. Pushing this file does not start a run.
-# The Apple silicon job uses macos-15. macos-14 is no longer a hosted runner.
+# workflow_dispatch is the normal trigger. The integration token that can
+# push this private repo cannot send that event, so this file also runs when
+# it itself is pushed to main. Other pushes do not start it.
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/installers.yml
 
 permissions:
   contents: read
@@ -32,7 +37,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Canary-macos-arm64-dmg
-          path: apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg
+          path: target/release/bundle/dmg/*.dmg
           if-no-files-found: error
 
   macos-x64:
@@ -59,7 +64,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Canary-macos-x64-dmg
-          path: apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg
+          path: target/release/bundle/dmg/*.dmg
           if-no-files-found: error
 
   windows:
@@ -85,5 +90,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Canary-windows-nsis
-          path: apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
+          path: target/release/bundle/nsis/*.exe
           if-no-files-found: error

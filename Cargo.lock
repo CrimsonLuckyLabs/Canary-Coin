@@ -615,6 +615,7 @@ dependencies = [
  "canary-primitives",
  "canary-storage",
  "canary-wallet",
+ "getrandom 0.2.17",
  "hex",
  "serde_json",
  "tokio",

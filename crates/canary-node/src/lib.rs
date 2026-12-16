@@ -14,7 +14,6 @@ use canary_primitives::Hash;
 use canary_storage::Store;
 use canary_wallet::{script_from_address, Wallet};
 use std::collections::HashSet;
-use std::io::Read;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -684,21 +683,20 @@ fn note_mine(shared: &Shared, tries: u64, tickets: u64, elapsed_ms: u64, found: 
 
 fn random_cookie() -> Result<String, String> {
     let mut bytes = [0u8; 32];
-    let mut file = std::fs::File::open("/dev/urandom").map_err(|e| e.to_string())?;
-    file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+    getrandom::getrandom(&mut bytes).map_err(|e| e.to_string())?;
     Ok(hex::encode(bytes))
 }
 
 fn write_cookie(path: &Path, cookie: &str) -> Result<(), String> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| e.to_string())?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|e| e.to_string())?;
     writeln!(file, "__cookie__:{cookie}").map_err(|e| e.to_string())
 }
 
