@@ -1,7 +1,8 @@
 //! Desktop shell. Starts a mainnet node on 127.0.0.1:18621 and leaves it running.
 //! The wallet listens for peers and remembers public addresses that worked.
-//! It does not publish a private network address. A new install's `seeds.txt`
-//! includes the public seed hostname. Devnet and testnet stay on the CLI.
+//! It does not publish a private network address. `seeds.txt` includes the
+//! public seed hostname. An existing file keeps its other lines and gains
+//! that seed when it is missing. Devnet and testnet stay on the CLI.
 //! Wallet RPC stays on this computer.
 
 // A release Windows binary is a GUI program, so Explorer does not open a
@@ -9,17 +10,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use canary_consensus::NetworkParams;
-use canary_node::{read_seed_file, Node, NodeConfig, PUBLIC_SEED};
+use canary_node::{ensure_public_seed, read_seed_file, Node, NodeConfig};
 use std::sync::Mutex;
 use tauri::{Manager, State};
-
-fn seed_template() -> String {
-    format!(
-        "# One peer per line: host:port or a multiaddr.\n\
-         # The public seed uses its proxy port, not 18620.\n\
-         {PUBLIC_SEED}\n"
-    )
-}
 
 struct AppNode(Mutex<Option<Node>>);
 
@@ -27,9 +20,7 @@ fn start_mainnet(app: &tauri::AppHandle) -> Result<Node, String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let seed_path = dir.join("seeds.txt");
-    if !seed_path.exists() {
-        std::fs::write(&seed_path, seed_template()).map_err(|e| e.to_string())?;
-    }
+    ensure_public_seed(&seed_path)?;
     let seeds = read_seed_file(&seed_path)?;
     Node::start(NodeConfig {
         datadir: dir,

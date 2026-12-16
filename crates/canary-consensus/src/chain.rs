@@ -152,6 +152,16 @@ impl Chain {
         self.blocks.get(hash)
     }
 
+    /// Valid blocks that are not on the active chain. They stay available for
+    /// a later reorg and for serving to peers after a restart.
+    pub fn resting_blocks(&self) -> Vec<Block> {
+        self.blocks
+            .iter()
+            .filter(|(hash, _)| !self.height_of.contains_key(*hash))
+            .map(|(_, block)| block.clone())
+            .collect()
+    }
+
     pub fn height_of_hash(&self, hash: &Hash) -> Option<u64> {
         self.height_of.get(hash).copied()
     }

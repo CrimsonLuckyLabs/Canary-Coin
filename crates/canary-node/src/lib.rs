@@ -192,6 +192,8 @@ impl Node {
             public_addr.clone(),
         ) {
             Ok(net) => net,
+            // The network port is busy. Listen on an OS-chosen port so this
+            // process can still dial out. That port is not advertised.
             Err(err) if config.listen_public => spawn(
                 hooks(shared.clone()),
                 shared.peers.clone(),
@@ -539,7 +541,10 @@ impl Shared {
         let raw = block.encode();
         let mut chain = self.chain.lock().unwrap();
         let apply = chain.consider(block, now).map_err(|e| e.to_string())?;
-        if matches!(apply.result, ApplyResult::Extended | ApplyResult::Reorg) {
+        if matches!(
+            apply.result,
+            ApplyResult::Extended | ApplyResult::Reorg | ApplyResult::Side
+        ) {
             let mut saved = self.store.write_canon(&chain);
             if saved.is_err() {
                 saved = self.store.write_canon(&chain);
@@ -555,6 +560,8 @@ impl Shared {
             let _ = self
                 .store
                 .prune_witnesses(&chain, chain.params().prune_witness_depth);
+        }
+        if matches!(apply.result, ApplyResult::Extended | ApplyResult::Reorg) {
             let included = chain
                 .block(&hash)
                 .map(|b| b.txs.clone())
@@ -565,6 +572,11 @@ impl Shared {
                 let _ = mem.insert(&chain, tx);
             }
             drop(mem);
+        }
+        if matches!(
+            apply.result,
+            ApplyResult::Extended | ApplyResult::Reorg | ApplyResult::Side
+        ) {
             drop(chain);
             self.announce(Cmd::AnnounceBlock(raw));
         }
@@ -945,9 +957,50 @@ pub fn append_seed_line(path: &Path, seed: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-/// The public seed written into a new desktop install. The hostname is kept
+/// The public seed written into a desktop install. The hostname is kept
 /// so a change of the proxy address does not leave a stale IP behind.
 pub const PUBLIC_SEED: &str = "iriguchi.proxy.rlwy.net:29867";
+
+/// Make sure `path` contains the public seed. A missing file is created.
+/// An existing file keeps every line and gains the seed when it is absent.
+pub fn ensure_public_seed(path: &Path) -> Result<bool, String> {
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let body = format!(
+            "# One peer per line: host:port or a multiaddr.\n\
+             # The public seed uses its proxy port, not 18620.\n\
+             {PUBLIC_SEED}\n"
+        );
+        std::fs::write(path, body).map_err(|e| e.to_string())?;
+        return Ok(true);
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    if text_has_public_seed(&text) {
+        return Ok(false);
+    }
+    append_seed_line(path, PUBLIC_SEED)
+}
+
+fn text_has_public_seed(text: &str) -> bool {
+    read_seed_lines(text)
+        .iter()
+        .any(|line| line_is_public_seed(line))
+}
+
+fn line_is_public_seed(line: &str) -> bool {
+    let line = line.trim();
+    if line.eq_ignore_ascii_case(PUBLIC_SEED) {
+        return true;
+    }
+    let lower = line.to_ascii_lowercase();
+    lower
+        .strip_prefix("/dns4/")
+        .or_else(|| lower.strip_prefix("/dns6/"))
+        .or_else(|| lower.strip_prefix("/dns/"))
+        .is_some_and(|rest| rest.starts_with("iriguchi.proxy.rlwy.net/tcp/29867"))
+}
 
 /// `seed` is a multiaddr, `host:port`, or a DNS name. A hostname stays a
 /// hostname. An IP is written as a numeric multiaddr. DNS uses the network
@@ -1415,6 +1468,55 @@ mod tests {
             super::plan_header_chain(&chain, &[child.encode_header()]),
             HeaderPlan::Earlier
         );
+    }
+
+    #[test]
+    fn an_existing_seed_file_gains_the_public_seed() {
+        let path = std::env::temp_dir().join(format!(
+            "canary-seeds-existing-{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, "# mine\nexample.com:18620\n").unwrap();
+        assert!(super::ensure_public_seed(&path).unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# mine"));
+        assert!(text.contains("example.com:18620"));
+        assert!(text.contains(super::PUBLIC_SEED));
+        assert!(!super::ensure_public_seed(&path).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        let multi = std::env::temp_dir().join(format!(
+            "canary-seeds-multi-{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&multi);
+        std::fs::write(
+            &multi,
+            "/dns4/iriguchi.proxy.rlwy.net/tcp/29867/p2p/12D3KooW\nfriend.example:9\n",
+        )
+        .unwrap();
+        assert!(!super::ensure_public_seed(&multi).unwrap());
+        let kept = std::fs::read_to_string(&multi).unwrap();
+        assert!(kept.contains("friend.example:9"));
+        assert!(!kept.lines().any(|line| line == super::PUBLIC_SEED));
+
+        let fresh = std::env::temp_dir().join(format!(
+            "canary-seeds-fresh-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&fresh);
+        assert!(super::ensure_public_seed(&fresh).unwrap());
+        assert!(std::fs::read_to_string(&fresh)
+            .unwrap()
+            .contains(super::PUBLIC_SEED));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&multi);
+        let _ = std::fs::remove_file(&fresh);
     }
 
     #[test]

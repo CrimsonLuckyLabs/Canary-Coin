@@ -30,6 +30,8 @@ use tokio::sync::mpsc;
 const MAX_PEERS: usize = 16;
 const MAX_PER_SEC: u32 = 40;
 const BAN_AT: i32 = -100;
+/// Peers that must report the same external address before it is advertised.
+const EXTERNAL_VOTES: usize = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum Req {
@@ -327,6 +329,8 @@ async fn run(
     let mut hints: Vec<DialHint> = Vec::new();
     let mut links: HashMap<PeerId, Link> = HashMap::new();
     let mut learned_external: Option<String> = None;
+    let mut external_reports: HashMap<String, HashSet<PeerId>> = HashMap::new();
+    let mut stable_listen = false;
     let mut header_wait: HashMap<PeerId, HeaderAsk> = HashMap::new();
     let mut block_cursor: HashMap<PeerId, BlockAsk> = HashMap::new();
     let mut next_peers = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -338,6 +342,7 @@ async fn run(
                         let mut full = address;
                         full.push(Protocol::P2p(*swarm.local_peer_id()));
                         self_listen = Some(full.to_string());
+                        stable_listen = advertised_listen(listen_on, self_listen.as_deref().unwrap_or(""));
                         if !announced {
                             let _ = ready.send(Ok(full.to_string()));
                             announced = true;
@@ -405,6 +410,7 @@ async fn run(
                                             discovered,
                                             public_addr.as_deref(),
                                             learned_external.as_deref(),
+                                            stable_listen,
                                         )
                                         .into_iter()
                                         .next()
@@ -426,7 +432,10 @@ async fn run(
                                     &mut known,
                                     &mut candidates,
                                     &links,
+                                    &mut hints,
                                     &mut learned_external,
+                                    &mut external_reports,
+                                    stable_listen,
                                     self_listen.as_deref(),
                                     peer,
                                     response,
@@ -443,7 +452,7 @@ async fn run(
                         }
                         if message.topic == peers_topic.hash() {
                             let addrs = parse_peer_announcement(&message.data);
-                            hear_addrs(&mut swarm, &mut known, &mut candidates, addrs);
+                            hear_addrs(&mut swarm, &known, &mut candidates, &mut hints, addrs);
                         } else {
                             on_gossip(&hooks, &mut swarm, &message.data);
                         }
@@ -496,6 +505,7 @@ async fn run(
                     public_addr.as_deref(),
                     learned_external.as_deref(),
                     &known,
+                    stable_listen,
                 );
                 redial(&mut swarm, &known, &candidates, &hints);
             }
@@ -627,10 +637,43 @@ fn seen_for_peer(link: &Link) -> String {
     link.remote.clone()
 }
 
-/// The address peers can try to dial us at, from an address one peer observed.
-/// An outgoing connection's port is the ephemeral source port, so the listen
-/// port is kept. An incoming connection reached a real listen port, so both
-/// the address and the port are kept. Private addresses are not advertised.
+/// True when `bound` is the port `requested` asked for. A request for port 0
+/// binds an OS-chosen port, and that port must not be published.
+fn advertised_listen(requested: &str, bound: &str) -> bool {
+    match (tcp_port(requested), tcp_port(bound)) {
+        (Some(asked), Some(got)) if asked != 0 && asked == got => true,
+        _ => false,
+    }
+}
+
+/// Record one peer's observation. The learned address changes only when at
+/// least two distinct peers currently agree on it.
+fn note_seen(
+    reports: &mut HashMap<String, HashSet<PeerId>>,
+    learned: &mut Option<String>,
+    peer: PeerId,
+    addr: &str,
+) {
+    reports.retain(|have, voters| {
+        if have == addr {
+            true
+        } else {
+            voters.remove(&peer);
+            !voters.is_empty()
+        }
+    });
+    let voters = reports.entry(addr.to_string()).or_default();
+    voters.insert(peer);
+    if voters.len() >= EXTERNAL_VOTES {
+        *learned = Some(addr.to_string());
+    }
+}
+
+/// The address one peer observed. An outgoing connection's port is the
+/// ephemeral source port, so the listen port is kept. An incoming connection
+/// reached a real listen port, so both the address and the port are kept.
+/// Private addresses are not returned. One observation is not enough to
+/// advertise; `note_seen` waits for a second peer to report the same address.
 pub fn external_from_observation(
     seen: &str,
     outgoing: bool,
@@ -713,11 +756,51 @@ fn prove_addr(
     candidates: &mut Vec<String>,
     addr: &str,
 ) {
-    let Some(addr) = shareable_peer(addr) else {
+    let Some(addr) = stage_proven(known, candidates, addr, swarm.local_peer_id()) else {
         return;
     };
-    if peer_in_addr(&addr) == Some(*swarm.local_peer_id()) {
-        return;
+    (hooks.on_addrs)(&[addr]);
+}
+
+/// A listen address a peer claims for itself. It stays a candidate until an
+/// outbound connection to that address succeeds.
+fn unproven_claim(addr: &str, speaker: &PeerId) -> Option<String> {
+    let addr = shareable_peer(addr)?;
+    if peer_in_addr(&addr) == Some(*speaker) {
+        Some(addr)
+    } else {
+        None
+    }
+}
+
+/// Keep `addr` as a candidate. Returns whether it was newly stored.
+fn stage_candidate(known: &[String], candidates: &mut Vec<String>, addr: &str) -> bool {
+    let Some(addr) = shareable_peer(addr) else {
+        return false;
+    };
+    if known.iter().any(|have| have == &addr) || candidates.iter().any(|have| have == &addr) {
+        return false;
+    }
+    candidates.push(addr);
+    if candidates.len() > 64 {
+        let drop_n = candidates.len() - 64;
+        candidates.drain(0..drop_n);
+    }
+    true
+}
+
+/// Move `addr` into the proven set after an outbound connection succeeded.
+/// Returns the address when it is newly proven, which is the only time it is
+/// written to `peers.txt`.
+fn stage_proven(
+    known: &mut Vec<String>,
+    candidates: &mut Vec<String>,
+    addr: &str,
+    local: &PeerId,
+) -> Option<String> {
+    let addr = shareable_peer(addr)?;
+    if peer_in_addr(&addr) == Some(*local) {
+        return None;
     }
     if let Some(id) = peer_in_addr(&addr) {
         candidates.retain(|have| peer_in_addr(have) != Some(id));
@@ -725,20 +808,21 @@ fn prove_addr(
         candidates.retain(|have| have != &addr);
     }
     if known.iter().any(|have| have == &addr) {
-        return;
+        return None;
     }
     known.push(addr.clone());
     if known.len() > 64 {
         let drop_n = known.len() - 64;
         known.drain(0..drop_n);
     }
-    (hooks.on_addrs)(&[addr]);
+    Some(addr)
 }
 
 fn hear_addrs(
     swarm: &mut libp2p::Swarm<NetBehaviour>,
     known: &[String],
     candidates: &mut Vec<String>,
+    hints: &mut Vec<DialHint>,
     addrs: Vec<String>,
 ) {
     let local = *swarm.local_peer_id();
@@ -750,18 +834,13 @@ fn hear_addrs(
         if peer_in_addr(&addr) == Some(local) {
             continue;
         }
-        if known.iter().any(|have| have == &addr) || candidates.iter().any(|have| have == &addr) {
-            continue;
+        if stage_candidate(known, candidates, &addr) {
+            fresh.push(addr);
         }
-        candidates.push(addr.clone());
-        fresh.push(addr);
-    }
-    if candidates.len() > 64 {
-        let drop_n = candidates.len() - 64;
-        candidates.drain(0..drop_n);
     }
     let room = MAX_PEERS.saturating_sub(swarm.connected_peers().count());
     for addr in fresh.into_iter().take(room.min(2)) {
+        note_dial(hints, &addr);
         dial_text(swarm, &addr);
     }
 }
@@ -773,6 +852,7 @@ fn publish_peers(
     public_addr: Option<&str>,
     learned: Option<&str>,
     known: &[String],
+    stable: bool,
 ) {
     let mut addrs = Vec::new();
     if let Some(listen) = listen {
@@ -781,6 +861,7 @@ fn publish_peers(
             discovered_ip(),
             public_addr,
             learned,
+            stable,
         ));
     }
     for addr in known.iter().take(8) {
@@ -852,18 +933,24 @@ fn dial_text(swarm: &mut libp2p::Swarm<NetBehaviour>, text: &str) {
 /// An operator address is used as given. Otherwise only a public address on
 /// this machine is used, with the port this process actually bound. A private
 /// or carrier-grade address is not advertised: the UDP path to 1.1.1.1
-/// returns that address on a home LAN and inside a container.
+/// returns that address on a home LAN and inside a container. `stable` is
+/// false when the listen port was chosen by the OS because the network port
+/// was busy; that port is not advertised.
 fn advertise_self(
     listen: &str,
     discovered: Option<IpAddr>,
     public_addr: Option<&str>,
     learned: Option<&str>,
+    stable: bool,
 ) -> Vec<String> {
     let Some(peer) = peer_in_addr(listen) else {
         return Vec::new();
     };
     if let Some(set) = public_addr.map(str::trim).filter(|text| !text.is_empty()) {
         return operator_address(set, &peer).into_iter().collect();
+    }
+    if !stable {
+        return Vec::new();
     }
     if let Some(learned) = learned.and_then(shareable_peer) {
         if peer_in_addr(&learned) == Some(peer) {
@@ -1284,7 +1371,10 @@ fn handle_response(
     known: &mut Vec<String>,
     candidates: &mut Vec<String>,
     links: &HashMap<PeerId, Link>,
+    hints: &mut Vec<DialHint>,
     learned: &mut Option<String>,
+    reports: &mut HashMap<String, HashSet<PeerId>>,
+    stable: bool,
     listen: Option<&str>,
     peer: PeerId,
     response: Resp,
@@ -1303,22 +1393,22 @@ fn handle_response(
                 book.punish(peer, 100);
                 return false;
             }
-            if let (Some(seen), Some(listen), Some(link)) = (seen, listen, links.get(&peer)) {
-                if let Some(port) = tcp_port(listen) {
-                    if let Some(addr) = external_from_observation(
-                        &seen,
-                        link.outgoing,
-                        port,
-                        swarm.local_peer_id(),
-                    ) {
-                        *learned = Some(addr);
+            if stable {
+                if let (Some(seen), Some(listen), Some(link)) = (seen, listen, links.get(&peer)) {
+                    if let Some(port) = tcp_port(listen) {
+                        if let Some(addr) = external_from_observation(
+                            &seen,
+                            link.outgoing,
+                            port,
+                            swarm.local_peer_id(),
+                        ) {
+                            note_seen(reports, learned, peer, &addr);
+                        }
                     }
                 }
             }
-            if let Some(addr) = reach.as_deref().and_then(shareable_peer) {
-                if peer_in_addr(&addr) == Some(peer) {
-                    prove_addr(swarm, hooks, known, candidates, &addr);
-                }
+            if let Some(addr) = reach.as_deref().and_then(|addr| unproven_claim(addr, &peer)) {
+                hear_addrs(swarm, known, candidates, hints, vec![addr]);
             }
             book.heights.insert(peer, height);
             let different = tip != local.hash;
@@ -1473,10 +1563,10 @@ mod tests {
         let container = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 1, 2, 3));
         let carrier = std::net::IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 8));
         let public = std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8));
-        assert!(super::advertise_self(&listen, Some(lan), None, None).is_empty());
-        assert!(super::advertise_self(&listen, Some(container), None, None).is_empty());
-        assert!(super::advertise_self(&listen, Some(carrier), None, None).is_empty());
-        let announced = super::advertise_self(&listen, Some(public), None, None);
+        assert!(super::advertise_self(&listen, Some(lan), None, None, true).is_empty());
+        assert!(super::advertise_self(&listen, Some(container), None, None, true).is_empty());
+        assert!(super::advertise_self(&listen, Some(carrier), None, None, true).is_empty());
+        let announced = super::advertise_self(&listen, Some(public), None, None, true);
         assert_eq!(announced.len(), 1, "{announced:?}");
         assert!(announced[0].contains("/ip4/8.8.8.8/tcp/18620/"));
         assert!(announced[0].contains(&id.to_string()));
@@ -1486,18 +1576,20 @@ mod tests {
             Some(container),
             Some("iriguchi.proxy.rlwy.net:29867"),
             Some(&format!("/ip4/8.8.8.8/tcp/18620/p2p/{id}")),
+            true,
         );
         assert_eq!(seed.len(), 1, "{seed:?}");
         assert!(seed[0].contains("/dns4/iriguchi.proxy.rlwy.net/tcp/29867/"));
         assert!(seed[0].contains(&id.to_string()));
         assert!(!seed[0].contains("/tcp/18620"));
-        assert!(super::advertise_self(&listen, Some(public), Some("10.0.0.5:18620"), None).is_empty());
-        assert!(super::advertise_self(&listen, Some(public), Some("127.0.0.1:18620"), None).is_empty());
+        assert!(super::advertise_self(&listen, Some(public), Some("10.0.0.5:18620"), None, true).is_empty());
+        assert!(super::advertise_self(&listen, Some(public), Some("127.0.0.1:18620"), None, true).is_empty());
         assert!(super::advertise_self(
             &listen,
             Some(public),
             Some("iriguchi.proxy.rlwy.net:18621"),
             None,
+            true,
         )
         .is_empty());
         let wrong = format!("iriguchi.proxy.rlwy.net:29867");
@@ -1578,8 +1670,110 @@ mod tests {
             Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5))),
             None,
             Some(&learned),
+            true,
         );
         assert_eq!(from_peer, vec![learned]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_claimed_address_is_not_saved_until_a_dial_succeeds() {
+        let dir = std::env::temp_dir().join(format!("canary-p2p-claim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = load_or_create_keypair(&dir.join("local.key"))
+            .unwrap()
+            .public()
+            .to_peer_id();
+        let remote = load_or_create_keypair(&dir.join("remote.key"))
+            .unwrap()
+            .public()
+            .to_peer_id();
+        let claimed = format!("/ip4/8.8.8.8/tcp/18620/p2p/{remote}");
+        let mut known = Vec::new();
+        let mut candidates = Vec::new();
+        let fresh = super::unproven_claim(&claimed, &remote).unwrap();
+        assert!(super::stage_candidate(&known, &mut candidates, &fresh));
+        assert!(known.is_empty(), "{known:?}");
+        assert_eq!(candidates, vec![fresh.clone()]);
+        assert!(super::unproven_claim(&claimed, &local).is_none());
+        assert!(super::unproven_claim("/ip4/10.0.0.8/tcp/18620", &remote).is_none());
+        let proven = super::stage_proven(&mut known, &mut candidates, &fresh, &local).unwrap();
+        assert_eq!(known, vec![proven]);
+        assert!(candidates.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_learned_address_needs_two_peers() {
+        let dir = std::env::temp_dir().join(format!("canary-p2p-votes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = load_or_create_keypair(&dir.join("a.key"))
+            .unwrap()
+            .public()
+            .to_peer_id();
+        let second = load_or_create_keypair(&dir.join("b.key"))
+            .unwrap()
+            .public()
+            .to_peer_id();
+        let local = load_or_create_keypair(&dir.join("local.key"))
+            .unwrap()
+            .public()
+            .to_peer_id();
+        let seen = super::external_from_observation("/ip4/8.8.8.8/tcp/40000", true, 18620, &local)
+            .unwrap();
+        let other = super::external_from_observation("/ip4/1.1.1.1/tcp/40000", true, 18620, &local)
+            .unwrap();
+        let mut reports = std::collections::HashMap::new();
+        let mut learned = None;
+        super::note_seen(&mut reports, &mut learned, first, &seen);
+        assert!(learned.is_none());
+        super::note_seen(&mut reports, &mut learned, first, &seen);
+        assert!(learned.is_none());
+        super::note_seen(&mut reports, &mut learned, second, &other);
+        assert!(learned.is_none());
+        super::note_seen(&mut reports, &mut learned, second, &seen);
+        assert_eq!(learned.as_deref(), Some(seen.as_str()));
+        let third = load_or_create_keypair(&dir.join("c.key"))
+            .unwrap()
+            .public()
+            .to_peer_id();
+        super::note_seen(&mut reports, &mut learned, third, &other);
+        assert_eq!(learned.as_deref(), Some(seen.as_str()));
+        super::note_seen(&mut reports, &mut learned, first, &other);
+        assert_eq!(learned.as_deref(), Some(other.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fallback_listen_port_is_not_advertised() {
+        let dir = std::env::temp_dir().join(format!("canary-p2p-port-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = load_or_create_keypair(&dir.join("p2p.key"))
+            .unwrap()
+            .public()
+            .to_peer_id();
+        let bound = format!("/ip4/0.0.0.0/tcp/54321/p2p/{id}");
+        assert!(!super::advertised_listen("/ip4/0.0.0.0/tcp/0", &bound));
+        assert!(super::advertised_listen(
+            "/ip4/0.0.0.0/tcp/18620",
+            &format!("/ip4/0.0.0.0/tcp/18620/p2p/{id}")
+        ));
+        let public = std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8));
+        let learned = format!("/ip4/8.8.8.8/tcp/54321/p2p/{id}");
+        assert!(super::advertise_self(&bound, Some(public), None, Some(&learned), false).is_empty());
+        let operator = super::advertise_self(
+            &bound,
+            Some(public),
+            Some("iriguchi.proxy.rlwy.net:29867"),
+            Some(&learned),
+            false,
+        );
+        assert_eq!(operator.len(), 1, "{operator:?}");
+        assert!(operator[0].contains("/tcp/29867/"));
+        assert!(!operator[0].contains("54321"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

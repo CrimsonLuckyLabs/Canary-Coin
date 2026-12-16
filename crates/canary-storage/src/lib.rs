@@ -1,4 +1,6 @@
-//! Block storage. On startup the node replays the canonical chain.
+//! Block storage. On startup the node replays the canonical chain, then any
+//! valid block that was not on that chain. Those side blocks stay on disk, so
+//! a restart can still switch to them without asking another node.
 //!
 //! Witnesses are kept. Deleting them would make the witness commitment fail
 //! on the next load, so the node would refuse its own history. A rewritten
@@ -82,6 +84,7 @@ impl Store {
         let heights = read.open_table(HEIGHTS)?;
         let blocks = read.open_table(BLOCKS)?;
         let mut height = 1u64;
+        let mut stopped = None;
         loop {
             let Some(hash_guard) = heights.get(height)? else {
                 break;
@@ -96,25 +99,30 @@ impl Store {
             let block = match Block::decode(&raw) {
                 Ok(block) => block,
                 Err(_) => {
-                    return Ok(LoadedChain {
-                        chain,
-                        stopped: Some(format!("height {height}: bad block")),
-                    });
+                    stopped = Some(format!("height {height}: bad block"));
+                    break;
                 }
             };
             let now = block.header.time;
             if let Err(err) = chain.consider_stored(block, now) {
-                return Ok(LoadedChain {
-                    chain,
-                    stopped: Some(format!("height {height}: {err}")),
-                });
+                stopped = Some(format!("height {height}: {err}"));
+                break;
             }
             height += 1;
         }
-        Ok(LoadedChain {
-            chain,
-            stopped: None,
-        })
+        let extra = {
+            let mut pending = Vec::new();
+            for item in blocks.iter()? {
+                let (_hash, raw) = item?;
+                pending.push(raw.value().to_vec());
+            }
+            pending
+        };
+        drop(heights);
+        drop(blocks);
+        drop(read);
+        restore_resting(&mut chain, extra);
+        Ok(LoadedChain { chain, stopped })
     }
 
     pub fn write_canon(&self, chain: &Chain) -> Result<(), StoreError> {
@@ -129,6 +137,11 @@ impl Store {
                 let raw = block.encode();
                 blocks.insert(hash.0.as_slice(), raw.as_slice())?;
                 heights.insert(height as u64, hash.0.as_slice())?;
+            }
+            for block in chain.resting_blocks() {
+                let hash = block.hash();
+                let raw = block.encode();
+                blocks.insert(hash.0.as_slice(), raw.as_slice())?;
             }
             let tip = chain.height();
             let stale: Vec<u64> = heights
@@ -147,6 +160,43 @@ impl Store {
     /// commitment when the chain is loaded, so this returns without writing.
     pub fn prune_witnesses(&self, _chain: &Chain, _depth: u64) -> Result<(), StoreError> {
         Ok(())
+    }
+}
+
+/// Put valid off-chain blocks back. A block whose parent is missing waits
+/// until that parent has been restored. A block that fails validation is
+/// left out of the active set; its bytes stay in the database.
+fn restore_resting(chain: &mut Chain, bodies: Vec<Vec<u8>>) {
+    let mut pending = Vec::new();
+    for raw in bodies {
+        let Ok(block) = Block::decode(&raw) else {
+            continue;
+        };
+        if chain.block(&block.hash()).is_some() {
+            continue;
+        }
+        pending.push(block);
+    }
+    for _ in 0..=pending.len() {
+        if pending.is_empty() {
+            break;
+        }
+        let mut later = Vec::new();
+        let mut moved = false;
+        for block in pending {
+            if chain.block(&block.header.prev).is_none() {
+                later.push(block);
+                continue;
+            }
+            let now = block.header.time;
+            if chain.consider_stored(block, now).is_ok() {
+                moved = true;
+            }
+        }
+        pending = later;
+        if !moved {
+            break;
+        }
     }
 }
 
@@ -517,6 +567,58 @@ mod tests {
         assert!(switched, "rival never beat {old_tip}");
         assert_ne!(chain.tip(), old_tip);
         assert_eq!(chain.height(), 4);
-        reload(&params, &chain, "reorg");
+        let loaded = reload(&params, &chain, "reorg");
+        assert!(
+            loaded.block(&old_tip).is_some(),
+            "the replaced tip was not stored"
+        );
+    }
+
+    #[test]
+    fn a_side_branch_is_still_there_after_restart() {
+        let params = NetworkParams::devnet();
+        let payout = Script::PayToKey {
+            scheme: SchemeId::Falcon512,
+            pk_hash: canary_primitives::Hash::zero(),
+            backup_hash: canary_primitives::Hash::zero(),
+        };
+        let mut main = Chain::open(params.clone());
+        for extra in 1..3 {
+            let time = main.tip_time() + params.target_spacing_ms;
+            let block = main.mine(payout.clone(), extra, time, vec![], 64).unwrap();
+            connect(&mut main, block);
+        }
+        let mut other = Chain::open(params.clone());
+        let mut rival = Vec::new();
+        for extra in 4..7 {
+            let time = other.tip_time() + params.target_spacing_ms;
+            let block = other.mine(payout.clone(), extra, time, vec![], 64).unwrap();
+            connect(&mut other, block.clone());
+            rival.push(block);
+        }
+        let first = rival[0].clone();
+        let side = first.hash();
+        let apply = main
+            .consider(first.clone(), first.header.time)
+            .unwrap();
+        assert_eq!(apply.result, canary_consensus::ApplyResult::Side);
+        let loaded = reload(&params, &main, "side");
+        assert!(
+            loaded.block(&side).is_some(),
+            "side block missing after restart"
+        );
+        assert_eq!(loaded.tip(), main.tip());
+        let mut chain = loaded;
+        let mut won = false;
+        for block in rival.into_iter().skip(1) {
+            let now = block.header.time;
+            let apply = chain.consider(block, now).unwrap();
+            if apply.result == canary_consensus::ApplyResult::Reorg {
+                won = true;
+            }
+        }
+        assert!(won, "stored side branch never became the tip");
+        assert_eq!(chain.tip(), other.tip());
+        assert_eq!(chain.height(), 3);
     }
 }
