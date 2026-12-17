@@ -14,8 +14,11 @@ mod types;
 pub use chain::{Apply, ApplyResult, Chain, UtxoEntry};
 pub use error::Error;
 pub use explorer::{
-    coinbase_is_mature, lottery_odds, script_address, AddressBalance, AddressFollow, AddressMove,
-    AddressView, BlockRow, DifficultyPoint, ExplorerView, HoneypotRow, RankedAddress, Supply,
+    activity_of, coinbase_is_mature, estimate_hashrate, expected_hashes, lottery_odds,
+    script_address, take_page, ActivityScan, AddressBalance, AddressFollow, AddressMove,
+    AddressPage, AddressView, BlockRow, DifficultyPoint, ExplorerView, HashrateEstimate,
+    HashrateSample, HoneypotRow, RankedAddress, Supply, ACTIVITY_PAGE, ACTIVITY_PAGE_MAX_OFFSET,
+    HASHRATE_WINDOW_BLOCKS,
 };
 pub use rules::{
     asert_target, block_work, canary_status, coinbase_extra_ok, deterministic_interval_ms,

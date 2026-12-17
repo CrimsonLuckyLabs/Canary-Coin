@@ -182,6 +182,40 @@ impl Mempool {
         out
     }
 
+    /// Newest-first references for the explorer. This does not clone witnesses.
+    /// Topological order is reversed so a child appears before its mempool parent,
+    /// then any transaction that cannot be ordered.
+    pub fn explorer_refs<'a>(&'a self, chain: &Chain) -> Vec<&'a Tx> {
+        let mut left: Vec<&Tx> = self.txs.values().collect();
+        left.sort_by(|a, b| a.txid().cmp(&b.txid()));
+        let mut ordered = Vec::with_capacity(left.len());
+        let mut ready = HashSet::new();
+        while !left.is_empty() {
+            let mut progress = false;
+            let mut still = Vec::new();
+            for tx in left {
+                let ok = tx.inputs.iter().all(|input| {
+                    chain.utxo(&input.prev).is_some() || ready.contains(&input.prev.txid)
+                });
+                if ok {
+                    ready.insert(tx.txid());
+                    ordered.push(tx);
+                    progress = true;
+                } else {
+                    still.push(tx);
+                }
+            }
+            if !progress {
+                still.sort_by(|a, b| a.txid().cmp(&b.txid()));
+                ordered.extend(still);
+                break;
+            }
+            left = still;
+        }
+        ordered.reverse();
+        ordered
+    }
+
     fn output(&self, chain: &Chain, op: &OutPoint) -> Result<UtxoEntry, MempoolError> {
         if let Some(entry) = chain.utxo(op) {
             return Ok(entry.clone());

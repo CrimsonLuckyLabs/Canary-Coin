@@ -1416,6 +1416,8 @@ mod tests {
         assert!(body.contains("2e3eda3849a528b9496cb3d9c258523dade38bbb1ee1a3e741e959c85d3bb1db"));
         assert!(body.contains("\"status\":\"green\""));
         assert!(body.contains("\"one_in\":\"2791\""));
+        assert!(body.contains("\"display\":\"—\""), "{body}");
+        assert!(body.contains("Not enough blocks yet"), "{body}");
         assert!(!body.to_lowercase().contains("cookie"));
         assert!(!body.contains("wallet"));
         let denied = http_get(&bound, "POST", "/api/explorer");
@@ -1423,6 +1425,12 @@ mod tests {
         let pool = http_get(&bound, "GET", "/api/mempool");
         assert!(pool.contains("\"count\":0"), "{pool}");
         assert!(pool.contains("\"txs\":[]"), "{pool}");
+        assert!(pool.contains("\"limit\":20"), "{pool}");
+        assert!(pool.contains("\"offset\":0"), "{pool}");
+        assert!(pool.contains("\"has_more\":false"), "{pool}");
+        let far = http_get(&bound, "GET", "/api/mempool?offset=401");
+        assert!(far.contains("\"txs\":[]"), "{far}");
+        assert!(far.contains("\"has_more\":false"), "{far}");
         assert!(!pool.to_lowercase().contains("cookie"));
         let denied_pool = http_get(&bound, "POST", "/api/mempool");
         assert!(denied_pool.contains("read requests"), "{denied_pool}");
@@ -1574,10 +1582,8 @@ mod tests {
 
     #[test]
     fn an_existing_seed_file_gains_the_public_seed() {
-        let path = std::env::temp_dir().join(format!(
-            "canary-seeds-existing-{}.txt",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("canary-seeds-existing-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&path);
         std::fs::write(&path, "# mine\nexample.com:18620\n").unwrap();
         assert!(super::ensure_public_seed(&path).unwrap());
@@ -1588,10 +1594,8 @@ mod tests {
         assert!(!super::ensure_public_seed(&path).unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
 
-        let multi = std::env::temp_dir().join(format!(
-            "canary-seeds-multi-{}.txt",
-            std::process::id()
-        ));
+        let multi =
+            std::env::temp_dir().join(format!("canary-seeds-multi-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&multi);
         std::fs::write(
             &multi,
@@ -1658,7 +1662,9 @@ mod tests {
         let public = format!("/ip4/1.1.1.1/tcp/18620/p2p/{id}");
         std::fs::write(
             &path,
-            format!("# old\n/ip4/10.0.0.8/tcp/18620/p2p/{id}\n/ip4/192.168.0.4/tcp/18620/p2p/{id}\n"),
+            format!(
+                "# old\n/ip4/10.0.0.8/tcp/18620/p2p/{id}\n/ip4/192.168.0.4/tcp/18620/p2p/{id}\n"
+            ),
         )
         .unwrap();
         super::merge_peer_file(
