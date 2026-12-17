@@ -164,6 +164,16 @@ fn address_activity_lists_a_mined_coinbase_and_a_send() {
     assert_eq!(got.feathers, sent);
     assert_eq!(got.counterparty.as_deref(), Some(alice_addr.as_str()));
     assert!(bob_now.moves.iter().any(|row| row.kind == "mined"));
+
+    // The paged walk is newest-first and must agree with the full forward scan.
+    let alice_page = chain.address_history(&alice_addr, 0, 20).unwrap();
+    assert_eq!(alice_page.moves, alice_now.moves);
+    assert!(!alice_page.has_more);
+    let alice_older = chain.address_history(&alice_addr, 1, 20).unwrap();
+    assert_eq!(alice_older.moves.len(), 1);
+    assert_eq!(alice_older.moves[0].kind, "mined");
+    let bob_page = chain.address_history(&bob_addr, 0, 20).unwrap();
+    assert_eq!(bob_page.moves, bob_now.moves);
 }
 
 fn party(chain: &Chain, script: &Script) -> String {

@@ -14,9 +14,30 @@ use canary_crypto::{address_for, address_hrp, decode_address, pk_hash, AddressKi
 use canary_primitives::{Hash, SchemeId};
 use num_bigint::BigUint;
 use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Confirmed movements returned for one address. Older rows are dropped.
+/// Mined blocks in the hashrate window. The parent of the oldest is the
+/// timestamp anchor and is not counted as work.
+pub const HASHRATE_WINDOW_BLOCKS: u64 = 20;
+
+/// A tip older than this many target spacings is idle. The estimate still
+/// includes that gap, so the displayed rate falls instead of holding the
+/// last burst.
+const STALE_SPACINGS: u64 = 6;
+
+/// Spans shorter than this are not a rate. A 1 ms glitch must not become EH/s.
+const MIN_SPAN_MS: u64 = 1_000;
+
+/// Confirmed movements kept by [`AddressFollow::newest`]. The website does not
+/// use this scan; it pages through [`Chain::open_activity`].
 const ACTIVITY_LIMIT: usize = 40;
+
+/// Movements one explorer request will return. The next page is another request.
+pub const ACTIVITY_PAGE: usize = 20;
+
+/// Highest `offset` the explorer will walk. A larger offset returns an empty
+/// page without scanning the chain.
+pub const ACTIVITY_PAGE_MAX_OFFSET: usize = 400;
 
 /// A coinbase output can be spent in a block at `next_height` once this many
 /// blocks have been built on top of it. `next_height` is the height of the
@@ -25,16 +46,222 @@ pub fn coinbase_is_mature(entry_height: u64, next_height: u64, maturity: u64) ->
     next_height.saturating_sub(entry_height) >= maturity
 }
 
-/// Tickets per block implied by a lottery target. This is the inverse of
-/// `target_one_in`: `2^256 / target`.
-pub fn lottery_odds(target: &Hash) -> String {
+/// Expected lottery tickets to find a block at `target`. This is the inverse
+/// of `target_one_in`: `2^256 / target`. A zero target is not a usable figure.
+pub fn expected_hashes(target: &Hash) -> BigUint {
     let denom = BigUint::from_bytes_be(&target.0);
     if denom == BigUint::from(0u32) {
-        return "0".into();
+        return BigUint::from(0u32);
     }
     let numer = BigUint::from(1u8) << 256;
-    let odds: BigUint = numer / denom;
-    odds.to_str_radix(10)
+    numer / denom
+}
+
+/// Tickets per block implied by a lottery target. Decimal form of
+/// [`expected_hashes`].
+pub fn lottery_odds(target: &Hash) -> String {
+    expected_hashes(target).to_str_radix(10)
+}
+
+/// One header in height order. The first sample is the anchor: its timestamp
+/// starts the window and its expected work is ignored. Later samples are
+/// mined blocks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HashrateSample {
+    pub height: u64,
+    pub time_ms: u64,
+    pub expected_hashes: BigUint,
+}
+
+/// Network ticket rate estimated from recent proof-of-work.
+///
+/// `hashes_per_second` is an integer decimal string. `display` is that rate
+/// in H/s, kH/s, MH/s, and so on, or an em dash when the chain cannot support
+/// an estimate. The unit is a lottery ticket: one short lattice vector tried
+/// against the block-hash target. That is the figure `one_in` counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HashrateEstimate {
+    pub hashes_per_second: Option<String>,
+    pub display: String,
+    pub window_blocks: u32,
+    pub window_ms: u64,
+    pub idle_ms: u64,
+    pub stale: bool,
+    pub basis: String,
+}
+
+impl HashrateEstimate {
+    fn unknown() -> Self {
+        Self {
+            hashes_per_second: None,
+            display: "—".to_string(),
+            window_blocks: 0,
+            window_ms: 0,
+            idle_ms: 0,
+            stale: false,
+            basis: "Not enough blocks yet".to_string(),
+        }
+    }
+}
+
+/// Estimated network hashrate.
+///
+/// `samples` is in any order; it is sorted by height. The oldest sample is
+/// only a timestamp anchor (genesis, when that is all that precedes the
+/// window). Each later block contributes its expected tickets, `2^256 /
+/// lottery_target`, when its timestamp is strictly later than the previous
+/// block that was kept. A zero or negative delta is skipped, so it is never
+/// used as a divisor.
+///
+/// ```text
+/// hashes_per_second = sum(expected tickets) * 1000 / span_ms
+/// span_ms           = max(now_ms, last counted block time) - anchor time
+/// ```
+///
+/// Extending the span through `now_ms` counts a gap after the tip. A chain
+/// that has stopped mining therefore shows a lower rate, and `stale` is set
+/// once that gap exceeds six target spacings. Height 0 (anchor only) and a
+/// span under one second return no estimate.
+pub fn estimate_hashrate(
+    samples: &[HashrateSample],
+    now_ms: u64,
+    spacing_ms: u64,
+) -> HashrateEstimate {
+    let mut samples = samples.to_vec();
+    samples.sort_by_key(|sample| sample.height);
+    if samples.len() < 2 {
+        return HashrateEstimate::unknown();
+    }
+    let mut cursor = 0usize;
+    let mut work = BigUint::from(0u32);
+    let mut counted = 0u32;
+    let mut start: Option<u64> = None;
+    let mut last_good: Option<u64> = None;
+    for i in 1..samples.len() {
+        let dt = samples[i].time_ms as i128 - samples[cursor].time_ms as i128;
+        if dt <= 0 {
+            continue;
+        }
+        if samples[i].expected_hashes == BigUint::from(0u32) {
+            cursor = i;
+            continue;
+        }
+        if start.is_none() {
+            start = Some(samples[cursor].time_ms);
+        }
+        work += &samples[i].expected_hashes;
+        counted = counted.saturating_add(1);
+        last_good = Some(samples[i].time_ms);
+        cursor = i;
+    }
+    let (Some(anchor), Some(last_block)) = (start, last_good) else {
+        return HashrateEstimate::unknown();
+    };
+    let tip_time = samples
+        .last()
+        .map(|sample| sample.time_ms)
+        .unwrap_or(last_block);
+    let idle_ms = now_ms.saturating_sub(tip_time);
+    let end = now_ms.max(last_block);
+    let span = end.saturating_sub(anchor);
+    if span < MIN_SPAN_MS || work == BigUint::from(0u32) {
+        return HashrateEstimate::unknown();
+    }
+    let hps = work * BigUint::from(1000u64) / BigUint::from(span);
+    let stale = spacing_ms > 0 && idle_ms > spacing_ms.saturating_mul(STALE_SPACINGS);
+    HashrateEstimate {
+        display: format_hashrate(&hps),
+        hashes_per_second: Some(hps.to_str_radix(10)),
+        window_blocks: counted,
+        window_ms: span,
+        idle_ms,
+        stale,
+        basis: basis_line(counted, stale, idle_ms),
+    }
+}
+
+fn basis_line(blocks: u32, stale: bool, idle_ms: u64) -> String {
+    let phrase = if blocks == 1 {
+        "1 block".to_string()
+    } else {
+        format!("{blocks} blocks")
+    };
+    if stale {
+        format!("Idle {} · est. from {phrase}", format_duration(idle_ms))
+    } else {
+        format!("Est. from {phrase}")
+    }
+}
+
+fn format_duration(ms: u64) -> String {
+    let secs = ms / 1000;
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let mins = secs / 60;
+    if mins < 60 {
+        return format!("{mins}m");
+    }
+    let hours = mins / 60;
+    if hours < 48 {
+        return format!("{hours}h");
+    }
+    format!("{}d", hours / 24)
+}
+
+fn format_hashrate(hps: &BigUint) -> String {
+    const UNITS: [&str; 7] = ["H/s", "kH/s", "MH/s", "GH/s", "TH/s", "PH/s", "EH/s"];
+    if hps == &BigUint::from(0u32) {
+        return "0 H/s".to_string();
+    }
+    let thousand = BigUint::from(1000u32);
+    let mut unit = 0usize;
+    let mut whole = hps.clone();
+    let mut frac = BigUint::from(0u32);
+    while &whole >= &thousand && unit + 1 < UNITS.len() {
+        frac = &whole % &thousand;
+        whole /= &thousand;
+        unit += 1;
+    }
+    if unit == 0 || &whole >= &thousand {
+        return format!("{whole} {}", UNITS[unit]);
+    }
+    let whole_n = big_u32(&whole);
+    let frac_n = big_u32(&frac);
+    if whole_n >= 100 {
+        format!("{whole_n} {}", UNITS[unit])
+    } else if whole_n >= 10 {
+        let tenth = frac_n / 100;
+        if tenth == 0 {
+            format!("{whole_n} {}", UNITS[unit])
+        } else {
+            format!("{whole_n}.{tenth} {}", UNITS[unit])
+        }
+    } else {
+        let hundredths = frac_n / 10;
+        if hundredths == 0 {
+            format!("{whole_n} {}", UNITS[unit])
+        } else if hundredths % 10 == 0 {
+            format!("{whole_n}.{} {}", hundredths / 10, UNITS[unit])
+        } else {
+            format!("{whole_n}.{hundredths:02} {}", UNITS[unit])
+        }
+    }
+}
+
+fn big_u32(n: &BigUint) -> u32 {
+    match n.to_u32_digits().as_slice() {
+        [] => 0,
+        [one] => *one,
+        _ => u32::MAX,
+    }
+}
+
+fn wall_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +321,7 @@ pub struct ExplorerView {
     pub richest: Vec<RankedAddress>,
     pub recent: Vec<BlockRow>,
     pub difficulty: Vec<DifficultyPoint>,
+    pub hashrate: HashrateEstimate,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,6 +353,15 @@ pub struct AddressView {
     pub balance: AddressBalance,
     pub moves: Vec<AddressMove>,
     pub truncated: bool,
+}
+
+/// One explorer page of address activity. `moves` is newest first and holds
+/// at most [`ACTIVITY_PAGE`] rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddressPage {
+    pub balance: AddressBalance,
+    pub moves: Vec<AddressMove>,
+    pub has_more: bool,
 }
 
 /// In-progress scan. The node appends mempool transactions before [`newest`](Self::newest).
@@ -187,6 +424,11 @@ impl Chain {
                 .collect(),
             recent: recent_blocks(self),
             difficulty: difficulty_points(self),
+            hashrate: estimate_hashrate(
+                &hashrate_samples(self),
+                wall_ms(),
+                self.params().target_spacing_ms,
+            ),
         }
     }
 
@@ -291,6 +533,77 @@ impl Chain {
             .and_then(|tx| tx.outputs.get(vout as usize))
             .map(|output| output.script.clone())
     }
+
+    /// Script and value of a confirmed output, spent or not.
+    pub fn output_parts(&self, txid: &Hash, vout: u32) -> Option<(Script, u64)> {
+        let op = OutPoint { txid: *txid, vout };
+        if let Some(entry) = self.utxo(&op) {
+            return Some((entry.script.clone(), entry.value));
+        }
+        let hash = self.tx_block(txid)?;
+        let block = self.block(&hash)?;
+        let output = block
+            .txs
+            .iter()
+            .find(|tx| tx.txid() == *txid)?
+            .outputs
+            .get(vout as usize)?;
+        Some((output.script.clone(), output.value))
+    }
+
+    /// Lazy newest-first activity for `raw`. Pulling the iterator stops as
+    /// soon as the caller stops, so a 20-row page does not walk the rest of
+    /// the chain or retain the rows it skipped.
+    pub fn open_activity(&self, raw: &str) -> Result<ActivityScan<'_>, String> {
+        let balance = self.lookup_address(raw)?;
+        let decoded =
+            decode_address(&balance.address).map_err(|_| "That is not an address.".to_string())?;
+        let script = match decoded.kind {
+            AddressKind::Standard => Script::PayToKey {
+                scheme: decoded.scheme,
+                pk_hash: decoded.pk_hash,
+                backup_hash: decoded.backup_hash,
+            },
+            AddressKind::Vault => Script::Vault {
+                pk_hash: decoded.pk_hash,
+            },
+        };
+        Ok(ActivityScan {
+            chain: self,
+            balance,
+            script,
+            hrp: self.params().hrp.to_string(),
+            height: self.height(),
+            remaining: None,
+            done: false,
+        })
+    }
+
+    /// One page of confirmed activity, newest first.
+    pub fn address_history(
+        &self,
+        raw: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<AddressPage, String> {
+        if offset > ACTIVITY_PAGE_MAX_OFFSET {
+            let balance = self.lookup_address(raw)?;
+            return Ok(AddressPage {
+                balance,
+                moves: Vec::new(),
+                has_more: false,
+            });
+        }
+        let scan = self.open_activity(raw)?;
+        let balance = scan.balance.clone();
+        let limit = limit.min(ACTIVITY_PAGE);
+        let (moves, has_more) = take_page(scan, offset, limit);
+        Ok(AddressPage {
+            balance,
+            moves,
+            has_more: has_more && offset < ACTIVITY_PAGE_MAX_OFFSET,
+        })
+    }
 }
 
 impl AddressFollow {
@@ -329,6 +642,320 @@ impl AddressFollow {
             truncated,
         }
     }
+}
+
+/// Newest-first confirmed activity. Each `next` visits one older transaction
+/// and returns only when that transaction touches the address.
+pub struct ActivityScan<'a> {
+    chain: &'a Chain,
+    pub balance: AddressBalance,
+    script: Script,
+    hrp: String,
+    height: u64,
+    /// Transactions not yet visited in the current block, counting from the end.
+    remaining: Option<usize>,
+    done: bool,
+}
+
+impl<'a> ActivityScan<'a> {
+    pub fn script(&self) -> &Script {
+        &self.script
+    }
+
+    pub fn hrp(&self) -> &str {
+        &self.hrp
+    }
+
+    fn pull_face(&mut self) -> Option<(TxFace, u64, u64)> {
+        while !self.done {
+            let height = self.height;
+            let hash = match self.chain.canon_hashes().get(height as usize).copied() {
+                Some(hash) => hash,
+                None => {
+                    self.done = true;
+                    return None;
+                }
+            };
+            enum Step {
+                Down,
+                Row(TxFace, u64, usize),
+            }
+            let step = match self.chain.block(&hash) {
+                None => Step::Down,
+                Some(block) => {
+                    let left = self.remaining.unwrap_or(block.txs.len());
+                    if left == 0 {
+                        Step::Down
+                    } else {
+                        let index = left - 1;
+                        Step::Row(TxFace::from_tx(&block.txs[index]), block.header.time, index)
+                    }
+                }
+            };
+            match step {
+                Step::Down => {
+                    self.remaining = None;
+                    if self.height == 0 {
+                        self.done = true;
+                        return None;
+                    }
+                    self.height -= 1;
+                }
+                Step::Row(face, time, index) => {
+                    self.remaining = Some(index);
+                    return Some((face, time, height));
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Iterator for ActivityScan<'_> {
+    type Item = AddressMove;
+
+    fn next(&mut self) -> Option<AddressMove> {
+        while let Some((face, time, height)) = self.pull_face() {
+            if let Some(row) = classify_face(
+                &self.hrp,
+                &self.script,
+                &face,
+                &|txid, vout| self.chain.output_parts(txid, vout),
+                Some(height),
+                time,
+                false,
+            ) {
+                return Some(row);
+            }
+        }
+        None
+    }
+}
+
+struct TxFace {
+    txid: Hash,
+    coinbase: bool,
+    inputs: Vec<OutPoint>,
+    outputs: Vec<(Script, u64)>,
+}
+
+impl TxFace {
+    fn from_tx(tx: &Tx) -> Self {
+        Self {
+            txid: tx.txid(),
+            coinbase: is_coinbase(tx),
+            inputs: tx.inputs.iter().map(|input| input.prev.clone()).collect(),
+            outputs: tx
+                .outputs
+                .iter()
+                .map(|output| (output.script.clone(), output.value))
+                .collect(),
+        }
+    }
+}
+
+/// Classify one transaction using resolved previous outputs.
+///
+/// Pending inputs that are not on the chain are the caller's to resolve.
+/// A zero output to this address and a foreign input ends the lookup early,
+/// so unrelated transactions cost one prevout read.
+pub fn activity_of(
+    hrp: &str,
+    ours: &Script,
+    tx: &Tx,
+    resolve: &dyn Fn(&Hash, u32) -> Option<(Script, u64)>,
+    height: Option<u64>,
+    time_ms: u64,
+    pending: bool,
+) -> Option<AddressMove> {
+    classify_face(
+        hrp,
+        ours,
+        &TxFace::from_tx(tx),
+        resolve,
+        height,
+        time_ms,
+        pending,
+    )
+}
+
+fn classify_face(
+    hrp: &str,
+    ours: &Script,
+    face: &TxFace,
+    resolve: &dyn Fn(&Hash, u32) -> Option<(Script, u64)>,
+    height: Option<u64>,
+    time_ms: u64,
+    pending: bool,
+) -> Option<AddressMove> {
+    let our_address = script_address(hrp, ours);
+    let mut got = 0u64;
+    let mut paid_out = 0u64;
+    let mut output_sum = 0u64;
+    for (script, value) in &face.outputs {
+        output_sum = output_sum.saturating_add(*value);
+        if script == ours {
+            got = got.saturating_add(*value);
+        } else {
+            paid_out = paid_out.saturating_add(*value);
+        }
+    }
+    if face.coinbase {
+        if got == 0 {
+            return None;
+        }
+        return Some(move_row(
+            "mined", pending, height, time_ms, &face.txid, got, None, None,
+        ));
+    }
+    if got == 0 {
+        let mut spent = 0u64;
+        if face.inputs.is_empty() {
+            return None;
+        }
+        for input in &face.inputs {
+            match resolve(&input.txid, input.vout) {
+                Some((script, value)) if &script == ours => {
+                    spent = spent.saturating_add(value);
+                }
+                _ => return None,
+            }
+        }
+        if spent == 0 {
+            return None;
+        }
+        let feathers = if paid_out > 0 {
+            paid_out
+        } else {
+            spent.saturating_sub(got)
+        };
+        if feathers == 0 {
+            return None;
+        }
+        let fee = spent.saturating_sub(output_sum);
+        return Some(move_row(
+            "sent",
+            pending,
+            height,
+            time_ms,
+            &face.txid,
+            feathers,
+            (fee > 0).then_some(fee),
+            counterparty_output(hrp, ours, face, &our_address),
+        ));
+    }
+    let mut spent = 0u64;
+    let mut our_inputs = true;
+    let mut any_input = false;
+    let mut foreign: Option<Script> = None;
+    for input in &face.inputs {
+        any_input = true;
+        match resolve(&input.txid, input.vout) {
+            Some((script, value)) if &script == ours => {
+                spent = spent.saturating_add(value);
+            }
+            other => {
+                our_inputs = false;
+                if foreign.is_none() {
+                    foreign = other.map(|(script, _)| script);
+                }
+            }
+        }
+    }
+    if any_input && our_inputs && spent > 0 {
+        let feathers = if paid_out > 0 {
+            paid_out
+        } else {
+            spent.saturating_sub(got)
+        };
+        if feathers == 0 {
+            return None;
+        }
+        let fee = spent.saturating_sub(output_sum);
+        return Some(move_row(
+            "sent",
+            pending,
+            height,
+            time_ms,
+            &face.txid,
+            feathers,
+            (fee > 0).then_some(fee),
+            counterparty_output(hrp, ours, face, &our_address),
+        ));
+    }
+    Some(move_row(
+        "received",
+        pending,
+        height,
+        time_ms,
+        &face.txid,
+        got,
+        None,
+        foreign.and_then(|script| {
+            script_address(hrp, &script).filter(|address| Some(address) != our_address.as_ref())
+        }),
+    ))
+}
+
+fn counterparty_output(
+    hrp: &str,
+    ours: &Script,
+    face: &TxFace,
+    our_address: &Option<String>,
+) -> Option<String> {
+    face.outputs.iter().find_map(|(script, _)| {
+        if script == ours {
+            return None;
+        }
+        script_address(hrp, script).filter(|address| Some(address) != our_address.as_ref())
+    })
+}
+
+fn move_row(
+    kind: &str,
+    pending: bool,
+    height: Option<u64>,
+    time_ms: u64,
+    txid: &Hash,
+    feathers: u64,
+    fee: Option<u64>,
+    counterparty: Option<String>,
+) -> AddressMove {
+    AddressMove {
+        kind: kind.to_string(),
+        pending,
+        height,
+        time_ms,
+        txid: hex_hash(txid),
+        feathers,
+        fee,
+        counterparty,
+    }
+}
+
+/// Keep `limit` items after skipping `offset`. Pulls one extra item so
+/// `has_more` does not require the rest of the iterator.
+pub fn take_page<I, T>(iter: I, offset: usize, limit: usize) -> (Vec<T>, bool)
+where
+    I: IntoIterator<Item = T>,
+{
+    let mut iter = iter.into_iter();
+    for _ in 0..offset {
+        if iter.next().is_none() {
+            return (Vec::new(), false);
+        }
+    }
+    if limit == 0 {
+        return (Vec::new(), iter.next().is_some());
+    }
+    let mut page = Vec::with_capacity(limit);
+    for _ in 0..limit {
+        match iter.next() {
+            Some(item) => page.push(item),
+            None => return (page, false),
+        }
+    }
+    (page, iter.next().is_some())
 }
 
 fn classify(
@@ -545,6 +1172,26 @@ fn recent_blocks(chain: &Chain) -> Vec<BlockRow> {
     rows
 }
 
+fn hashrate_samples(chain: &Chain) -> Vec<HashrateSample> {
+    let tip = chain.height();
+    let start = tip.saturating_sub(HASHRATE_WINDOW_BLOCKS);
+    let mut samples = Vec::new();
+    for height in start..=tip {
+        let Some(hash) = chain.canon_hashes().get(height as usize).copied() else {
+            continue;
+        };
+        let Some(block) = chain.block(&hash) else {
+            continue;
+        };
+        samples.push(HashrateSample {
+            height,
+            time_ms: block.header.time,
+            expected_hashes: expected_hashes(&block.header.lottery_target),
+        });
+    }
+    samples
+}
+
 fn difficulty_points(chain: &Chain) -> Vec<DifficultyPoint> {
     let mut points = Vec::new();
     for height in sample_heights(chain.height()) {
@@ -629,6 +1276,11 @@ mod tests {
         assert_eq!(view.richest.len(), 0);
         assert_eq!(view.difficulty.len(), 1);
         assert_eq!(view.difficulty[0].one_in, LAUNCH_LOTTERY_ODDS.to_string());
+        assert_eq!(view.hashrate.display, "—");
+        assert!(view.hashrate.hashes_per_second.is_none());
+        assert_eq!(view.hashrate.window_blocks, 0);
+        assert_eq!(view.hashrate.basis, "Not enough blocks yet");
+        assert!(!view.hashrate.stale);
         assert!(!coinbase_is_mature(1, 2, 100));
         assert!(coinbase_is_mature(1, 101, 100));
     }
@@ -659,10 +1311,248 @@ mod tests {
         assert_eq!(view.richest[0].address, address);
         assert_eq!(view.richest[0].feathers, winner);
         assert_eq!(view.richest[0].spendable, winner);
+        // Devnet's launch target accepts about one ticket per block, and the
+        // only interval is 8 seconds, so the integer rate is zero either way.
+        assert_eq!(view.hashrate.window_blocks, 1);
+        assert_eq!(view.hashrate.display, "0 H/s");
+        assert_eq!(view.hashrate.hashes_per_second.as_deref(), Some("0"));
+        let page = chain.address_history(&address, 0, 20).unwrap();
+        let full = chain.follow_address(&address).unwrap().newest();
+        assert_eq!(page.moves, full.moves);
+        assert_eq!(page.moves.len(), 1);
+        assert_eq!(page.moves[0].kind, "mined");
+        assert!(!page.has_more);
+        let older = chain.address_history(&address, 20, 20).unwrap();
+        assert!(older.moves.is_empty());
+        assert!(!older.has_more);
+        let too_far = chain
+            .address_history(&address, ACTIVITY_PAGE_MAX_OFFSET + 1, 20)
+            .unwrap();
+        assert!(too_far.moves.is_empty());
+        assert_eq!(too_far.balance.feathers, page.balance.feathers);
         let found = chain.lookup_address(&address).unwrap();
         assert_eq!(found.feathers, winner);
         assert_eq!(found.outputs, 1);
         let wrong = chain.lookup_address("canary1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq8k6j6s");
         assert!(wrong.is_err());
+    }
+
+    fn sample(height: u64, time_ms: u64, work: u64) -> HashrateSample {
+        HashrateSample {
+            height,
+            time_ms,
+            expected_hashes: BigUint::from(work),
+        }
+    }
+
+    #[test]
+    fn hashrate_height_zero_has_no_estimate() {
+        let spacing = 120_000;
+        let only_genesis = estimate_hashrate(
+            &[sample(0, 1_735_689_600_000, 2_791)],
+            1_735_689_600_000,
+            spacing,
+        );
+        assert_eq!(only_genesis.display, "—");
+        assert!(only_genesis.hashes_per_second.is_none());
+        assert_eq!(only_genesis.window_blocks, 0);
+        assert_eq!(only_genesis.window_ms, 0);
+        assert!(!only_genesis.stale);
+        assert_eq!(only_genesis.basis, "Not enough blocks yet");
+
+        let empty = estimate_hashrate(&[], 1_735_689_600_000, spacing);
+        assert_eq!(empty, only_genesis);
+    }
+
+    #[test]
+    fn hashrate_height_one_uses_the_single_interval() {
+        // Anchor work is absurd on purpose: genesis was not mined, so it must
+        // not move the rate. 2,791 tickets in 120s is 23 H/s.
+        let est = estimate_hashrate(
+            &[sample(0, 1_000_000, u64::MAX), sample(1, 1_120_000, 2_791)],
+            1_120_000,
+            120_000,
+        );
+        assert_eq!(est.hashes_per_second.as_deref(), Some("23"));
+        assert_eq!(est.display, "23 H/s");
+        assert_eq!(est.window_blocks, 1);
+        assert_eq!(est.window_ms, 120_000);
+        assert_eq!(est.idle_ms, 0);
+        assert!(!est.stale);
+        assert_eq!(est.basis, "Est. from 1 block");
+    }
+
+    #[test]
+    fn hashrate_normal_window_is_work_over_span() {
+        // Three blocks, 12,000 tickets each, exactly on a 120s grid.
+        // 36,000 tickets / 360s = 100 H/s.
+        let est = estimate_hashrate(
+            &[
+                sample(0, 0, 0),
+                sample(1, 120_000, 12_000),
+                sample(2, 240_000, 12_000),
+                sample(3, 360_000, 12_000),
+            ],
+            360_000,
+            120_000,
+        );
+        assert_eq!(est.hashes_per_second.as_deref(), Some("100"));
+        assert_eq!(est.display, "100 H/s");
+        assert_eq!(est.window_blocks, 3);
+        assert_eq!(est.window_ms, 360_000);
+        assert_eq!(est.idle_ms, 0);
+        assert!(!est.stale);
+        assert_eq!(est.basis, "Est. from 3 blocks");
+    }
+
+    #[test]
+    fn hashrate_zero_timestamp_delta_is_not_divided() {
+        let stuck = estimate_hashrate(
+            &[sample(0, 5_000, 0), sample(1, 5_000, 2_791)],
+            5_000,
+            120_000,
+        );
+        assert_eq!(stuck.display, "—");
+        assert!(stuck.hashes_per_second.is_none());
+        assert_eq!(stuck.window_blocks, 0);
+        assert_eq!(stuck.basis, "Not enough blocks yet");
+
+        // A repeated timestamp in the middle is dropped. The blocks on either
+        // side still form one honest interval: 24,000 tickets / 240s = 100 H/s.
+        let skipped = estimate_hashrate(
+            &[
+                sample(0, 0, 0),
+                sample(1, 120_000, 12_000),
+                sample(2, 120_000, 9_999_999),
+                sample(3, 240_000, 12_000),
+            ],
+            240_000,
+            120_000,
+        );
+        assert_eq!(skipped.hashes_per_second.as_deref(), Some("100"));
+        assert_eq!(skipped.window_blocks, 2);
+        assert_eq!(skipped.display, "100 H/s");
+    }
+
+    #[test]
+    fn hashrate_negative_timestamp_delta_is_not_divided() {
+        let backwards = estimate_hashrate(
+            &[sample(0, 5_000, 0), sample(1, 4_000, 2_791)],
+            5_000,
+            120_000,
+        );
+        assert_eq!(backwards.display, "—");
+        assert!(backwards.hashes_per_second.is_none());
+        assert_eq!(backwards.window_ms, 0);
+
+        // The clock steps backward once, then a real 120s interval lands.
+        // Only that interval's 12,000 tickets count.
+        let recovered = estimate_hashrate(
+            &[
+                sample(0, 10_000, 0),
+                sample(1, 9_000, 50_000),
+                sample(2, 130_000, 12_000),
+            ],
+            130_000,
+            120_000,
+        );
+        assert_eq!(recovered.hashes_per_second.as_deref(), Some("100"));
+        assert_eq!(recovered.display, "100 H/s");
+        assert_eq!(recovered.window_blocks, 1);
+        assert_eq!(recovered.window_ms, 120_000);
+        assert!(!recovered.stale);
+    }
+
+    #[test]
+    fn hashrate_long_idle_gap_lowers_the_rate_and_marks_stale() {
+        // One block at 10,000 H/s, then 14 minutes with nothing new.
+        // The open gap is part of the span, so the rate falls to 1,250 H/s
+        // instead of staying at the 10 kH/s the block itself would imply.
+        let spacing = 120_000;
+        let tip = 1_120_000u64;
+        let now = tip + spacing * 7;
+        let est = estimate_hashrate(
+            &[sample(0, 1_000_000, 0), sample(1, tip, 1_200_000)],
+            now,
+            spacing,
+        );
+        assert_eq!(est.hashes_per_second.as_deref(), Some("1250"));
+        assert_eq!(est.display, "1.25 kH/s");
+        assert_ne!(est.display, "10 kH/s");
+        assert_eq!(est.window_blocks, 1);
+        assert_eq!(est.window_ms, 960_000);
+        assert_eq!(est.idle_ms, 840_000);
+        assert!(est.stale);
+        assert_eq!(est.basis, "Idle 14m · est. from 1 block");
+    }
+
+    #[test]
+    fn hashrate_very_short_span_is_not_an_estimate() {
+        let est = estimate_hashrate(
+            &[sample(0, 1_000, 0), sample(1, 1_001, 50_000_000_000)],
+            1_001,
+            120_000,
+        );
+        assert_eq!(est.display, "—");
+        assert!(est.hashes_per_second.is_none());
+        assert_eq!(est.basis, "Not enough blocks yet");
+    }
+
+    #[test]
+    fn hashrate_formats_si_units() {
+        assert_eq!(format_hashrate(&BigUint::from(0u32)), "0 H/s");
+        assert_eq!(format_hashrate(&BigUint::from(999u32)), "999 H/s");
+        assert_eq!(format_hashrate(&BigUint::from(1_000u32)), "1 kH/s");
+        assert_eq!(format_hashrate(&BigUint::from(1_500u32)), "1.5 kH/s");
+        assert_eq!(format_hashrate(&BigUint::from(1_234u32)), "1.23 kH/s");
+        assert_eq!(format_hashrate(&BigUint::from(12_340u32)), "12.3 kH/s");
+        assert_eq!(format_hashrate(&BigUint::from(123_900u32)), "123 kH/s");
+        assert_eq!(format_hashrate(&BigUint::from(2_500_000u32)), "2.5 MH/s");
+        assert_eq!(
+            format_hashrate(&BigUint::from(1_230_000_000u64)),
+            "1.23 GH/s"
+        );
+    }
+
+    #[test]
+    fn activity_page_stops_after_one_extra_row() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let pulled = Rc::new(Cell::new(0usize));
+        let counter = pulled.clone();
+        let iter = std::iter::from_fn(move || {
+            let n = counter.get();
+            counter.set(n + 1);
+            Some(n)
+        });
+        let (page, has_more) = take_page(iter, 0, 20);
+        assert_eq!(page.len(), 20);
+        assert!(has_more);
+        assert_eq!(pulled.get(), 21);
+
+        let pulled = Rc::new(Cell::new(0usize));
+        let counter = pulled.clone();
+        let iter = std::iter::from_fn(move || {
+            let n = counter.get();
+            if n >= 45 {
+                return None;
+            }
+            counter.set(n + 1);
+            Some(n)
+        });
+        let (page, has_more) = take_page(iter, 20, 20);
+        assert_eq!(page, (20..40).collect::<Vec<_>>());
+        assert!(has_more);
+        assert_eq!(pulled.get(), 41);
+
+        let (tail, more) = take_page(40..45, 0, 20);
+        assert_eq!(tail, vec![40, 41, 42, 43, 44]);
+        assert!(!more);
+        let (none, more) = take_page(0..20, 20, 20);
+        assert!(none.is_empty());
+        assert!(!more);
+        let (empty, more) = take_page(std::iter::empty::<u8>(), 0, 20);
+        assert!(empty.is_empty());
+        assert!(!more);
     }
 }

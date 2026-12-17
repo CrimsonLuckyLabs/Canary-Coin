@@ -2,18 +2,17 @@
 //! Wallet, mining, and admin methods are not served here.
 
 use crate::Shared;
-use canary_consensus::{AddressView, ExplorerView, Script, Tx};
-use canary_primitives::{format_canary, Hash};
+use canary_consensus::{
+    activity_of, take_page, AddressBalance, AddressMove, ExplorerView, Script, Tx, ACTIVITY_PAGE,
+    ACTIVITY_PAGE_MAX_OFFSET,
+};
+use canary_primitives::format_canary;
 use serde_json::{json, Value};
-use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-
-/// Pending transactions shown on the page. The pool can hold more.
-const MEMPOOL_LIMIT: usize = 20;
 
 pub fn serve(shared: Arc<Shared>, addr: SocketAddr) -> Result<SocketAddr, String> {
     let listener = TcpListener::bind(addr).map_err(|e| e.to_string())?;
@@ -56,7 +55,7 @@ fn handle(shared: Arc<Shared>, mut stream: TcpStream) -> Result<(), String> {
         }
         "GET" if path == "/api/explorer" => (200, explorer_json(&shared)),
         "GET" if path == "/api/address" => address_json(&shared, query),
-        "GET" if path == "/api/mempool" => (200, mempool_json(&shared)),
+        "GET" if path == "/api/mempool" => (200, mempool_json(&shared, query)),
         "GET" => (404, json!({"error": "Not found."}).to_string()),
         _ => (
             405,
@@ -87,36 +86,47 @@ fn address_json(shared: &Shared, query: &str) -> (u16, String) {
     let Some(raw) = query_value(query, "q") else {
         return (400, json!({"error": "Missing address."}).to_string());
     };
+    let offset = query_offset(query);
     let chain = shared.chain.lock().unwrap();
-    let mut follow = match chain.follow_address(&raw) {
-        Ok(follow) => follow,
+    if offset > ACTIVITY_PAGE_MAX_OFFSET {
+        let balance = match chain.lookup_address(&raw) {
+            Ok(balance) => balance,
+            Err(err) => return (400, json!({"error": err}).to_string()),
+        };
+        return (200, address_page_body(&balance, &[], offset, false));
+    }
+    let scan = match chain.open_activity(&raw) {
+        Ok(scan) => scan,
         Err(err) => return (400, json!({"error": err}).to_string()),
     };
-    let pool = shared.mempool.lock().unwrap();
-    for tx in pending_txs(&chain, &pool) {
-        follow.observe(
-            &tx,
-            &|txid, vout| {
-                chain.script_of(txid, vout).or_else(|| {
-                    pool.get(txid).and_then(|parent| {
-                        parent
-                            .outputs
-                            .get(vout as usize)
-                            .map(|output| output.script.clone())
-                    })
-                })
-            },
-            None,
-            0,
-            true,
-        );
+    let script = scan.script().clone();
+    let hrp = scan.hrp().to_string();
+    let balance = scan.balance.clone();
+    // Own the pending rows, then drop the mempool lock before walking blocks.
+    // Stop once this page and its one lookahead row are filled.
+    let need = offset.saturating_add(ACTIVITY_PAGE).saturating_add(1);
+    let mut pending_rows = Vec::new();
+    {
+        let pool = shared.mempool.lock().unwrap();
+        let mut pending = PendingActivity::new(&chain, &pool, script, hrp);
+        while pending_rows.len() < need {
+            match pending.next() {
+                Some(row) => pending_rows.push(row),
+                None => break,
+            }
+        }
     }
-    let view = follow.newest();
-    (200, address_body(&view))
+    let (moves, has_more) = take_page(pending_rows.into_iter().chain(scan), offset, ACTIVITY_PAGE);
+    let has_more = has_more && offset < ACTIVITY_PAGE_MAX_OFFSET;
+    (200, address_page_body(&balance, &moves, offset, has_more))
 }
 
-fn address_body(view: &AddressView) -> String {
-    let row = &view.balance;
+fn address_page_body(
+    row: &AddressBalance,
+    moves: &[AddressMove],
+    offset: usize,
+    has_more: bool,
+) -> String {
     json!({
         "address": row.address,
         "feathers": row.feathers,
@@ -124,8 +134,11 @@ fn address_body(view: &AddressView) -> String {
         "spendable_feathers": row.spendable,
         "spendable": format_canary(row.spendable),
         "outputs": row.outputs,
-        "truncated": view.truncated,
-        "activity": view.moves.iter().map(|row| json!({
+        "offset": offset,
+        "limit": ACTIVITY_PAGE,
+        "has_more": has_more,
+        "truncated": has_more,
+        "activity": moves.iter().map(|row| json!({
             "kind": row.kind,
             "pending": row.pending,
             "height": row.height,
@@ -141,15 +154,87 @@ fn address_body(view: &AddressView) -> String {
     .to_string()
 }
 
-fn mempool_json(shared: &Shared) -> String {
+struct PendingActivity<'a> {
+    txs: Vec<&'a Tx>,
+    index: usize,
+    chain: &'a canary_consensus::Chain,
+    pool: &'a canary_mempool::Mempool,
+    script: Script,
+    hrp: String,
+}
+
+impl<'a> PendingActivity<'a> {
+    fn new(
+        chain: &'a canary_consensus::Chain,
+        pool: &'a canary_mempool::Mempool,
+        script: Script,
+        hrp: String,
+    ) -> Self {
+        Self {
+            txs: pool.explorer_refs(chain),
+            index: 0,
+            chain,
+            pool,
+            script,
+            hrp,
+        }
+    }
+}
+
+impl Iterator for PendingActivity<'_> {
+    type Item = AddressMove;
+
+    fn next(&mut self) -> Option<AddressMove> {
+        while self.index < self.txs.len() {
+            let tx = self.txs[self.index];
+            self.index += 1;
+            let chain = self.chain;
+            let pool = self.pool;
+            if let Some(row) = activity_of(
+                &self.hrp,
+                &self.script,
+                tx,
+                &|txid, vout| {
+                    chain.output_parts(txid, vout).or_else(|| {
+                        let parent = pool.get(txid)?;
+                        let output = parent.outputs.get(vout as usize)?;
+                        Some((output.script.clone(), output.value))
+                    })
+                },
+                None,
+                0,
+                true,
+            ) {
+                return Some(row);
+            }
+        }
+        None
+    }
+}
+
+fn mempool_json(shared: &Shared, query: &str) -> String {
+    let offset = query_offset(query);
     let chain = shared.chain.lock().unwrap();
     let pool = shared.mempool.lock().unwrap();
-    let ordered = pending_txs(&chain, &pool);
+    if offset > ACTIVITY_PAGE_MAX_OFFSET {
+        return json!({
+            "offset": offset,
+            "limit": ACTIVITY_PAGE,
+            "has_more": false,
+            "count": pool.len(),
+            "truncated": false,
+            "txs": [],
+        })
+        .to_string();
+    }
+    let ordered = pool.explorer_refs(&chain);
     let count = ordered.len();
+    let start = offset.min(count);
+    let end = start.saturating_add(ACTIVITY_PAGE).min(count);
+    let has_more = end < count && offset < ACTIVITY_PAGE_MAX_OFFSET;
     let hrp = chain.params().hrp;
-    let txs: Vec<Value> = ordered
+    let txs: Vec<Value> = ordered[start..end]
         .iter()
-        .take(MEMPOOL_LIMIT)
         .map(|tx| {
             let fee = pool.fee(&chain, tx).ok();
             json!({
@@ -163,22 +248,14 @@ fn mempool_json(shared: &Shared) -> String {
         })
         .collect();
     json!({
+        "offset": offset,
+        "limit": ACTIVITY_PAGE,
+        "has_more": has_more,
         "count": count,
-        "truncated": count > MEMPOOL_LIMIT,
+        "truncated": has_more,
         "txs": txs,
     })
     .to_string()
-}
-
-fn pending_txs(chain: &canary_consensus::Chain, pool: &canary_mempool::Mempool) -> Vec<Tx> {
-    let mut ordered = pool.candidates(chain);
-    let seen: HashSet<Hash> = ordered.iter().map(|tx| tx.txid()).collect();
-    for tx in pool.iter() {
-        if !seen.contains(&tx.txid()) {
-            ordered.push(tx.clone());
-        }
-    }
-    ordered
 }
 
 fn output_json(hrp: &str, script: &Script, feathers: u64) -> Value {
@@ -248,7 +325,26 @@ fn view_json(view: &ExplorerView) -> Value {
             "height": row.height,
             "one_in": row.one_in,
         })).collect::<Vec<_>>(),
+        "hashrate": {
+            "hashes_per_second": view.hashrate.hashes_per_second,
+            "display": view.hashrate.display,
+            "window_blocks": view.hashrate.window_blocks,
+            "window_ms": view.hashrate.window_ms,
+            "idle_ms": view.hashrate.idle_ms,
+            "stale": view.hashrate.stale,
+            "basis": view.hashrate.basis,
+        },
     })
+}
+
+fn query_offset(query: &str) -> usize {
+    let Some(raw) = query_value(query, "offset") else {
+        return 0;
+    };
+    raw.parse::<u64>()
+        .ok()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0)
 }
 
 fn query_value(query: &str, key: &str) -> Option<String> {

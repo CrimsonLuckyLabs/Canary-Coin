@@ -157,6 +157,29 @@ h2 {
   letter-spacing: -0.04em;
 }
 
+.stat-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.35rem 0.85rem;
+  align-items: start;
+}
+
+.stat-pair .odds {
+  font-size: 1.45rem;
+  line-height: 1.05;
+  overflow-wrap: anywhere;
+}
+
+.stat-basis {
+  margin: 0.45rem 0 0;
+  color: #a3a8b2;
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.stat-basis.is-stale { color: #f0c400; }
+
 .meter {
   display: flex;
   gap: 3px;
@@ -454,6 +477,26 @@ h2 {
   font-size: 0.92rem;
 }
 
+.more {
+  display: block;
+  width: 100%;
+  margin-top: 0.65rem;
+  height: 42px;
+  border: 0;
+  border-radius: 999px;
+  background: #f7f4ea;
+  color: #111;
+  font: inherit;
+  font-size: 0.85rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.more:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
 .lookup button {
   width: 48px;
   flex: none;
@@ -465,63 +508,4 @@ h2 {
   font-size: 1.25rem;
   line-height: 1;
   font-weight: 750;
-}
-
-.sky {
-  position: absolute;
-  z-index: 0;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 260px;
-  overflow: hidden;
-  pointer-events: none;
-}
-
-.sun {
-  position: absolute;
-  top: -64px;
-  right: -56px;
-  width: 240px;
-  height: 240px;
-  background: var(--bird);
-  border-radius: 50%;
-}
-
-.bird {
-  position: absolute;
-  display: block;
-  width: 112px;
-  height: auto;
-  left: 22px;
-  top: 74px;
-}
-
-@media (max-width: 980px) {
-  .sun {
-    top: -52px;
-    right: -64px;
-    width: 200px;
-    height: 200px;
-  }
-  .bird {
-    width: 92px;
-    left: 16px;
-    top: 60px;
-  }
-}
-
-@media (max-width: 720px) {
-  .sky { height: 120px; }
-  .sun {
-    top: -34px;
-    right: -30px;
-    width: 124px;
-    height: 124px;
-  }
-  .bird {
-    width: 60px;
-    left: 8px;
-    top: 38px;
-  }
 }

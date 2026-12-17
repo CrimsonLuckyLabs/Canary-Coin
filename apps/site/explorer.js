@@ -130,6 +130,153 @@ function drawChart(points) {
   });
 }
 
+// Same window rule as `estimate_hashrate` in canary-consensus. Used only when
+// an older seed omits `hashrate`. This response has at most six recent
+// blocks, so the fallback window is shorter than the seed's twenty.
+const HASHRATE_MIN_SPAN_MS = 1000;
+const HASHRATE_STALE_SPACINGS = 6;
+const MAINNET_SPACING_MS = 120000;
+
+function emptyHashrate() {
+  return {
+    hashes_per_second: null,
+    display: "—",
+    window_blocks: 0,
+    window_ms: 0,
+    idle_ms: 0,
+    stale: false,
+    basis: "Not enough blocks yet",
+  };
+}
+
+function formatDuration(ms) {
+  const secs = ms / 1000n;
+  if (secs < 60n) return secs.toString() + "s";
+  const mins = secs / 60n;
+  if (mins < 60n) return mins.toString() + "m";
+  const hours = mins / 60n;
+  if (hours < 48n) return hours.toString() + "h";
+  return (hours / 24n).toString() + "d";
+}
+
+function basisLine(blocks, stale, idleMs) {
+  const phrase = blocks === 1 ? "1 block" : blocks + " blocks";
+  if (stale) return "Idle " + formatDuration(idleMs) + " · est. from " + phrase;
+  return "Est. from " + phrase;
+}
+
+function formatHashrate(hps) {
+  const units = ["H/s", "kH/s", "MH/s", "GH/s", "TH/s", "PH/s", "EH/s"];
+  if (hps === 0n) return "0 H/s";
+  const thousand = 1000n;
+  let unit = 0;
+  let whole = hps;
+  let frac = 0n;
+  while (whole >= thousand && unit + 1 < units.length) {
+    frac = whole % thousand;
+    whole = whole / thousand;
+    unit += 1;
+  }
+  if (unit === 0 || whole >= thousand) return whole.toString() + " " + units[unit];
+  const wholeN = Number(whole);
+  const fracN = Number(frac);
+  if (wholeN >= 100) return wholeN + " " + units[unit];
+  if (wholeN >= 10) {
+    const tenth = Math.floor(fracN / 100);
+    if (tenth === 0) return wholeN + " " + units[unit];
+    return wholeN + "." + tenth + " " + units[unit];
+  }
+  const hundredths = Math.floor(fracN / 10);
+  if (hundredths === 0) return wholeN + " " + units[unit];
+  if (hundredths % 10 === 0) return wholeN + "." + hundredths / 10 + " " + units[unit];
+  const padded = hundredths < 10 ? "0" + hundredths : String(hundredths);
+  return wholeN + "." + padded + " " + units[unit];
+}
+
+function estimateHashrate(recent, nowMs, spacingMs) {
+  const rows = [];
+  for (const block of recent || []) {
+    if (!block) continue;
+    let expected;
+    try {
+      expected = BigInt(block.one_in);
+    } catch {
+      continue;
+    }
+    const height = Number(block.height);
+    const time = Number(block.time_ms);
+    if (!Number.isFinite(height) || !Number.isFinite(time) || time < 0) continue;
+    rows.push({
+      height: Math.trunc(height),
+      time_ms: BigInt(Math.trunc(time)),
+      expected,
+    });
+  }
+  rows.sort((a, b) => a.height - b.height);
+  if (rows.length < 2) return emptyHashrate();
+  let cursor = 0;
+  let work = 0n;
+  let counted = 0;
+  let start = null;
+  let lastGood = null;
+  for (let i = 1; i < rows.length; i++) {
+    const dt = rows[i].time_ms - rows[cursor].time_ms;
+    if (dt <= 0n) continue;
+    if (rows[i].expected <= 0n) {
+      cursor = i;
+      continue;
+    }
+    if (start === null) start = rows[cursor].time_ms;
+    work += rows[i].expected;
+    counted += 1;
+    lastGood = rows[i].time_ms;
+    cursor = i;
+  }
+  if (start === null || lastGood === null || counted === 0 || work <= 0n) return emptyHashrate();
+  const now = BigInt(Math.max(0, Math.trunc(Number(nowMs) || 0)));
+  const tip = rows[rows.length - 1].time_ms;
+  const idle = now > tip ? now - tip : 0n;
+  const end = now > lastGood ? now : lastGood;
+  const span = end - start;
+  if (span < BigInt(HASHRATE_MIN_SPAN_MS)) return emptyHashrate();
+  const hps = (work * 1000n) / span;
+  const spacing = BigInt(spacingMs > 0 ? Math.trunc(spacingMs) : MAINNET_SPACING_MS);
+  const stale = spacing > 0n && idle > spacing * BigInt(HASHRATE_STALE_SPACINGS);
+  return {
+    hashes_per_second: hps.toString(),
+    display: formatHashrate(hps),
+    window_blocks: counted,
+    window_ms: span > BigInt(Number.MAX_SAFE_INTEGER) ? 0 : Number(span),
+    idle_ms: idle > BigInt(Number.MAX_SAFE_INTEGER) ? 0 : Number(idle),
+    stale,
+    basis: basisLine(counted, stale, idle),
+  };
+}
+
+function hashrateFrom(data) {
+  if (data && data.hashrate && data.hashrate.display) return data.hashrate;
+  return estimateHashrate(data && data.recent, Date.now(), MAINNET_SPACING_MS);
+}
+
+function applyHashrate(data) {
+  const value = document.querySelector("#ex-power");
+  const basis = document.querySelector("#ex-power-basis");
+  if (!value || !basis) return;
+  const est = hashrateFrom(data);
+  value.textContent = est.display || "—";
+  basis.textContent = est.basis || "";
+  basis.classList.toggle("is-stale", !!est.stale);
+  if (est.hashes_per_second) value.title = est.hashes_per_second + " H/s";
+  else value.removeAttribute("title");
+}
+
+function chainSignature(data) {
+  if (!data || typeof data !== "object") return JSON.stringify(data);
+  const rest = Object.assign({}, data);
+  delete rest.hashrate;
+  return JSON.stringify(rest);
+}
+
 function show(data) {
   note.hidden = true;
   live.hidden = false;
@@ -216,24 +363,49 @@ function show(data) {
       rich.append(row);
     });
   }
+  applyHashrate(data);
 }
 
 // Two-minute blocks. Ten seconds shows a new one soon after it lands.
 const REFRESH_MS = 10000;
 let snapshot = "";
-let addressSnapshot = "";
-let mempoolSnapshot = "";
 let activeQuery = "";
 let lookupSerial = 0;
 let timer = 0;
 let loading = false;
 let hashReady = false;
 
-function activitySignature(data) {
-  const rows = (data.activity || []).map((row) =>
-    [row.kind, row.pending, row.height, row.amount, row.txid, row.counterparty || "", row.fee || ""].join("|")
-  );
-  return [data.amount, data.spendable, data.outputs, data.truncated, rows.join(";")].join("\n");
+const PAGE = 20;
+const MAX_OFFSET = PAGE * 20;
+let addrState = null;
+let poolState = { first: [], extra: [], hasMore: false, next: 0, done: false, sig: "" };
+let paging = "";
+
+function moveKey(row) {
+  return [row.kind, row.pending ? 1 : 0, row.txid || "", row.height == null ? "" : row.height, row.amount || ""].join("|");
+}
+
+function txKey(tx) {
+  return tx.txid || "";
+}
+
+function moreButton(kind) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "more";
+  button.dataset.more = kind;
+  button.textContent = "Load more";
+  return button;
+}
+
+function keepPlace(draw) {
+  const y = window.scrollY;
+  draw();
+  if (window.scrollY !== y) window.scrollTo(0, y);
+}
+
+function pageHasMore(data) {
+  return data.has_more === true && typeof data.offset === "number" && data.offset < MAX_OFFSET;
 }
 
 function moveLabel(row) {
@@ -288,106 +460,216 @@ function paintMove(row) {
   return card;
 }
 
-function paintAddress(data, fromClick) {
+function addressRows() {
+  if (!addrState) return [];
+  return addrState.first.concat(addrState.extra);
+}
+
+function poolRows() {
+  return poolState.first.concat(poolState.extra);
+}
+
+function paintAddress(fromClick) {
   const out = document.querySelector("#ex-addr");
-  const signature = activitySignature(data);
-  if (signature === addressSnapshot && out.querySelector(".hero")) {
+  if (!addrState) {
+    out.replaceChildren();
+    return;
+  }
+  const data = addrState.hero;
+  const rows = addressRows();
+  const signature = [data.amount, data.spendable, data.outputs, addrState.hasMore, rows.map(moveKey).join(";")].join("\n");
+  if (signature === addrState.sig && out.querySelector(".hero")) {
     if (fromClick) out.scrollIntoView({ block: "nearest" });
     return;
   }
-  addressSnapshot = signature;
-  out.replaceChildren();
-  const card = document.createElement("section");
-  card.className = "hero";
-  const eye = document.createElement("p");
-  eye.className = "eyebrow";
-  eye.textContent = "Address";
-  const amount = document.createElement("p");
-  amount.className = "balance balance-sm";
-  amount.textContent = data.amount;
-  const who = document.createElement("p");
-  who.className = "mono";
-  who.textContent = data.address;
-  const foot = document.createElement("p");
-  foot.className = "hero-foot";
-  let extra = data.outputs + (data.outputs === 1 ? " output" : " outputs");
-  if (data.spendable_feathers !== data.feathers) extra += " · spendable " + data.spendable;
-  foot.textContent = extra;
-  card.append(eye, amount, who, foot);
-  out.append(card);
-
-  if (!Object.prototype.hasOwnProperty.call(data, "activity")) {
-    const missing = document.createElement("p");
-    missing.className = "moves-note";
-    missing.textContent = "Activity is not available from this node.";
-    out.append(missing);
-  } else if (data.activity.length === 0) {
-    const empty = document.createElement("p");
-    empty.className = "moves-note";
-    empty.textContent = "No sends or receives yet.";
-    out.append(empty);
-  } else {
-    const list = document.createElement("div");
-    list.className = "moves";
-    data.activity.forEach((row) => list.append(paintMove(row)));
-    out.append(list);
-    if (data.truncated) {
-      const note = document.createElement("p");
-      note.className = "moves-note";
-      note.textContent = "Latest " + data.activity.length + " movements.";
-      out.append(note);
+  addrState.sig = signature;
+  const draw = () => {
+    out.replaceChildren();
+    const card = document.createElement("section");
+    card.className = "hero";
+    const eye = document.createElement("p");
+    eye.className = "eyebrow";
+    eye.textContent = "Address";
+    const amount = document.createElement("p");
+    amount.className = "balance balance-sm";
+    amount.textContent = data.amount;
+    const who = document.createElement("p");
+    who.className = "mono";
+    who.textContent = data.address;
+    const foot = document.createElement("p");
+    foot.className = "hero-foot";
+    let extra = data.outputs + (data.outputs === 1 ? " output" : " outputs");
+    if (data.spendable_feathers !== data.feathers) extra += " · spendable " + data.spendable;
+    foot.textContent = extra;
+    card.append(eye, amount, who, foot);
+    out.append(card);
+    if (!Object.prototype.hasOwnProperty.call(data, "activity") && rows.length === 0) {
+      const missing = document.createElement("p");
+      missing.className = "moves-note";
+      missing.textContent = "Activity is not available from this node.";
+      out.append(missing);
+    } else if (rows.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "moves-note";
+      empty.textContent = "No sends or receives yet.";
+      out.append(empty);
+    } else {
+      const list = document.createElement("div");
+      list.className = "moves";
+      rows.forEach((row) => list.append(paintMove(row)));
+      out.append(list);
+      if (addrState.hasMore) out.append(moreButton("addr"));
+      else if (data.truncated && typeof data.has_more !== "boolean") {
+        const note = document.createElement("p");
+        note.className = "moves-note";
+        note.textContent = "Latest " + rows.length + " movements.";
+        out.append(note);
+      }
     }
+  };
+  if (fromClick) {
+    draw();
+    out.scrollIntoView({ block: "nearest" });
+  } else {
+    keepPlace(draw);
   }
-  if (fromClick) out.scrollIntoView({ block: "nearest" });
 }
 
-function paintMempool(data, error) {
-  const root = document.querySelector("#ex-mempool");
-  root.replaceChildren();
-  if (!data) {
-    const line = document.createElement("p");
-    line.className = "pool-note";
-    line.textContent = error || "Mempool is not available from this node.";
-    root.append(line);
-    return;
-  }
-  if (!data.txs || data.txs.length === 0) {
-    const line = document.createElement("p");
-    line.className = "pool-note";
-    line.textContent = "Nothing pending.";
-    root.append(line);
-    return;
-  }
-  const list = document.createElement("div");
-  list.className = "moves";
-  data.txs.forEach((tx) => {
-    const card = document.createElement("article");
-    card.className = "move";
-    const id = document.createElement("b");
-    id.className = "kind kind-pending";
-    id.textContent = shortHash(tx.txid);
-    id.title = tx.txid;
-    const fee = document.createElement("strong");
-    fee.textContent = tx.fee ? "fee " + tx.fee : "no fee";
-    const meta = document.createElement("em");
-    const outs = tx.outputs || [];
-    meta.textContent = tx.inputs + (tx.inputs === 1 ? " input" : " inputs") + " · " + outs.length + (outs.length === 1 ? " output" : " outputs");
-    outs.forEach((output) => {
-      meta.append(document.createTextNode(" · "));
-      if (output.address) meta.append(partyButton(output.address, ""));
-      else meta.append(document.createTextNode(output.kind || "output"));
-      meta.append(document.createTextNode(" " + output.amount));
-    });
-    card.append(id, fee, meta);
-    list.append(card);
+function paintTx(tx) {
+  const card = document.createElement("article");
+  card.className = "move";
+  const id = document.createElement("b");
+  id.className = "kind kind-pending";
+  id.textContent = shortHash(tx.txid);
+  id.title = tx.txid;
+  const fee = document.createElement("strong");
+  fee.textContent = tx.fee ? "fee " + tx.fee : "no fee";
+  const meta = document.createElement("em");
+  const outs = tx.outputs || [];
+  meta.textContent = tx.inputs + (tx.inputs === 1 ? " input" : " inputs") + " · " + outs.length + (outs.length === 1 ? " output" : " outputs");
+  outs.forEach((output) => {
+    meta.append(document.createTextNode(" · "));
+    if (output.address) meta.append(partyButton(output.address, ""));
+    else meta.append(document.createTextNode(output.kind || "output"));
+    meta.append(document.createTextNode(" " + output.amount));
   });
-  root.append(list);
-  if (data.truncated) {
-    const more = document.createElement("p");
-    more.className = "pool-note";
-    more.textContent = "Showing " + data.txs.length + " of " + data.count + ".";
-    root.append(more);
+  card.append(id, fee, meta);
+  return card;
+}
+
+function paintMempool(error) {
+  const root = document.querySelector("#ex-mempool");
+  const rows = poolRows();
+  const signature = error || [poolState.hasMore, rows.map(txKey).join(";")].join("\n");
+  if (!error && signature === poolState.sig && root.childElementCount) return;
+  poolState.sig = signature;
+  keepPlace(() => {
+    root.replaceChildren();
+    if (error && rows.length === 0) {
+      const line = document.createElement("p");
+      line.className = "pool-note";
+      line.textContent = error;
+      root.append(line);
+      return;
+    }
+    if (rows.length === 0) {
+      const line = document.createElement("p");
+      line.className = "pool-note";
+      line.textContent = "Nothing pending.";
+      root.append(line);
+      return;
+    }
+    const list = document.createElement("div");
+    list.className = "moves";
+    rows.forEach((tx) => list.append(paintTx(tx)));
+    root.append(list);
+    if (poolState.hasMore) root.append(moreButton("pool"));
+  });
+}
+
+function rememberPool(data) {
+  const fresh = data.txs || [];
+  const freshKeys = new Set(fresh.map(txKey));
+  if (poolState.extra.length) {
+    const dropped = poolState.first.filter((tx) => !freshKeys.has(txKey(tx)));
+    const extraKeys = new Set(poolState.extra.map(txKey));
+    for (let i = dropped.length - 1; i >= 0; i -= 1) {
+      const key = txKey(dropped[i]);
+      if (!extraKeys.has(key)) {
+        poolState.extra.unshift(dropped[i]);
+        extraKeys.add(key);
+      }
+    }
+    poolState.extra = poolState.extra.filter((tx) => !freshKeys.has(txKey(tx)));
   }
+  poolState.first = fresh;
+  if (typeof data.has_more !== "boolean") {
+    poolState.hasMore = false;
+    poolState.done = true;
+    return;
+  }
+  if (!data.has_more) {
+    poolState.extra = [];
+    poolState.hasMore = false;
+    poolState.done = true;
+    poolState.next = fresh.length;
+    return;
+  }
+  if (!poolState.done) {
+    poolState.hasMore = true;
+    if (!poolState.extra.length) {
+      poolState.next = (typeof data.offset === "number" ? data.offset : 0) + fresh.length;
+    }
+  }
+}
+
+function rememberAddress(data) {
+  const fresh = data.activity || [];
+  const freshKeys = new Set(fresh.map(moveKey));
+  if (addrState.extra.length) {
+    const dropped = addrState.first.filter((row) => !freshKeys.has(moveKey(row)));
+    const extraKeys = new Set(addrState.extra.map(moveKey));
+    for (let i = dropped.length - 1; i >= 0; i -= 1) {
+      const key = moveKey(dropped[i]);
+      if (!extraKeys.has(key)) {
+        addrState.extra.unshift(dropped[i]);
+        extraKeys.add(key);
+      }
+    }
+    addrState.extra = addrState.extra.filter((row) => !freshKeys.has(moveKey(row)));
+  }
+  addrState.first = fresh;
+  addrState.hero = data;
+  if (typeof data.has_more !== "boolean") {
+    addrState.hasMore = false;
+    addrState.done = true;
+    return;
+  }
+  if (!data.has_more) {
+    addrState.extra = [];
+    addrState.hasMore = false;
+    addrState.done = true;
+    addrState.next = fresh.length;
+    return;
+  }
+  if (!addrState.done) {
+    addrState.hasMore = true;
+    if (!addrState.extra.length) addrState.next = fresh.length;
+  }
+}
+
+function blankAddress(q, data) {
+  const rows = data.activity || [];
+  addrState = {
+    q,
+    first: rows,
+    extra: [],
+    hasMore: pageHasMore(data),
+    next: (typeof data.offset === "number" ? data.offset : 0) + rows.length,
+    done: !pageHasMore(data),
+    hero: data,
+    sig: "",
+  };
 }
 
 function hashQuery() {
@@ -404,8 +686,8 @@ function syncFromHash() {
   const q = hashQuery();
   if (q === activeQuery) return;
   activeQuery = q;
-  addressSnapshot = "";
   lookupSerial += 1;
+  addrState = null;
   document.querySelector("#ex-q").value = q;
   document.querySelector("#ex-addr").replaceChildren();
 }
@@ -414,14 +696,20 @@ function selectAddress(q, fromClick) {
   const next = "#" + encodeURIComponent(q);
   if (location.hash !== next) history.pushState(null, "", next);
   activeQuery = q;
-  addressSnapshot = "";
   lookupSerial += 1;
+  addrState = null;
   document.querySelector("#ex-q").value = q;
   document.querySelector("#ex-addr").replaceChildren();
   return loadAddress(q, lookupSerial, fromClick);
 }
 
 document.querySelector("#ex-live").addEventListener("click", (event) => {
+  const more = event.target.closest("[data-more]");
+  if (more) {
+    if (more.dataset.more === "pool") loadMorePool();
+    else loadMoreAddress();
+    return;
+  }
   const button = event.target.closest("[data-address]");
   if (!button || !button.dataset.address) return;
   selectAddress(button.dataset.address, true);
@@ -446,35 +734,130 @@ async function loadAddress(q, serial, fromClick) {
     out.append(pending);
   }
   try {
-    const response = await fetch("/api/address?q=" + encodeURIComponent(q), { cache: "no-store" });
+    const response = await fetch("/api/address?q=" + encodeURIComponent(q) + "&offset=0", { cache: "no-store" });
     const data = await response.json();
     if (serial !== lookupSerial) return;
     if (!response.ok) throw new Error(data.error || "Lookup failed.");
-    paintAddress(data, fromClick);
+    blankAddress(q, data);
+    paintAddress(fromClick);
   } catch (err) {
     if (serial !== lookupSerial) return;
     if (pending) pending.textContent = err instanceof Error ? err.message : "Lookup failed.";
   }
 }
 
+async function loadMoreAddress() {
+  if (!addrState || !addrState.hasMore || paging) return;
+  paging = "addr";
+  const button = document.querySelector('#ex-addr [data-more="addr"]');
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Loading…";
+  }
+  const q = addrState.q;
+  const offset = addrState.next;
+  const serial = lookupSerial;
+  try {
+    const response = await fetch("/api/address?q=" + encodeURIComponent(q) + "&offset=" + offset, { cache: "no-store" });
+    const data = await response.json();
+    if (serial !== lookupSerial || !addrState || addrState.q !== q) return;
+    if (!response.ok) throw new Error(data.error || "Lookup failed.");
+    if (!pageHasMore(data) && data.has_more !== false) {
+      addrState.hasMore = false;
+      addrState.done = true;
+      paintAddress(false);
+      return;
+    }
+    const seen = new Set(addressRows().map(moveKey));
+    for (const row of data.activity || []) {
+      const key = moveKey(row);
+      if (seen.has(key)) continue;
+      addrState.extra.push(row);
+      seen.add(key);
+    }
+    addrState.next = data.offset + (data.activity || []).length;
+    addrState.hasMore = pageHasMore(data);
+    addrState.done = !addrState.hasMore;
+    paintAddress(false);
+  } catch (err) {
+    if (button && button.isConnected) {
+      button.disabled = false;
+      button.textContent = "Load more";
+    }
+  } finally {
+    if (paging === "addr") paging = "";
+  }
+}
+
 async function refreshLookup() {
   const q = activeQuery;
-  if (!q) return;
-  await loadAddress(q, lookupSerial, false);
+  if (!q || paging === "addr") return;
+  const serial = lookupSerial;
+  try {
+    const response = await fetch("/api/address?q=" + encodeURIComponent(q) + "&offset=0", { cache: "no-store" });
+    const data = await response.json();
+    if (serial !== lookupSerial || paging === "addr") return;
+    if (!response.ok) return;
+    if (!addrState || addrState.q !== q) blankAddress(q, data);
+    else rememberAddress(data);
+    paintAddress(false);
+  } catch {
+    return;
+  }
+}
+
+async function loadMorePool() {
+  if (!poolState.hasMore || paging) return;
+  paging = "pool";
+  const button = document.querySelector('#ex-mempool [data-more="pool"]');
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Loading…";
+  }
+  const offset = poolState.next;
+  try {
+    const response = await fetch("/api/mempool?offset=" + offset, { cache: "no-store" });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Mempool is not available from this node.");
+    if (typeof data.offset !== "number" || typeof data.has_more !== "boolean") {
+      poolState.hasMore = false;
+      poolState.done = true;
+      paintMempool();
+      return;
+    }
+    const seen = new Set(poolRows().map(txKey));
+    for (const tx of data.txs || []) {
+      const key = txKey(tx);
+      if (seen.has(key)) continue;
+      poolState.extra.push(tx);
+      seen.add(key);
+    }
+    poolState.next = data.offset + (data.txs || []).length;
+    poolState.hasMore = pageHasMore(data);
+    poolState.done = !poolState.hasMore;
+    paintMempool();
+  } catch (err) {
+    if (button && button.isConnected) {
+      button.disabled = false;
+      button.textContent = "Load more";
+    }
+  } finally {
+    if (paging === "pool") paging = "";
+  }
 }
 
 async function refreshMempool() {
+  if (paging === "pool") return;
   try {
-    const response = await fetch("/api/mempool", { cache: "no-store" });
+    const response = await fetch("/api/mempool?offset=0", { cache: "no-store" });
     const data = await response.json();
+    if (paging === "pool") return;
     if (!response.ok) throw new Error(data.error || "Mempool is not available from this node.");
-    const next = JSON.stringify(data);
-    if (next === mempoolSnapshot) return;
-    mempoolSnapshot = next;
-    paintMempool(data);
+    rememberPool(data);
+    paintMempool();
   } catch (err) {
-    if (mempoolSnapshot) return;
-    paintMempool(null, err instanceof Error ? err.message : "Mempool is not available from this node.");
+    if (poolRows().length) return;
+    paintMempool(err instanceof Error ? err.message : "Mempool is not available from this node.");
   }
 }
 
@@ -485,10 +868,12 @@ async function load() {
     const response = await fetch("/api/explorer", { cache: "no-store" });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "The explorer is not connected to a node.");
-    const next = JSON.stringify(data);
+    const next = chainSignature(data);
     if (next !== snapshot) {
       show(data);
       snapshot = next;
+    } else {
+      applyHashrate(data);
     }
     if (!hashReady) {
       hashReady = true;
