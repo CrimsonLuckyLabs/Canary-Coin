@@ -6,8 +6,8 @@
   <title>Canary · $CANARY explorer</title>
   <meta name="description" content="Canary ($CANARY) is a post-quantum proof-of-work cryptocurrency. Live mainnet explorer: height, supply, lattice difficulty, quantum ladder, blocks, mempool, and community pool mining.">
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="styles.css?v=2">
-  <script src="explorer.js?v=2" defer></script>
+  <link rel="stylesheet" href="styles.css?v=3">
+  <script src="explorer.js?v=3" defer></script>
 </head>
 <body>
   <header class="site-header" id="site-header">
@@ -102,7 +102,7 @@
         </article>
         <article class="kpi">
           <p class="eyebrow">Circulating</p>
-          <p class="kpi-value" id="ex-circ">—</p>
+          <p class="kpi-value kpi-amount" id="ex-circ">—</p>
           <p class="kpi-foot" id="ex-height"></p>
         </article>
         <article class="kpi">
@@ -120,16 +120,29 @@
           <p class="kpi-value" id="kpi-ladder">—</p>
           <p class="kpi-foot" id="kpi-ladder-foot"></p>
         </article>
-        <article class="kpi">
+        <article class="kpi kpi-supply-card">
           <p class="eyebrow">Supply</p>
-          <p class="kpi-value kpi-supply" id="kpi-supply">—</p>
-          <p class="kpi-foot" id="kpi-supply-foot">Circulating · maturing · ladder · burned</p>
+          <p class="kpi-value kpi-amount" id="kpi-supply">—</p>
+          <dl class="kpi-split" id="kpi-supply-split">
+            <div>
+              <dt>Maturing</dt>
+              <dd id="kpi-maturing">—</dd>
+            </div>
+            <div>
+              <dt>Ladder</dt>
+              <dd id="kpi-ladder-supply">—</dd>
+            </div>
+            <div>
+              <dt>Burned</dt>
+              <dd id="kpi-burned">—</dd>
+            </div>
+          </dl>
         </article>
       </section>
 
       <section class="hero supply-card">
         <p class="eyebrow">Circulating</p>
-        <p class="balance" id="ex-circ-hero"></p>
+        <p class="balance kpi-amount" id="ex-circ-hero"></p>
         <p class="hero-foot" id="ex-tip"></p>
         <div class="meter" id="ex-meter"></div>
         <div class="legend" id="ex-legend"></div>
