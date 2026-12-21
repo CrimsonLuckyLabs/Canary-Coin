@@ -195,13 +195,11 @@ pub fn in_lattice(lat: &Lattice, v: &[i64]) -> bool {
     true
 }
 
-pub fn verify(
+fn check_vector_shape(
     seed: &[u8],
     dimension: u16,
     f_millis: u32,
     vector: &[i64],
-    block_hash: &Hash,
-    lottery_target: &Hash,
 ) -> Result<(), PowError> {
     if vector.iter().any(|c| c.unsigned_abs() > 1_000_000) {
         return Err(PowError::NotShort);
@@ -222,12 +220,43 @@ pub fn verify(
     if !within_bound(vector, dimension, lat.q, f_millis) {
         return Err(PowError::NotShort);
     }
+    Ok(())
+}
+
+pub fn verify(
+    seed: &[u8],
+    dimension: u16,
+    f_millis: u32,
+    vector: &[i64],
+    block_hash: &Hash,
+    lottery_target: &Hash,
+) -> Result<(), PowError> {
+    check_vector_shape(seed, dimension, f_millis, vector)?;
     // One ticket: only the vector this search returns is valid. A second
     // short vector of the same lattice fails here.
     match find_vector(seed, dimension, f_millis) {
         Some(canonical) if canonical == vector => {}
         _ => return Err(PowError::NotMember),
     }
+    if !block_hash.below_target(lottery_target) {
+        return Err(PowError::Lottery);
+    }
+    Ok(())
+}
+
+/// Cheap proof checks for a block that was already accepted and stored.
+/// Lattice membership, the norm bound, and the lottery still run. The
+/// integer LLL search is skipped: that search is what made replaying
+/// `chain.redb` take minutes. Untrusted blocks still go through [`verify`].
+pub fn verify_stored(
+    seed: &[u8],
+    dimension: u16,
+    f_millis: u32,
+    vector: &[i64],
+    block_hash: &Hash,
+    lottery_target: &Hash,
+) -> Result<(), PowError> {
+    check_vector_shape(seed, dimension, f_millis, vector)?;
     if !block_hash.below_target(lottery_target) {
         return Err(PowError::Lottery);
     }
@@ -578,10 +607,15 @@ mod tests {
         let easy = Hash([0xff; 32]);
         let hash = Hash([0x01; 32]);
         verify(seed, dim, f, &v, &hash, &easy).unwrap();
+        verify_stored(seed, dim, f, &v, &hash, &easy).unwrap();
         let mut bad = v.clone();
         bad[0] = bad[0].saturating_add(1);
         assert_eq!(
             verify(seed, dim, f, &bad, &hash, &easy),
+            Err(PowError::NotMember)
+        );
+        assert_eq!(
+            verify_stored(seed, dim, f, &bad, &hash, &easy),
             Err(PowError::NotMember)
         );
         let mut neg = v.clone();

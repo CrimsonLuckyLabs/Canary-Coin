@@ -1,4 +1,9 @@
 [[permission]]
 identifier = "allow-read-rpc-cookie"
-description = "Lets the window read the local node cookie from the app data directory."
-commands.allow = ["read_rpc_cookie"]
+description = "Lets the window read the local node cookie and startup status."
+commands.allow = ["read_rpc_cookie", "node_status", "ensure_node"]
+
+[[permission]]
+identifier = "allow-desktop-helpers"
+description = "Lets the window copy diagnostics, open the log folder, and check for updates."
+commands.allow = ["copy_diagnostics", "open_log_folder", "check_update"]

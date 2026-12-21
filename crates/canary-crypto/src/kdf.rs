@@ -51,6 +51,19 @@ pub fn subseed(master: &[u8; 64], scheme: SchemeId, index: u32) -> [u8; 32] {
     out
 }
 
+/// HD receive (`chain` 0) and change (`chain` 1) sub-seeds.
+/// Domain-separated from [`subseed`], so a restored legacy wallet still finds
+/// every address derived before this split.
+pub fn subseed_hd(master: &[u8; 64], scheme: SchemeId, chain: u8, index: u32) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    shake256(
+        b"canary-subseed-v2",
+        &[master, &[scheme as u8], &[chain], &index.to_le_bytes()],
+        &mut out,
+    );
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,5 +84,10 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert_ne!(a, d);
+        let receive = subseed_hd(&seed, SchemeId::Falcon512, 0, 0);
+        let change = subseed_hd(&seed, SchemeId::Falcon512, 1, 0);
+        assert_ne!(receive, a);
+        assert_ne!(receive, change);
+        assert_eq!(receive, subseed_hd(&seed, SchemeId::Falcon512, 0, 0));
     }
 }

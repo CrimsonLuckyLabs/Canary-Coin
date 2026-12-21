@@ -3,12 +3,17 @@
 //! that secret; there is no silent fallback to an OS-random key.
 //!
 //! Fees are feathers per byte of the canonical transaction encoding.
+//!
+//! New addresses use two HD chains: external receive (`chain` 0) and internal
+//! change (`chain` 1). Older `wallet.json` files keep their sequential
+//! `canary-subseed-v1` addresses. Those legacy keys still load, count toward
+//! the balance, and spend.
 
 use canary_consensus::{sighash, Chain, OutPoint, Script, Tx, TxIn, TxOut, UtxoEntry, Witness};
 use canary_crypto::{
     address_for, backup_hash, decode_address, decrypt_blob, encrypt_blob, keygen, max_sig_len,
-    mnemonic_from_phrase, new_mnemonic, pk_hash, public_len, sign, subseed, AddressKind,
-    EncryptedBlob, KdfParams, Keypair,
+    mnemonic_from_phrase, new_mnemonic, pk_hash, public_len, sign, subseed, subseed_hd,
+    AddressKind, EncryptedBlob, KdfParams, Keypair,
 };
 use canary_primitives::{fee_feathers, parse_coin, Hash, SchemeId, FEATHERS_PER_CANARY};
 use serde::{Deserialize, Serialize};
@@ -16,6 +21,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use thiserror::Error;
 use zeroize::Zeroizing;
+
+/// External receive chain. Shown on the Receive screen and given to payers.
+pub const HD_RECEIVE: u8 = 0;
+/// Internal change chain. Never used as the displayed receive address.
+pub const HD_CHANGE: u8 = 1;
+/// Cache tag for addresses derived with the original sequential sub-seed.
+const LEGACY_CHAIN: u8 = 255;
 
 #[derive(Debug, Error)]
 pub enum WalletError {
@@ -29,6 +41,17 @@ pub enum WalletError {
     Funds,
 }
 
+/// One address this wallet can watch and spend.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AddressRecord {
+    pub address: String,
+    /// `receive`, `change`, or `legacy`.
+    pub kind: String,
+    pub scheme: String,
+    pub label: String,
+    pub index: u32,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Known {
     index: u32,
@@ -36,6 +59,18 @@ struct Known {
     address: String,
     pk_hash: [u8; 32],
     backup_hash: [u8; 32],
+    /// `receive`, `change`, or `legacy`. Missing on wallets written before the split.
+    #[serde(default = "default_kind")]
+    kind: String,
+    /// `0` receive, `1` change. Missing means the original sequential derivation.
+    #[serde(default)]
+    hd_chain: Option<u8>,
+    #[serde(default)]
+    label: String,
+}
+
+fn default_kind() -> String {
+    "legacy".into()
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -55,6 +90,15 @@ struct Meta {
     /// Chain height covered by the last rescan. Missing on older wallets.
     #[serde(default)]
     scanned_height: Option<u64>,
+    /// Next external receive index on the HD receive chain.
+    #[serde(default)]
+    next_receive: u32,
+    /// Next internal change index on the HD change chain.
+    #[serde(default)]
+    next_change: u32,
+    /// Pinned mining payout. Sends and change never rewrite this.
+    #[serde(default)]
+    mining_payout: Option<String>,
 }
 
 fn default_hrp() -> String {
@@ -75,7 +119,7 @@ struct FileBody {
 struct Opened {
     phrase: Zeroizing<String>,
     passphrase: Zeroizing<String>,
-    cache: HashMap<(u8, u32), Keypair>,
+    cache: HashMap<(u8, u8, u32), Keypair>,
 }
 
 pub struct Wallet {
@@ -246,14 +290,25 @@ impl Wallet {
         amount_feathers: u64,
         skip: &HashSet<OutPoint>,
     ) -> Result<(u64, u64, u64, u64), WalletError> {
+        self.preview_scheme(chain, amount_feathers, skip, None)
+    }
+
+    pub fn preview_scheme(
+        &self,
+        chain: &Chain,
+        amount_feathers: u64,
+        skip: &HashSet<OutPoint>,
+        scheme: Option<SchemeId>,
+    ) -> Result<(u64, u64, u64, u64), WalletError> {
         let rate = chain.params().relay_fee_feathers_per_byte;
+        let only = self.spend_scheme(chain, amount_feathers, skip, scheme)?;
         let mut need = if amount_feathers == u64::MAX {
             u64::MAX
         } else {
             amount_feathers.saturating_add(1)
         };
         for _ in 0..8 {
-            let inputs = self.gather(chain, None, need, skip)?;
+            let inputs = self.gather(chain, only, need, skip)?;
             if inputs.is_empty() {
                 return Err(WalletError::Funds);
             }
@@ -278,25 +333,106 @@ impl Wallet {
         Err(WalletError::Funds)
     }
 
+    /// Next external receive address on the active HD receive chain.
     pub fn new_address(&mut self, scheme: SchemeId) -> Result<String, WalletError> {
-        let index = self.meta.next_index;
-        self.meta.next_index += 1;
-        let known = self.known_for(scheme, index)?;
+        let index = self.meta.next_receive;
+        self.meta.next_receive = self.meta.next_receive.saturating_add(1);
+        let known = self.known_hd(scheme, HD_RECEIVE, index, "receive")?;
         let address = known.address.clone();
         self.meta.known.push(known);
+        if self.meta.mining_payout.is_none() {
+            self.meta.mining_payout = Some(address.clone());
+        }
         Ok(address)
     }
 
+    /// Script of the current receive address. A send that creates change does
+    /// not move this script.
     pub fn receive_script(&mut self) -> Result<Script, WalletError> {
-        if self.meta.known.is_empty() {
+        if self.receive_known().is_none() {
             self.new_address(SchemeId::Falcon512)?;
         }
-        let last = self.meta.known.last().unwrap().clone();
-        Ok(script_of(&last))
+        let known = self
+            .receive_known()
+            .cloned()
+            .ok_or_else(|| WalletError::Message("no receive address".into()))?;
+        Ok(script_of(&known))
     }
 
+    /// Current receive address. Change addresses are never returned here.
     pub fn last_address(&self) -> Option<String> {
-        self.meta.known.last().map(|known| known.address.clone())
+        self.receive_address()
+    }
+
+    pub fn receive_address(&self) -> Option<String> {
+        self.receive_known().map(|known| known.address.clone())
+    }
+
+    fn receive_known(&self) -> Option<&Known> {
+        if let Some(known) = self
+            .meta
+            .known
+            .iter()
+            .rev()
+            .find(|known| known.kind == "receive")
+        {
+            return Some(known);
+        }
+        // Legacy wallets never tagged receive vs change. The first saved
+        // address is the original receive; later entries are often change.
+        self.meta.known.first()
+    }
+
+    pub fn mining_payout(&self) -> Option<String> {
+        self.meta
+            .mining_payout
+            .clone()
+            .or_else(|| self.receive_address())
+    }
+
+    pub fn set_mining_payout(&mut self, address: &str) -> Result<(), WalletError> {
+        let _ = script_from_address(address)?;
+        if !self.meta.known.iter().any(|known| known.address == address) {
+            return Err(WalletError::Message(
+                "mining payout must be an address this wallet already holds".into(),
+            ));
+        }
+        self.meta.mining_payout = Some(address.to_string());
+        Ok(())
+    }
+
+    pub fn mining_script(&mut self) -> Result<Script, WalletError> {
+        if let Some(address) = self.mining_payout() {
+            return script_from_address(&address);
+        }
+        self.receive_script()
+    }
+
+    pub fn set_label(&mut self, address: &str, label: &str) -> Result<(), WalletError> {
+        let known = self
+            .meta
+            .known
+            .iter_mut()
+            .find(|known| known.address == address)
+            .ok_or_else(|| WalletError::Message("unknown address".into()))?;
+        known.label = label.trim().to_string();
+        Ok(())
+    }
+
+    pub fn address_records(&self) -> Vec<AddressRecord> {
+        self.meta
+            .known
+            .iter()
+            .map(|known| AddressRecord {
+                address: known.address.clone(),
+                kind: display_kind(known),
+                scheme: SchemeId::from_u8(known.scheme)
+                    .unwrap_or(SchemeId::Falcon512)
+                    .to_string(),
+                label: known.label.clone(),
+                index: known.index,
+            })
+            .collect()
     }
 
     pub fn scripts(&self) -> Vec<Script> {
@@ -333,15 +469,47 @@ impl Wallet {
     /// Rebuild receive and change addresses by trying indexes until 20 in a
     /// row never appear in `seen`. `seen` is every output script on the chain
     /// and in the mempool. Indexes the user already saved are kept.
+    ///
+    /// Three spaces are scanned: the original sequential derivation used by
+    /// older wallets, then the HD receive chain, then the HD change chain.
     pub fn rescan_scripts(&mut self, seen: &HashSet<Script>) -> Result<u32, WalletError> {
+        let schemes = schemes_present(seen);
+        let mut added = 0u32;
+        added += self.scan_legacy(seen, &schemes)?;
+        added += self.scan_hd(seen, HD_RECEIVE, "receive", &schemes)?;
+        added += self.scan_hd(seen, HD_CHANGE, "change", &schemes)?;
+        self.meta.known.sort_by_key(|known| {
+            (
+                known.hd_chain.unwrap_or(LEGACY_CHAIN),
+                known.index,
+                known.scheme,
+            )
+        });
+        self.meta.scanned = true;
+        if self.meta.mining_payout.is_none() {
+            self.meta.mining_payout = self.receive_address();
+        }
+        Ok(added)
+    }
+
+    fn scan_legacy(
+        &mut self,
+        seen: &HashSet<Script>,
+        schemes: &[SchemeId],
+    ) -> Result<u32, WalletError> {
         let mut found = Vec::new();
         let mut gap = 0u32;
         let mut index = 0u32;
         let mut last_used = 0u32;
+        let mut warmed_until = 0u32;
         while gap < 20 && index < 10_000 {
+            if index >= warmed_until {
+                self.warm_scan_keys(schemes, None, index, 20)?;
+                warmed_until = index.saturating_add(20);
+            }
             let mut hit = None;
-            for scheme in SchemeId::all() {
-                let known = self.known_for(scheme, index)?;
+            for scheme in schemes {
+                let known = self.known_legacy(*scheme, index)?;
                 if seen.contains(&script_of(&known)) {
                     hit = Some(known);
                     break;
@@ -356,6 +524,58 @@ impl Wallet {
             }
             index += 1;
         }
+        let added = self.absorb(found);
+        if last_used > self.meta.next_index {
+            self.meta.next_index = last_used;
+        }
+        Ok(added)
+    }
+
+    fn scan_hd(
+        &mut self,
+        seen: &HashSet<Script>,
+        chain: u8,
+        kind: &str,
+        schemes: &[SchemeId],
+    ) -> Result<u32, WalletError> {
+        let mut found = Vec::new();
+        let mut gap = 0u32;
+        let mut index = 0u32;
+        let mut last_used = 0u32;
+        let mut warmed_until = 0u32;
+        while gap < 20 && index < 10_000 {
+            if index >= warmed_until {
+                self.warm_scan_keys(schemes, Some(chain), index, 20)?;
+                warmed_until = index.saturating_add(20);
+            }
+            let mut hit = None;
+            for scheme in schemes {
+                let known = self.known_hd(*scheme, chain, index, kind)?;
+                if seen.contains(&script_of(&known)) {
+                    hit = Some(known);
+                    break;
+                }
+            }
+            if let Some(known) = hit {
+                found.push(known);
+                last_used = index + 1;
+                gap = 0;
+            } else {
+                gap += 1;
+            }
+            index += 1;
+        }
+        let added = self.absorb(found);
+        if chain == HD_RECEIVE && last_used > self.meta.next_receive {
+            self.meta.next_receive = last_used;
+        }
+        if chain == HD_CHANGE && last_used > self.meta.next_change {
+            self.meta.next_change = last_used;
+        }
+        Ok(added)
+    }
+
+    fn absorb(&mut self, found: Vec<Known>) -> u32 {
         let mut added = 0u32;
         for known in found {
             if self
@@ -369,12 +589,7 @@ impl Wallet {
             self.meta.known.push(known);
             added += 1;
         }
-        self.meta.known.sort_by_key(|known| known.index);
-        if last_used > self.meta.next_index {
-            self.meta.next_index = last_used;
-        }
-        self.meta.scanned = true;
-        Ok(added)
+        added
     }
 
     pub fn rescan(&mut self, chain: &Chain) -> Result<u32, WalletError> {
@@ -400,6 +615,31 @@ impl Wallet {
             .fold(0u64, |a, b| a.saturating_add(b))
     }
 
+    /// Confirmed balance of each ladder scheme this wallet holds.
+    pub fn scheme_balances(&self, chain: &Chain) -> Vec<(SchemeId, u64)> {
+        let mut out = Vec::new();
+        for scheme in SchemeId::all() {
+            let mut feathers = 0u64;
+            for known in &self.meta.known {
+                if known.scheme != scheme as u8 {
+                    continue;
+                }
+                feathers = feathers.saturating_add(chain.balance(&script_of(known)));
+            }
+            if feathers > 0 {
+                out.push((scheme, feathers));
+            }
+        }
+        out
+    }
+
+    pub fn address_balance(&self, chain: &Chain, address: &str) -> Result<(u64, u32), WalletError> {
+        let script = script_from_address(address)?;
+        let utxos = chain.unspent(&script);
+        let feathers = utxos.iter().map(|(_, entry)| entry.value).sum();
+        Ok((feathers, utxos.len() as u32))
+    }
+
     /// Pay `amount` feathers to `address`. The fee is `relay_fee_feathers_per_byte` times the encoded size.
     pub fn send(
         &mut self,
@@ -413,6 +653,7 @@ impl Wallet {
             amount_feathers,
             false,
             &HashSet::new(),
+            None,
         )
     }
 
@@ -423,13 +664,31 @@ impl Wallet {
         amount: &str,
         skip: &HashSet<OutPoint>,
     ) -> Result<Tx, WalletError> {
+        self.send_canary_scheme(chain, address, amount, skip, None)
+    }
+
+    pub fn send_canary_scheme(
+        &mut self,
+        chain: &Chain,
+        address: &str,
+        amount: &str,
+        skip: &HashSet<OutPoint>,
+        scheme: Option<SchemeId>,
+    ) -> Result<Tx, WalletError> {
         let dest = script_from_address(address)?;
+        let only = if amount.trim() == "max" {
+            self.spend_scheme(chain, u64::MAX, skip, scheme)?
+        } else {
+            let feathers =
+                parse_coin(amount).map_err(|_| WalletError::Message("bad amount".into()))?;
+            self.spend_scheme(chain, feathers, skip, scheme)?
+        };
         if amount.trim() == "max" {
-            let inputs = self.gather(chain, None, u64::MAX, skip)?;
+            let inputs = self.gather(chain, only, u64::MAX, skip)?;
             return self.finish(chain, inputs, dest, None, false);
         }
         let feathers = parse_coin(amount).map_err(|_| WalletError::Message("bad amount".into()))?;
-        self.spend(chain, dest, feathers, false, skip)
+        self.spend(chain, dest, feathers, false, skip, only)
     }
 
     /// Move every unlocked Falcon-512 output to a fresh address on the next scheme.
@@ -455,6 +714,76 @@ impl Wallet {
         self.finish(chain, inputs, dest, None, force)
     }
 
+    fn spend_scheme(
+        &self,
+        chain: &Chain,
+        amount_feathers: u64,
+        skip: &HashSet<OutPoint>,
+        requested: Option<SchemeId>,
+    ) -> Result<Option<SchemeId>, WalletError> {
+        if let Some(scheme) = requested {
+            return Ok(Some(scheme));
+        }
+        let funded: Vec<SchemeId> = self
+            .scheme_balances_spendable(chain, skip)
+            .into_iter()
+            .filter(|(_, feathers)| *feathers > 0)
+            .map(|(scheme, _)| scheme)
+            .collect();
+        if funded.len() <= 1 {
+            return Ok(funded.first().copied());
+        }
+        if amount_feathers == u64::MAX {
+            return Err(WalletError::Message(
+                "this wallet holds more than one scheme; pick a scheme to send from".into(),
+            ));
+        }
+        let mut covering = Vec::new();
+        for scheme in &funded {
+            if self
+                .preview_scheme(chain, amount_feathers, skip, Some(*scheme))
+                .is_ok()
+            {
+                covering.push(*scheme);
+            }
+        }
+        if covering.len() == 1 {
+            return Ok(Some(covering[0]));
+        }
+        Err(WalletError::Message(
+            "this wallet holds more than one scheme; pick a scheme to send from".into(),
+        ))
+    }
+
+    fn scheme_balances_spendable(
+        &self,
+        chain: &Chain,
+        skip: &HashSet<OutPoint>,
+    ) -> Vec<(SchemeId, u64)> {
+        let mut out = Vec::new();
+        for scheme in SchemeId::all() {
+            let mut feathers = 0u64;
+            for known in &self.meta.known {
+                if known.scheme != scheme as u8 {
+                    continue;
+                }
+                for (op, entry) in chain.unspent(&script_of(known)) {
+                    if skip.contains(&op) {
+                        continue;
+                    }
+                    if entry.coinbase
+                        && chain.height() - entry.height < chain.params().coinbase_maturity
+                    {
+                        continue;
+                    }
+                    feathers = feathers.saturating_add(entry.value);
+                }
+            }
+            out.push((scheme, feathers));
+        }
+        out
+    }
+
     fn spend(
         &mut self,
         chain: &Chain,
@@ -462,8 +791,9 @@ impl Wallet {
         amount: u64,
         emergency: bool,
         skip: &HashSet<OutPoint>,
+        scheme: Option<SchemeId>,
     ) -> Result<Tx, WalletError> {
-        let inputs = self.collect(chain, None, amount.saturating_add(100_000), skip)?;
+        let inputs = self.collect(chain, scheme, amount.saturating_add(100_000), skip)?;
         self.finish(chain, inputs, dest, Some(amount), emergency)
     }
 
@@ -496,8 +826,9 @@ impl Wallet {
         if emergency && !backup_allowed(chain, scheme) {
             return Err(WalletError::NotRed);
         }
-        let change_known = self.known_for(scheme, self.meta.next_index)?;
-        self.meta.next_index += 1;
+        let change_index = self.meta.next_change;
+        self.meta.next_change = self.meta.next_change.saturating_add(1);
+        let change_known = self.known_hd(scheme, HD_CHANGE, change_index, "change")?;
         let change_script = script_of(&change_known);
         let estimate = estimated_size(inputs.len(), 2, scheme);
         let mut fee =
@@ -577,7 +908,8 @@ impl Wallet {
                 .ok_or_else(|| WalletError::Message("scheme".into()))?;
             let msg = sighash(&chain.genesis(), &tx, index, entry.value, &entry.script);
             if emergency {
-                let backup = self.keypair(SchemeId::SlhDsaShake128s, known.index)?;
+                let backup =
+                    self.keypair(SchemeId::SlhDsaShake128s, known.index, known.hd_chain)?;
                 let sig = sign(SchemeId::SlhDsaShake128s, &backup.secret, &msg.0)
                     .map_err(|e| WalletError::Message(e.to_string()))?;
                 tx.inputs[index].witness = Witness::Emergency {
@@ -585,7 +917,7 @@ impl Wallet {
                     signature: sig,
                 };
             } else {
-                let key = self.keypair(scheme, known.index)?;
+                let key = self.keypair(scheme, known.index, known.hd_chain)?;
                 let sig = sign(scheme, &key.secret, &msg.0)
                     .map_err(|e| WalletError::Message(e.to_string()))?;
                 tx.inputs[index].witness = Witness::Standard {
@@ -648,9 +980,29 @@ impl Wallet {
         Ok(out)
     }
 
-    fn known_for(&mut self, scheme: SchemeId, index: u32) -> Result<Known, WalletError> {
-        let primary = self.keypair(scheme, index)?;
-        let backup = self.keypair(SchemeId::SlhDsaShake128s, index)?;
+    fn known_legacy(&mut self, scheme: SchemeId, index: u32) -> Result<Known, WalletError> {
+        self.known_from(scheme, index, None, "legacy")
+    }
+
+    fn known_hd(
+        &mut self,
+        scheme: SchemeId,
+        chain: u8,
+        index: u32,
+        kind: &str,
+    ) -> Result<Known, WalletError> {
+        self.known_from(scheme, index, Some(chain), kind)
+    }
+
+    fn known_from(
+        &mut self,
+        scheme: SchemeId,
+        index: u32,
+        hd_chain: Option<u8>,
+        kind: &str,
+    ) -> Result<Known, WalletError> {
+        let primary = self.keypair(scheme, index, hd_chain)?;
+        let backup = self.keypair(SchemeId::SlhDsaShake128s, index, hd_chain)?;
         let pk = pk_hash(scheme, &primary.public);
         let bak = backup_hash(&backup.public);
         let hrp = if self.meta.hrp.is_empty() {
@@ -666,21 +1018,129 @@ impl Wallet {
             address,
             pk_hash: pk.0,
             backup_hash: bak.0,
+            kind: kind.to_string(),
+            hd_chain,
+            label: String::new(),
         })
     }
 
-    fn keypair(&mut self, scheme: SchemeId, index: u32) -> Result<Keypair, WalletError> {
+    /// Derive the next gap window on several threads. Restore otherwise waits
+    /// on one SLH backup key at a time.
+    fn warm_scan_keys(
+        &mut self,
+        schemes: &[SchemeId],
+        hd_chain: Option<u8>,
+        from: u32,
+        count: u32,
+    ) -> Result<(), WalletError> {
+        if schemes.is_empty() || count == 0 {
+            return Ok(());
+        }
+        let mut jobs = Vec::new();
+        let end = from.saturating_add(count).min(10_000);
+        for index in from..end {
+            for scheme in schemes {
+                jobs.push((*scheme, index));
+            }
+            if !schemes
+                .iter()
+                .any(|scheme| *scheme == SchemeId::SlhDsaShake128s)
+            {
+                jobs.push((SchemeId::SlhDsaShake128s, index));
+            }
+        }
+        self.derive_missing(hd_chain, jobs)
+    }
+
+    fn derive_missing(
+        &mut self,
+        hd_chain: Option<u8>,
+        jobs: Vec<(SchemeId, u32)>,
+    ) -> Result<(), WalletError> {
+        let tag = hd_chain.unwrap_or(LEGACY_CHAIN);
+        let opened = self.opened.as_ref().ok_or(WalletError::Locked)?;
+        let missing: Vec<(SchemeId, u32)> = jobs
+            .into_iter()
+            .filter(|(scheme, index)| !opened.cache.contains_key(&(*scheme as u8, tag, *index)))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mnemonic = mnemonic_from_phrase(&opened.phrase)
+            .map_err(|e| WalletError::Message(e.to_string()))?;
+        let master = mnemonic.to_seed(&opened.passphrase);
+        let master_bytes = *master;
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 8)
+            .min(missing.len());
+        let chunk = missing.len().div_ceil(workers);
+        let mut produced = Vec::new();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for part in missing.chunks(chunk) {
+                let part = part.to_vec();
+                handles.push(scope.spawn(move || {
+                    let mut out = Vec::with_capacity(part.len());
+                    for (scheme, index) in part {
+                        let seed = match hd_chain {
+                            Some(chain) => subseed_hd(&master_bytes, scheme, chain, index),
+                            None => subseed(&master_bytes, scheme, index),
+                        };
+                        let kp = keygen(scheme, &seed)
+                            .map_err(|e| WalletError::Message(e.to_string()))?;
+                        out.push((scheme, index, kp));
+                    }
+                    Ok::<_, WalletError>(out)
+                }));
+            }
+            for handle in handles {
+                let batch = handle
+                    .join()
+                    .map_err(|_| WalletError::Message("key derivation thread panicked".into()))??;
+                produced.push(batch);
+            }
+            Ok::<_, WalletError>(())
+        })?;
         let opened = self.opened.as_mut().ok_or(WalletError::Locked)?;
-        if let Some(hit) = opened.cache.get(&(scheme as u8, index)) {
+        for batch in produced {
+            for (scheme, index, kp) in batch {
+                opened.cache.insert((scheme as u8, tag, index), kp);
+            }
+        }
+        Ok(())
+    }
+
+    fn keypair(
+        &mut self,
+        scheme: SchemeId,
+        index: u32,
+        hd_chain: Option<u8>,
+    ) -> Result<Keypair, WalletError> {
+        let tag = hd_chain.unwrap_or(LEGACY_CHAIN);
+        let opened = self.opened.as_mut().ok_or(WalletError::Locked)?;
+        if let Some(hit) = opened.cache.get(&(scheme as u8, tag, index)) {
             return Ok(hit.clone());
         }
         let mnemonic = mnemonic_from_phrase(&opened.phrase)
             .map_err(|e| WalletError::Message(e.to_string()))?;
         let master = mnemonic.to_seed(&opened.passphrase);
-        let seed = subseed(&master, scheme, index);
+        let seed = match hd_chain {
+            Some(chain) => subseed_hd(&master, scheme, chain, index),
+            None => subseed(&master, scheme, index),
+        };
         let kp = keygen(scheme, &seed).map_err(|e| WalletError::Message(e.to_string()))?;
-        opened.cache.insert((scheme as u8, index), kp.clone());
+        opened.cache.insert((scheme as u8, tag, index), kp.clone());
         Ok(kp)
+    }
+}
+
+fn display_kind(known: &Known) -> String {
+    match known.kind.as_str() {
+        "receive" => "Receive".into(),
+        "change" => "Change".into(),
+        _ => "Legacy".into(),
     }
 }
 
@@ -691,6 +1151,19 @@ fn seed_tag(master: &[u8]) -> String {
 fn backup_allowed(chain: &Chain, scheme: SchemeId) -> bool {
     let status = chain.canary().status(chain.params());
     status == canary_consensus::CanaryStatus::Red || chain.canary().disabled[scheme as u8 as usize]
+}
+
+/// Schemes that actually appear in `seen`. A gap scan does not derive a scheme
+/// the chain never paid, which keeps restore from spending minutes on SLH keys.
+fn schemes_present(seen: &HashSet<Script>) -> Vec<SchemeId> {
+    SchemeId::all()
+        .into_iter()
+        .filter(|scheme| {
+            seen.iter().any(|script| {
+                matches!(script, Script::PayToKey { scheme: found, .. } if found == scheme)
+            })
+        })
+        .collect()
 }
 
 fn script_of(known: &Known) -> Script {
@@ -811,12 +1284,16 @@ mod tests {
         bob.set_hrp(params.hrp);
         let dest = bob.new_address(SchemeId::Falcon512).unwrap();
         let tx = wallet.send(&chain, &dest, 1_000_000).unwrap();
-        let change = wallet.last_address().unwrap();
+        assert_eq!(wallet.last_address().as_deref(), Some(receive.as_str()));
+        let change = wallet
+            .address_records()
+            .into_iter()
+            .find(|row| row.kind == "Change")
+            .expect("change address")
+            .address;
         assert_ne!(change, receive);
         let time = chain.tip_time() + params.target_spacing_ms;
-        let block = chain
-            .mine(script, 3, time, vec![tx], 48)
-            .unwrap();
+        let block = chain.mine(script, 3, time, vec![tx], 48).unwrap();
         let now = block.header.time;
         chain.consider(block, now).unwrap();
         let left = wallet.balance(&chain);
@@ -835,5 +1312,207 @@ mod tests {
         let fresh = restored.new_address(SchemeId::Falcon512).unwrap();
         assert_ne!(fresh, change);
         assert_ne!(fresh, receive);
+    }
+
+    #[test]
+    fn send_does_not_hijack_receive_or_mining_payout() {
+        use canary_consensus::{Chain, NetworkParams};
+
+        let params = NetworkParams::devnet();
+        let mut chain = Chain::open(params.clone());
+        let (mut wallet, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        wallet.set_hrp(params.hrp);
+        let receive = wallet.new_address(SchemeId::Falcon512).unwrap();
+        wallet.set_mining_payout(&receive).unwrap();
+        let script = script_from_address(&receive).unwrap();
+        for extra in 1..3 {
+            let time = chain.tip_time() + params.target_spacing_ms;
+            let block = chain.mine(script.clone(), extra, time, vec![], 48).unwrap();
+            chain.consider(block.clone(), block.header.time).unwrap();
+        }
+        let (mut bob, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        bob.set_hrp(params.hrp);
+        let dest = bob.new_address(SchemeId::Falcon512).unwrap();
+        let _ = wallet.send(&chain, &dest, 1_000_000).unwrap();
+        assert_eq!(wallet.receive_address().as_deref(), Some(receive.as_str()));
+        assert_eq!(wallet.last_address().as_deref(), Some(receive.as_str()));
+        assert_eq!(wallet.mining_payout().as_deref(), Some(receive.as_str()));
+        assert_eq!(
+            wallet.receive_script().unwrap(),
+            script_from_address(&receive).unwrap()
+        );
+        let kinds: Vec<_> = wallet
+            .address_records()
+            .into_iter()
+            .map(|row| row.kind)
+            .collect();
+        assert!(kinds.iter().any(|kind| kind == "Receive"));
+        assert!(kinds.iter().any(|kind| kind == "Change"));
+    }
+
+    #[test]
+    fn mining_payout_stays_pinned_after_a_new_receive_address() {
+        let (mut wallet, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        let first = wallet.new_address(SchemeId::Falcon512).unwrap();
+        wallet.set_mining_payout(&first).unwrap();
+        let second = wallet.new_address(SchemeId::Falcon512).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(wallet.receive_address().as_deref(), Some(second.as_str()));
+        assert_eq!(wallet.mining_payout().as_deref(), Some(first.as_str()));
+        wallet.set_label(&first, "payroll").unwrap();
+        let labeled = wallet
+            .address_records()
+            .into_iter()
+            .find(|row| row.address == first)
+            .unwrap();
+        assert_eq!(labeled.label, "payroll");
+        assert_eq!(labeled.kind, "Receive");
+    }
+
+    #[test]
+    fn legacy_wallet_json_still_loads_and_spends() {
+        use canary_consensus::{Chain, NetworkParams};
+        use canary_crypto::{
+            address_for, backup_hash, keygen, mnemonic_from_phrase, pk_hash, subseed, AddressKind,
+        };
+
+        let params = NetworkParams::devnet();
+        let (mut wallet, phrase) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        wallet.set_hrp(params.hrp);
+        let mnemonic = mnemonic_from_phrase(&phrase).unwrap();
+        let master = mnemonic.to_seed("");
+        let primary = keygen(
+            SchemeId::Falcon512,
+            &subseed(&master, SchemeId::Falcon512, 0),
+        )
+        .unwrap();
+        let backup = keygen(
+            SchemeId::SlhDsaShake128s,
+            &subseed(&master, SchemeId::SlhDsaShake128s, 0),
+        )
+        .unwrap();
+        let pk = pk_hash(SchemeId::Falcon512, &primary.public);
+        let bak = backup_hash(&backup.public);
+        let legacy = address_for(
+            params.hrp,
+            AddressKind::Standard,
+            SchemeId::Falcon512,
+            pk,
+            bak,
+        )
+        .unwrap();
+        wallet.meta.known.push(Known {
+            index: 0,
+            scheme: 0,
+            address: legacy.clone(),
+            pk_hash: pk.0,
+            backup_hash: bak.0,
+            kind: "legacy".into(),
+            hd_chain: None,
+            label: String::new(),
+        });
+        wallet.meta.next_index = 1;
+        let dir = std::env::temp_dir().join(format!("canary-legacy-wallet-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("wallet.json");
+        wallet.save(&path).unwrap();
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        if let Some(meta) = raw.get_mut("meta") {
+            meta.as_object_mut().unwrap().remove("next_receive");
+            meta.as_object_mut().unwrap().remove("next_change");
+            meta.as_object_mut().unwrap().remove("mining_payout");
+            if let Some(known) = meta.get_mut("known").and_then(|v| v.as_array_mut()) {
+                for entry in known {
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.remove("kind");
+                        obj.remove("hd_chain");
+                        obj.remove("label");
+                    }
+                }
+            }
+        }
+        std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+        let mut loaded = Wallet::load(&path).unwrap();
+        loaded.unlock("pw").unwrap();
+        loaded.set_hrp(params.hrp);
+        assert_eq!(loaded.receive_address().as_deref(), Some(legacy.as_str()));
+        assert_eq!(loaded.address_records()[0].kind, "Legacy");
+
+        let mut chain = Chain::open(params.clone());
+        let script = script_from_address(&legacy).unwrap();
+        for extra in 1..3 {
+            let time = chain.tip_time() + params.target_spacing_ms;
+            let block = chain.mine(script.clone(), extra, time, vec![], 48).unwrap();
+            chain.consider(block.clone(), block.header.time).unwrap();
+        }
+        assert!(loaded.balance(&chain) > 0);
+        let (mut bob, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        bob.set_hrp(params.hrp);
+        let dest = bob.new_address(SchemeId::Falcon512).unwrap();
+        let tx = loaded.send(&chain, &dest, 1_000_000).unwrap();
+        assert_eq!(loaded.receive_address().as_deref(), Some(legacy.as_str()));
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain.mine(script, 3, time, vec![tx], 48).unwrap();
+        chain.consider(block.clone(), block.header.time).unwrap();
+        assert!(loaded.balance(&chain) > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_scheme_balance_and_send_stay_on_one_scheme() {
+        use canary_consensus::{Chain, NetworkParams};
+
+        let params = NetworkParams::devnet();
+        let mut chain = Chain::open(params.clone());
+        let (mut wallet, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        wallet.set_hrp(params.hrp);
+        let falcon = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let mldsa = wallet.new_address(SchemeId::MlDsa65).unwrap();
+        let falcon_script = script_from_address(&falcon).unwrap();
+        let mldsa_script = script_from_address(&mldsa).unwrap();
+        for extra in 1..3 {
+            let time = chain.tip_time() + params.target_spacing_ms;
+            let block = chain
+                .mine(falcon_script.clone(), extra, time, vec![], 48)
+                .unwrap();
+            chain.consider(block.clone(), block.header.time).unwrap();
+        }
+        for extra in 3..5 {
+            let time = chain.tip_time() + params.target_spacing_ms;
+            let block = chain
+                .mine(mldsa_script.clone(), extra, time, vec![], 48)
+                .unwrap();
+            chain.consider(block.clone(), block.header.time).unwrap();
+        }
+        let schemes = wallet.scheme_balances(&chain);
+        assert_eq!(schemes.len(), 2, "{schemes:?}");
+        let (mut bob, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        bob.set_hrp(params.hrp);
+        let dest = bob.new_address(SchemeId::Falcon512).unwrap();
+        let mixed = wallet.send_canary(&chain, &dest, "0.01", &HashSet::new());
+        assert!(mixed.is_err(), "mixed schemes need a picker");
+        let tx = wallet
+            .send_canary_scheme(
+                &chain,
+                &dest,
+                "0.01",
+                &HashSet::new(),
+                Some(SchemeId::Falcon512),
+            )
+            .unwrap();
+        for input in &tx.inputs {
+            match &input.witness {
+                canary_consensus::Witness::Standard { scheme, .. } => {
+                    assert_eq!(*scheme, SchemeId::Falcon512);
+                }
+                other => panic!("unexpected witness {other:?}"),
+            }
+        }
+        let preview = wallet
+            .preview_scheme(&chain, 1_000_000, &HashSet::new(), Some(SchemeId::MlDsa65))
+            .unwrap();
+        assert!(preview.0 > 0);
     }
 }

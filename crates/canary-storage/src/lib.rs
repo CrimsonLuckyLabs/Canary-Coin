@@ -4,9 +4,11 @@
 //!
 //! Witnesses are kept. Deleting them would make the witness commitment fail
 //! on the next load, so the node would refuse its own history. A rewritten
-//! block still has to pass that commitment, the UTXO commitment, and the
-//! proof of work. Rewriting the whole chain with fresh proof of work is
-//! still possible for whoever can write this file.
+//! block still has to pass that commitment, the UTXO commitment, parent
+//! linkage, and the cheap proof checks. The integer lattice search is not
+//! re-run for blocks already on disk. Untrusted blocks still get the full
+//! search. Rewriting the whole chain is still possible for whoever can
+//! write this file.
 
 use canary_consensus::{Block, Chain, Error as ConsError, NetworkParams};
 use redb::{Database, ReadableTable, TableDefinition};
@@ -79,10 +81,26 @@ impl Store {
     }
 
     pub fn load(&self, params: NetworkParams) -> Result<LoadedChain, StoreError> {
+        self.load_with_progress(params, |_, _| {})
+    }
+
+    /// Replay stored blocks. `progress(done, total)` is called with real
+    /// heights from this database. `total` is 0 when nothing is stored yet.
+    pub fn load_with_progress(
+        &self,
+        params: NetworkParams,
+        mut progress: impl FnMut(u64, u64),
+    ) -> Result<LoadedChain, StoreError> {
         let mut chain = Chain::open(params);
         let read = self.db.begin_read()?;
         let heights = read.open_table(HEIGHTS)?;
         let blocks = read.open_table(BLOCKS)?;
+        let mut total = 0u64;
+        for item in heights.iter()? {
+            let (height, _) = item?;
+            total = total.max(height.value());
+        }
+        progress(0, total);
         let mut height = 1u64;
         let mut stopped = None;
         loop {
@@ -108,6 +126,7 @@ impl Store {
                 stopped = Some(format!("height {height}: {err}"));
                 break;
             }
+            progress(height, total);
             height += 1;
         }
         let extra = {
@@ -527,6 +546,7 @@ mod tests {
         let loaded = reload(&params, &chain, "spend");
         assert_eq!(loaded.balance(&bob), chain.balance(&bob));
         assert_eq!(loaded.balance(&alice), chain.balance(&alice));
+        assert_eq!(loaded.tip_work(), chain.tip_work());
         assert!(loaded.balance(&bob) > 0);
 
         let change = loaded.unspent(&alice);
@@ -651,5 +671,68 @@ mod tests {
         assert!(won, "stored side branch never became the tip");
         assert_eq!(chain.tip(), other.tip());
         assert_eq!(chain.height(), 3);
+    }
+
+    #[test]
+    fn stored_reload_matches_live_chain_and_reports_real_progress() {
+        let params = NetworkParams::devnet();
+        let payout = Script::PayToKey {
+            scheme: SchemeId::Falcon512,
+            pk_hash: canary_primitives::Hash::zero(),
+            backup_hash: canary_primitives::Hash::zero(),
+        };
+        let mut live = Chain::open(params.clone());
+        for extra in 1..9 {
+            let time = live.tip_time() + params.target_spacing_ms;
+            let block = live.mine(payout.clone(), extra, time, vec![], 48).unwrap();
+            connect(&mut live, block);
+        }
+        let dir = std::env::temp_dir().join(format!("canary-fast-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chain.redb");
+        let store = Store::open(&path).unwrap();
+        store.write_canon(&live).unwrap();
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        let mut seen = Vec::new();
+        let started = std::time::Instant::now();
+        let loaded = store
+            .load_with_progress(params.clone(), |done, total| seen.push((done, total)))
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(loaded.stopped.is_none());
+        assert_eq!(loaded.chain.tip(), live.tip());
+        assert_eq!(loaded.chain.height(), live.height());
+        assert_eq!(loaded.chain.tip_work(), live.tip_work());
+        let mut live_utxo: Vec<_> = live
+            .utxos()
+            .map(|(op, entry)| (op.clone(), entry.clone()))
+            .collect();
+        let mut loaded_utxo: Vec<_> = loaded
+            .chain
+            .utxos()
+            .map(|(op, entry)| (op.clone(), entry.clone()))
+            .collect();
+        live_utxo.sort_by(|a, b| a.0.txid.cmp(&b.0.txid).then(a.0.vout.cmp(&b.0.vout)));
+        loaded_utxo.sort_by(|a, b| a.0.txid.cmp(&b.0.txid).then(a.0.vout.cmp(&b.0.vout)));
+        assert_eq!(loaded_utxo, live_utxo);
+        assert_eq!(seen.first().copied(), Some((0, 8)));
+        assert_eq!(seen.last().copied(), Some((8, 8)));
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "stored reload took {elapsed:?}"
+        );
+
+        let mut full = Chain::open(params);
+        for height in 1..=live.height() {
+            let hash = live.canon_hashes()[height as usize];
+            let block = live.block(&hash).unwrap().clone();
+            full.consider(block.clone(), block.header.time).unwrap();
+        }
+        assert_eq!(full.tip(), loaded.chain.tip());
+        assert_eq!(full.tip_work(), loaded.chain.tip_work());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

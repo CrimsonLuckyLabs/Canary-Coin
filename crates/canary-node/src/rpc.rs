@@ -302,7 +302,7 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
         "getreceivingaddress" => {
             let mut slot = shared.wallet.lock().unwrap();
             let wallet = slot.as_mut().ok_or("no wallet")?;
-            if let Some(address) = wallet.last_address() {
+            if let Some(address) = wallet.receive_address() {
                 return Ok(json!(address));
             }
             let address = wallet
@@ -316,7 +316,11 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
             Ok(json!(address))
         }
         "getnewaddress" => {
-            let scheme = text(0).unwrap_or_else(|_| "falcon-512".to_string());
+            let scheme = if p(0).is_null() {
+                "falcon-512".to_string()
+            } else {
+                text(0).unwrap_or_else(|_| "falcon-512".to_string())
+            };
             let scheme = parse_scheme(&scheme)?;
             let mut slot = shared.wallet.lock().unwrap();
             let wallet = slot.as_mut().ok_or("no wallet")?;
@@ -328,35 +332,62 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
             shared.touch();
             Ok(json!(address))
         }
-        "getbalance" => {
-            let skip = shared.reserved();
-            let slot = shared.wallet.lock().unwrap();
-            let wallet = slot.as_ref().ok_or("no wallet")?;
-            let scripts = wallet.scripts();
-            let chain = shared.chain.lock().unwrap();
-            let mut feathers = 0u64;
-            for script in &scripts {
-                for (op, entry) in chain.unspent(script) {
-                    if skip.contains(&op) {
-                        continue;
-                    }
-                    feathers = feathers.saturating_add(entry.value);
-                }
-            }
-            let pool = shared.mempool.lock().unwrap();
-            for tx in pool.iter() {
-                for output in &tx.outputs {
-                    if scripts.iter().any(|script| script == &output.script) {
-                        feathers = feathers.saturating_add(output.value);
-                    }
-                }
-            }
-            Ok(json!({"feathers": feathers, "amount": format_canary(feathers)}))
+        "listaddresses" => list_addresses(shared),
+        "setaddresslabel" => {
+            let address = text(0)?;
+            let label = opt(1);
+            let mut slot = shared.wallet.lock().unwrap();
+            let wallet = slot.as_mut().ok_or("no wallet")?;
+            wallet
+                .set_label(&address, &label)
+                .map_err(|e| e.to_string())?;
+            wallet
+                .save(&shared.wallet_path)
+                .map_err(|e| e.to_string())?;
+            drop(slot);
+            shared.touch();
+            Ok(json!(true))
         }
+        "getminingpayout" => {
+            let slot = shared.wallet.lock().unwrap();
+            if let Some(wallet) = slot.as_ref() {
+                if let Some(address) = wallet.mining_payout() {
+                    return Ok(json!(address));
+                }
+            }
+            Ok(Value::Null)
+        }
+        "setminingpayout" => {
+            let address = text(0)?;
+            {
+                let mut slot = shared.wallet.lock().unwrap();
+                let wallet = slot.as_mut().ok_or("no wallet")?;
+                wallet
+                    .set_mining_payout(&address)
+                    .map_err(|e| e.to_string())?;
+                wallet
+                    .save(&shared.wallet_path)
+                    .map_err(|e| e.to_string())?;
+            }
+            shared.set_payout_address(&address)?;
+            shared.touch();
+            Ok(json!(address))
+        }
+        "getbalance" => get_balance(shared),
         "sendtoaddress" => {
             let address = text(0)?;
             let amount = text(1)?;
-            Ok(json!(shared.send(&address, &amount)?))
+            let scheme = opt(2);
+            let scheme = if scheme.trim().is_empty() {
+                None
+            } else {
+                Some(scheme)
+            };
+            Ok(json!(shared.send_scheme(
+                &address,
+                &amount,
+                scheme.as_deref()
+            )?))
         }
         "listtransactions" => list_transactions(shared),
         "setmining" => {
@@ -369,7 +400,24 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
             let eco = p(1).as_bool().unwrap_or(false);
             Ok(json!(shared.set_miner_config(threads, eco)))
         }
-        "previewsend" => preview_send(shared, &text(0)?),
+        "previewsend" => {
+            let amount = text(0)?;
+            let scheme = opt(1);
+            preview_send(
+                shared,
+                &amount,
+                if scheme.trim().is_empty() {
+                    None
+                } else {
+                    Some(scheme.as_str())
+                },
+            )
+        }
+        "setpausewithoutpeers" => {
+            let on = p(0).as_bool().ok_or("bool")?;
+            shared.set_pause_without_peers(on);
+            Ok(json!(on))
+        }
         "setautolock" => {
             let seconds = p(0).as_u64().ok_or("seconds")?;
             Ok(json!(shared.set_autolock(seconds)))
@@ -418,13 +466,17 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
                 .parent()
                 .unwrap_or(std::path::Path::new("."));
             let path = dir.join("seeds.txt");
+            let peers = shared.peers.lock().unwrap().len();
+            let height = shared.chain.lock().unwrap().height();
+            let peer_height = shared.best_peer_height.load(Ordering::Relaxed);
             Ok(json!({
                 "network": shared.params.name,
-                "peers": shared.peers.lock().unwrap().len(),
+                "peers": peers,
                 "banned": shared.net_banned(),
                 "listen": shared.listen.lock().unwrap().clone(),
-                "height": shared.chain.lock().unwrap().height(),
-                "sync": "peer height is known; a percent is not computed",
+                "height": height,
+                "peer_height": peer_height,
+                "sync": sync_copy(peers, height, peer_height),
                 "seeds": crate::read_seed_file(&path).unwrap_or_default(),
                 "remembered": crate::read_seed_file(&dir.join("peers.txt")).unwrap_or_default(),
             }))
@@ -553,7 +605,7 @@ fn list_transactions(shared: &Shared) -> Result<Value, String> {
     Ok(json!(rows))
 }
 
-fn preview_send(shared: &Shared, amount: &str) -> Result<Value, String> {
+fn preview_send(shared: &Shared, amount: &str, scheme: Option<&str>) -> Result<Value, String> {
     let feathers = if amount == "max" {
         u64::MAX
     } else {
@@ -563,8 +615,12 @@ fn preview_send(shared: &Shared, amount: &str) -> Result<Value, String> {
     let slot = shared.wallet.lock().unwrap();
     let wallet = slot.as_ref().ok_or("no wallet")?;
     let chain = shared.chain.lock().unwrap();
+    let only = match scheme {
+        Some(name) => Some(parse_scheme(name)?),
+        None => None,
+    };
     let (pay, fee, change, bytes) = wallet
-        .preview(&chain, feathers, &skip)
+        .preview_scheme(&chain, feathers, &skip, only)
         .map_err(|e| e.to_string())?;
     Ok(json!({
         "amount": format_canary(pay),
@@ -577,6 +633,69 @@ fn preview_send(shared: &Shared, amount: &str) -> Result<Value, String> {
     }))
 }
 
+fn get_balance(shared: &Shared) -> Result<Value, String> {
+    let skip = shared.reserved();
+    let slot = shared.wallet.lock().unwrap();
+    let wallet = slot.as_ref().ok_or("no wallet")?;
+    let scripts = wallet.scripts();
+    let chain = shared.chain.lock().unwrap();
+    let mut feathers = 0u64;
+    for script in &scripts {
+        for (op, entry) in chain.unspent(script) {
+            if skip.contains(&op) {
+                continue;
+            }
+            feathers = feathers.saturating_add(entry.value);
+        }
+    }
+    let pool = shared.mempool.lock().unwrap();
+    for tx in pool.iter() {
+        for output in &tx.outputs {
+            if scripts.iter().any(|script| script == &output.script) {
+                feathers = feathers.saturating_add(output.value);
+            }
+        }
+    }
+    let mut schemes = Vec::new();
+    for (scheme, value) in wallet.scheme_balances(&chain) {
+        schemes.push(json!({
+            "scheme": scheme.to_string(),
+            "feathers": value,
+            "amount": format_canary(value),
+        }));
+    }
+    Ok(json!({
+        "feathers": feathers,
+        "amount": format_canary(feathers),
+        "schemes": schemes,
+    }))
+}
+
+fn list_addresses(shared: &Shared) -> Result<Value, String> {
+    let slot = shared.wallet.lock().unwrap();
+    let wallet = slot.as_ref().ok_or("no wallet")?;
+    let chain = shared.chain.lock().unwrap();
+    let payout = wallet.mining_payout();
+    let mut rows = Vec::new();
+    for record in wallet.address_records() {
+        let (feathers, utxos) = wallet
+            .address_balance(&chain, &record.address)
+            .unwrap_or((0, 0));
+        rows.push(json!({
+            "address": record.address,
+            "kind": record.kind,
+            "scheme": record.scheme,
+            "label": record.label,
+            "index": record.index,
+            "utxos": utxos,
+            "feathers": feathers,
+            "amount": format_canary(feathers),
+            "payout": payout.as_deref() == Some(record.address.as_str()),
+        }));
+    }
+    Ok(json!(rows))
+}
+
 fn mining_info(shared: &Shared) -> Result<Value, String> {
     let stats = shared.miner_stats.lock().unwrap();
     let per_sec = if stats.mining_ms == 0 {
@@ -585,8 +704,22 @@ fn mining_info(shared: &Shared) -> Result<Value, String> {
         stats.tickets as f64 / (stats.mining_ms as f64 / 1000.0)
     };
     let eta = stats.last_interval_ms.map(|ms| ms / 1000);
+    let peers = shared.peer_count_now();
+    let requested = shared.mine_requested.load(Ordering::Relaxed);
+    let pause = shared.pause_without_peers.load(Ordering::Relaxed);
+    let paused = crate::mining_paused_without_peers(requested, pause, peers);
+    let warning = if requested && peers == 0 {
+        Some("Mining with 0 connected peers. Blocks found while disconnected may end up on an isolated fork.")
+    } else {
+        None
+    };
     Ok(json!({
-        "mining": shared.mining.load(Ordering::Relaxed),
+        "mining": requested,
+        "hashing": shared.mining.load(Ordering::Relaxed) && !paused,
+        "paused": paused,
+        "pause_without_peers": pause,
+        "peers": peers,
+        "warning": warning,
         "height": shared.chain.lock().unwrap().height(),
         "threads": shared.threads.load(Ordering::Relaxed),
         "eco": shared.eco.load(Ordering::Relaxed),
@@ -596,6 +729,7 @@ fn mining_info(shared: &Shared) -> Result<Value, String> {
         "tickets_per_second": per_sec,
         "last_interval_seconds": eta,
         "last_interval_ms": stats.last_interval_ms,
+        "payout": shared.wallet.lock().unwrap().as_ref().and_then(|wallet| wallet.mining_payout()),
     }))
 }
 
@@ -699,6 +833,21 @@ fn header_json(block: &Block, height: Option<u64>) -> Value {
         "nonce": h.nonce,
         "tx_count": h.tx_count,
     })
+}
+
+fn sync_copy(peers: usize, height: u64, peer_height: u64) -> String {
+    if peers == 0 {
+        return format!("connecting to peers; local height {height}");
+    }
+    if peer_height == 0 {
+        return format!("connected to {peers} peer(s); waiting for a reported peer height; local height {height}");
+    }
+    if peer_height > height {
+        return format!(
+            "syncing; local height {height}; peer height {peer_height}; {peers} peer(s)"
+        );
+    }
+    format!("synced at height {height}; {peers} peer(s)")
 }
 
 fn parse_hash(text: &str) -> Result<canary_primitives::Hash, String> {

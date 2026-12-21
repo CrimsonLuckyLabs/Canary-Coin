@@ -27,9 +27,81 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-const MAX_PEERS: usize = 16;
+/// Default peer cap for a desktop or home node.
+pub const DEFAULT_MAX_PEERS: usize = 16;
+/// Default inbound connections allowed from one remote IP.
+pub const DEFAULT_MAX_PEERS_PER_IP: usize = 8;
+const MAX_PEERS_CAP: usize = 1024;
+const MAX_PER_IP_CAP: usize = 64;
 const MAX_PER_SEC: u32 = 40;
 const BAN_AT: i32 = -100;
+/// Status poll while the node is synced and idle.
+pub const STATUS_IDLE: Duration = Duration::from_secs(5);
+/// Status and catch-up work while syncing or after a block announcement.
+pub const STATUS_BUSY: Duration = Duration::from_millis(400);
+
+/// Connection caps for one node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerLimits {
+    pub max_peers: usize,
+    pub max_per_ip: usize,
+}
+
+impl Default for PeerLimits {
+    fn default() -> Self {
+        Self {
+            max_peers: DEFAULT_MAX_PEERS,
+            max_per_ip: DEFAULT_MAX_PEERS_PER_IP,
+        }
+    }
+}
+
+impl PeerLimits {
+    /// `0` selects the default. Values above the hard cap are clamped.
+    pub fn new(max_peers: usize, max_per_ip: usize) -> Self {
+        Self {
+            max_peers: if max_peers == 0 {
+                DEFAULT_MAX_PEERS
+            } else {
+                max_peers.clamp(1, MAX_PEERS_CAP)
+            },
+            max_per_ip: if max_per_ip == 0 {
+                DEFAULT_MAX_PEERS_PER_IP
+            } else {
+                max_per_ip.clamp(1, MAX_PER_IP_CAP)
+            },
+        }
+    }
+}
+
+/// `connected` is the peer count after the new connection arrived.
+/// `inbound_from_ip` is the inbound count from that IP after the new connection.
+pub fn connection_allowed(
+    connected: usize,
+    max_peers: usize,
+    inbound: bool,
+    inbound_from_ip: usize,
+    max_per_ip: usize,
+) -> bool {
+    if connected > max_peers {
+        return false;
+    }
+    if inbound && inbound_from_ip > max_per_ip {
+        return false;
+    }
+    true
+}
+
+/// Idle nodes poll Status every 5s. Catch-up and a fresh block announcement
+/// keep the faster 400ms loop so sync still starts promptly.
+pub fn status_poll_interval(catching_up: bool, urgent: bool) -> Duration {
+    if catching_up || urgent {
+        STATUS_BUSY
+    } else {
+        STATUS_IDLE
+    }
+}
+
 /// Peers that must report the same external address before it is advertised.
 const EXTERNAL_VOTES: usize = 2;
 
@@ -130,6 +202,9 @@ pub struct Net {
     pub listen: String,
     pub peers: Arc<Mutex<Vec<String>>>,
     pub banned: Arc<AtomicU64>,
+    /// Highest height any connected peer has reported. Zero until a peer
+    /// answers Status. This is a real reported height, not a percent.
+    pub best_peer_height: Arc<AtomicU64>,
 }
 
 /// Load the libp2p key at `path`, or create it on the first start.
@@ -137,8 +212,8 @@ pub struct Net {
 /// A file that is not a key is left in place and returned as an error.
 pub fn load_or_create_keypair(path: &Path) -> Result<libp2p::identity::Keypair, String> {
     if path.exists() {
-        let bytes = std::fs::read(path)
-            .map_err(|e| format!("p2p identity {}: {e}", path.display()))?;
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("p2p identity {}: {e}", path.display()))?;
         return libp2p::identity::Keypair::from_protobuf_encoding(&bytes).map_err(|e| {
             format!(
                 "p2p identity {} is not a key ({e}). It was not replaced.",
@@ -182,6 +257,8 @@ pub fn spawn(
     listen_on: &str,
     identity_path: &Path,
     public_addr: Option<String>,
+    best_peer_height: Arc<AtomicU64>,
+    limits: PeerLimits,
 ) -> Result<Net, String> {
     let keypair = load_or_create_keypair(identity_path)?;
     let listen_on = listen_on.to_string();
@@ -189,6 +266,7 @@ pub fn spawn(
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let peers_thread = peers.clone();
     let banned_thread = banned.clone();
+    let best_thread = best_peer_height.clone();
     let ready_err = ready_tx.clone();
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
@@ -206,10 +284,12 @@ pub fn spawn(
             cmd_rx,
             peers_thread,
             banned_thread,
+            best_thread,
             ready_tx,
             &listen_on,
             keypair,
             public_addr,
+            limits,
         )) {
             let _ = ready_err.send(Err(err));
         }
@@ -220,6 +300,7 @@ pub fn spawn(
             listen,
             peers,
             banned,
+            best_peer_height,
         }),
         Ok(Err(err)) => Err(err),
         Err(_) => Err("p2p listen timed out".into()),
@@ -259,16 +340,24 @@ impl PeerBook {
     }
 }
 
+fn refresh_best_peer_height(book: &PeerBook, best: &AtomicU64) {
+    let height = book.heights.values().copied().max().unwrap_or(0);
+    best.store(height, Ordering::Relaxed);
+}
+
 async fn run(
     hooks: Hooks,
     mut cmd_rx: mpsc::UnboundedReceiver<Cmd>,
     peers: Arc<Mutex<Vec<String>>>,
     banned_count: Arc<AtomicU64>,
+    best_peer_height: Arc<AtomicU64>,
     ready: std::sync::mpsc::Sender<Result<String, String>>,
     listen_on: &str,
     keypair: libp2p::identity::Keypair,
     public_addr: Option<String>,
+    limits: PeerLimits,
 ) -> Result<(), String> {
+    let limits = PeerLimits::new(limits.max_peers, limits.max_per_ip);
     let codec = request_response::cbor::codec::Codec::<Req, Resp>::default()
         .set_request_size_maximum(4 * 1024 * 1024)
         .set_response_size_maximum(4 * 1024 * 1024);
@@ -334,6 +423,11 @@ async fn run(
     let mut header_wait: HashMap<PeerId, HeaderAsk> = HashMap::new();
     let mut block_cursor: HashMap<PeerId, BlockAsk> = HashMap::new();
     let mut next_peers = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut next_status = tokio::time::Instant::now() + STATUS_BUSY;
+    let mut last_status = Instant::now()
+        .checked_sub(STATUS_IDLE)
+        .unwrap_or_else(Instant::now);
+    let mut urgent_sync = true;
     loop {
         tokio::select! {
             event = swarm.select_next_some() => {
@@ -349,7 +443,20 @@ async fn run(
                         }
                     }
                     SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
-                        if book.banned.contains(&peer_id) || swarm.connected_peers().count() > MAX_PEERS {
+                        let inbound = !endpoint.is_dialer();
+                        let remote_ip = listen_ip(&endpoint.get_remote_address().to_string());
+                        let inbound_from_ip = remote_ip
+                            .map(|ip| inbound_count_for_ip(&links, ip) + usize::from(inbound))
+                            .unwrap_or(0);
+                        if book.banned.contains(&peer_id)
+                            || !connection_allowed(
+                                swarm.connected_peers().count(),
+                                limits.max_peers,
+                                inbound,
+                                inbound_from_ip,
+                                limits.max_per_ip,
+                            )
+                        {
                             let _ = swarm.disconnect_peer_id(peer_id);
                         } else {
                             remember(&peers, peer_id, true);
@@ -383,6 +490,7 @@ async fn run(
                     SwarmEvent::ConnectionClosed { peer_id, .. } => {
                         remember(&peers, peer_id, false);
                         book.heights.remove(&peer_id);
+                        refresh_best_peer_height(&book, &best_peer_height);
                         header_wait.remove(&peer_id);
                         block_cursor.remove(&peer_id);
                         links.remove(&peer_id);
@@ -427,6 +535,7 @@ async fn run(
                                     &hooks,
                                     &mut swarm,
                                     &mut book,
+                                    &best_peer_height,
                                     &mut header_wait,
                                     &mut block_cursor,
                                     &mut known,
@@ -439,8 +548,12 @@ async fn run(
                                     self_listen.as_deref(),
                                     peer,
                                     response,
+                                    limits.max_peers,
                                 ) {
                                     let _ = swarm.disconnect_peer_id(peer);
+                                } else if !header_wait.is_empty() || !block_cursor.is_empty() {
+                                    // Catch-up started from this reply. Do not wait out the idle poll.
+                                    next_status = tokio::time::Instant::now();
                                 }
                             }
                         }
@@ -452,9 +565,20 @@ async fn run(
                         }
                         if message.topic == peers_topic.hash() {
                             let addrs = parse_peer_announcement(&message.data);
-                            hear_addrs(&mut swarm, &known, &mut candidates, &mut hints, addrs);
+                            hear_addrs(
+                                &mut swarm,
+                                &known,
+                                &mut candidates,
+                                &mut hints,
+                                addrs,
+                                limits.max_peers,
+                            );
                         } else {
                             on_gossip(&hooks, &mut swarm, &message.data);
+                            if message.data.first() == Some(&b'B') {
+                                urgent_sync = true;
+                                next_status = tokio::time::Instant::now();
+                            }
                         }
                     }
                     _ => {}
@@ -464,7 +588,7 @@ async fn run(
                 let Some(cmd) = cmd else { break };
                 match cmd {
                     Cmd::Dial(text) => {
-                        if swarm.connected_peers().count() >= MAX_PEERS {
+                        if swarm.connected_peers().count() >= limits.max_peers {
                             continue;
                         }
                         if let Some(addr) = shareable_peer(&text) {
@@ -486,6 +610,8 @@ async fn run(
                             let _ = swarm.behaviour_mut().gossip.publish(blocks_topic.clone(), data);
                         }
                         push_all(&mut swarm, true, body);
+                        urgent_sync = true;
+                        next_status = tokio::time::Instant::now();
                     }
                     Cmd::AnnounceTx(body) => {
                         let hash = blake3_32(&body);
@@ -507,13 +633,18 @@ async fn run(
                     &known,
                     stable_listen,
                 );
-                redial(&mut swarm, &known, &candidates, &hints);
+                redial(&mut swarm, &known, &candidates, &hints, limits.max_peers);
             }
-            _ = tokio::time::sleep(Duration::from_millis(400)) => {
+            _ = tokio::time::sleep_until(next_status) => {
                 if hooks.stop.load(Ordering::Relaxed) {
                     break;
                 }
                 let local = (hooks.tip)();
+                let catching_up = !block_cursor.is_empty()
+                    || !header_wait.is_empty()
+                    || book.heights.values().any(|height| *height > local.height);
+                let interval = status_poll_interval(catching_up, urgent_sync);
+                let poll_status = urgent_sync || last_status.elapsed() >= interval;
                 let peers_now: Vec<PeerId> = swarm.connected_peers().copied().collect();
                 for peer in peers_now {
                     if book.banned.contains(&peer) {
@@ -530,10 +661,15 @@ async fn run(
                     if remote > local.height {
                         let from = local.height.saturating_sub(31).max(1);
                         request_headers(&mut swarm, &mut header_wait, peer, from);
-                    } else {
+                    } else if poll_status {
                         swarm.behaviour_mut().proto.send_request(&peer, Req::Status);
                     }
                 }
+                if poll_status {
+                    last_status = Instant::now();
+                    urgent_sync = false;
+                }
+                next_status = tokio::time::Instant::now() + interval;
             }
         }
     }
@@ -818,12 +954,20 @@ fn stage_proven(
     Some(addr)
 }
 
+fn inbound_count_for_ip(links: &HashMap<PeerId, Link>, ip: IpAddr) -> usize {
+    links
+        .values()
+        .filter(|link| !link.outgoing && listen_ip(&link.remote) == Some(ip))
+        .count()
+}
+
 fn hear_addrs(
     swarm: &mut libp2p::Swarm<NetBehaviour>,
     known: &[String],
     candidates: &mut Vec<String>,
     hints: &mut Vec<DialHint>,
     addrs: Vec<String>,
+    max_peers: usize,
 ) {
     let local = *swarm.local_peer_id();
     let mut fresh = Vec::new();
@@ -838,7 +982,7 @@ fn hear_addrs(
             fresh.push(addr);
         }
     }
-    let room = MAX_PEERS.saturating_sub(swarm.connected_peers().count());
+    let room = max_peers.saturating_sub(swarm.connected_peers().count());
     for addr in fresh.into_iter().take(room.min(2)) {
         note_dial(hints, &addr);
         dial_text(swarm, &addr);
@@ -890,15 +1034,16 @@ fn redial(
     known: &[String],
     candidates: &[String],
     hints: &[DialHint],
+    max_peers: usize,
 ) {
     let connected: HashSet<PeerId> = swarm.connected_peers().copied().collect();
-    if connected.len() >= MAX_PEERS {
+    if connected.len() >= max_peers {
         return;
     }
     let local = *swarm.local_peer_id();
     let mut started = 0;
     for addr in known.iter().chain(candidates.iter()) {
-        if started == 2 || connected.len() + started >= MAX_PEERS {
+        if started == 2 || connected.len() + started >= max_peers {
             break;
         }
         if peer_in_addr(addr) == Some(local) {
@@ -913,7 +1058,7 @@ fn redial(
         started += 1;
     }
     for hint in hints {
-        if started == 2 || connected.len() + started >= MAX_PEERS {
+        if started == 2 || connected.len() + started >= max_peers {
             break;
         }
         dial_text(swarm, &hint.original);
@@ -965,7 +1110,9 @@ fn advertise_self(
         return Vec::new();
     };
     let ip = listen_ip(listen).filter(globally_routable).or_else(|| {
-        let unspecified = listen_ip(listen).map(|ip| ip.is_unspecified()).unwrap_or(true);
+        let unspecified = listen_ip(listen)
+            .map(|ip| ip.is_unspecified())
+            .unwrap_or(true);
         if unspecified {
             discovered.filter(globally_routable)
         } else {
@@ -1208,7 +1355,9 @@ fn dns_name_ok(name: &str) -> bool {
             && label.len() <= 63
             && !label.starts_with('-')
             && !label.ends_with('-')
-            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     })
 }
 
@@ -1366,6 +1515,7 @@ fn handle_response(
     hooks: &Hooks,
     swarm: &mut libp2p::Swarm<NetBehaviour>,
     book: &mut PeerBook,
+    best_peer_height: &AtomicU64,
     header_wait: &mut HashMap<PeerId, HeaderAsk>,
     block_cursor: &mut HashMap<PeerId, BlockAsk>,
     known: &mut Vec<String>,
@@ -1378,6 +1528,7 @@ fn handle_response(
     listen: Option<&str>,
     peer: PeerId,
     response: Resp,
+    max_peers: usize,
 ) -> bool {
     let local = (hooks.tip)();
     match response {
@@ -1407,10 +1558,14 @@ fn handle_response(
                     }
                 }
             }
-            if let Some(addr) = reach.as_deref().and_then(|addr| unproven_claim(addr, &peer)) {
-                hear_addrs(swarm, known, candidates, hints, vec![addr]);
+            if let Some(addr) = reach
+                .as_deref()
+                .and_then(|addr| unproven_claim(addr, &peer))
+            {
+                hear_addrs(swarm, known, candidates, hints, vec![addr], max_peers);
             }
             book.heights.insert(peer, height);
+            refresh_best_peer_height(book, best_peer_height);
             let different = tip != local.hash;
             if height > local.height || (height == local.height && different) {
                 let from = if height > local.height && !different {
@@ -1582,8 +1737,14 @@ mod tests {
         assert!(seed[0].contains("/dns4/iriguchi.proxy.rlwy.net/tcp/29867/"));
         assert!(seed[0].contains(&id.to_string()));
         assert!(!seed[0].contains("/tcp/18620"));
-        assert!(super::advertise_self(&listen, Some(public), Some("10.0.0.5:18620"), None, true).is_empty());
-        assert!(super::advertise_self(&listen, Some(public), Some("127.0.0.1:18620"), None, true).is_empty());
+        assert!(
+            super::advertise_self(&listen, Some(public), Some("10.0.0.5:18620"), None, true)
+                .is_empty()
+        );
+        assert!(
+            super::advertise_self(&listen, Some(public), Some("127.0.0.1:18620"), None, true)
+                .is_empty()
+        );
         assert!(super::advertise_self(
             &listen,
             Some(public),
@@ -1603,9 +1764,15 @@ mod tests {
         );
         let got = super::parse_peer_announcement(body.as_bytes());
         assert_eq!(got.len(), 2, "{got:?}");
-        assert!(got.iter().any(|addr| addr.contains("/ip4/1.1.1.1/tcp/18620")));
-        assert!(got.iter().any(|addr| addr.contains("iriguchi.proxy.rlwy.net")));
-        assert!(got.iter().all(|addr| !addr.contains("10.0.0.8") && !addr.contains("192.168")));
+        assert!(got
+            .iter()
+            .any(|addr| addr.contains("/ip4/1.1.1.1/tcp/18620")));
+        assert!(got
+            .iter()
+            .any(|addr| addr.contains("iriguchi.proxy.rlwy.net")));
+        assert!(got
+            .iter()
+            .all(|addr| !addr.contains("10.0.0.8") && !addr.contains("192.168")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1618,15 +1785,23 @@ mod tests {
             .unwrap()
             .public()
             .to_peer_id();
-        let outgoing = super::external_from_observation("/ip4/8.8.8.8/tcp/54321", true, 18620, &id)
-            .unwrap();
+        let outgoing =
+            super::external_from_observation("/ip4/8.8.8.8/tcp/54321", true, 18620, &id).unwrap();
         assert!(outgoing.contains("/ip4/8.8.8.8/tcp/18620/"));
         assert!(!outgoing.contains("54321"));
-        assert!(super::external_from_observation("/ip4/192.168.1.9/tcp/54321", true, 18620, &id).is_none());
-        assert!(super::external_from_observation("/ip4/10.1.2.3/tcp/54321", true, 18620, &id).is_none());
-        assert!(super::external_from_observation("/ip4/100.64.0.8/tcp/40000", true, 18620, &id).is_none());
-        let incoming = super::external_from_observation("/ip4/8.8.8.8/tcp/18620", false, 18620, &id)
-            .unwrap();
+        assert!(
+            super::external_from_observation("/ip4/192.168.1.9/tcp/54321", true, 18620, &id)
+                .is_none()
+        );
+        assert!(
+            super::external_from_observation("/ip4/10.1.2.3/tcp/54321", true, 18620, &id).is_none()
+        );
+        assert!(
+            super::external_from_observation("/ip4/100.64.0.8/tcp/40000", true, 18620, &id)
+                .is_none()
+        );
+        let incoming =
+            super::external_from_observation("/ip4/8.8.8.8/tcp/18620", false, 18620, &id).unwrap();
         assert!(incoming.contains("/ip4/8.8.8.8/tcp/18620/"));
         let proxy = super::external_from_observation(
             "/dns4/iriguchi.proxy.rlwy.net/tcp/29867",
@@ -1644,7 +1819,9 @@ mod tests {
             &id,
         )
         .is_none());
-        assert!(super::external_from_observation("/ip4/8.8.8.8/tcp/18621", false, 18620, &id).is_none());
+        assert!(
+            super::external_from_observation("/ip4/8.8.8.8/tcp/18621", false, 18620, &id).is_none()
+        );
 
         let hints = vec![super::DialHint {
             original: "/dns4/iriguchi.proxy.rlwy.net/tcp/29867".into(),
@@ -1763,7 +1940,9 @@ mod tests {
         ));
         let public = std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8));
         let learned = format!("/ip4/8.8.8.8/tcp/54321/p2p/{id}");
-        assert!(super::advertise_self(&bound, Some(public), None, Some(&learned), false).is_empty());
+        assert!(
+            super::advertise_self(&bound, Some(public), None, Some(&learned), false).is_empty()
+        );
         let operator = super::advertise_self(
             &bound,
             Some(public),
@@ -1824,5 +2003,91 @@ mod tests {
             OldResp::Status { height, .. } => assert_eq!(height, 9),
             OldResp::Ack => panic!("status became ack"),
         }
+    }
+
+    #[test]
+    fn peer_limits_default_clamp_and_keep_a_seed_cap() {
+        let defaults = super::PeerLimits::default();
+        assert_eq!(defaults.max_peers, 16);
+        assert_eq!(defaults.max_per_ip, 8);
+        assert_eq!(super::PeerLimits::new(0, 0), defaults);
+        let seed = super::PeerLimits::new(128, 8);
+        assert_eq!(seed.max_peers, 128);
+        assert_eq!(seed.max_per_ip, 8);
+        let clamped = super::PeerLimits::new(10_000, 1_000);
+        assert_eq!(clamped.max_peers, 1024);
+        assert_eq!(clamped.max_per_ip, 64);
+    }
+
+    #[test]
+    fn max_peers_rejects_the_connection_past_the_cap() {
+        assert!(super::connection_allowed(16, 16, false, 0, 8));
+        assert!(!super::connection_allowed(17, 16, false, 0, 8));
+        assert!(super::connection_allowed(128, 128, true, 1, 8));
+        assert!(!super::connection_allowed(129, 128, true, 1, 8));
+    }
+
+    #[test]
+    fn one_ip_cannot_take_every_inbound_slot() {
+        assert!(super::connection_allowed(8, 16, true, 8, 8));
+        assert!(!super::connection_allowed(9, 16, true, 9, 8));
+        // Outbound dials are not counted against the per-IP inbound cap.
+        assert!(super::connection_allowed(9, 16, false, 9, 8));
+        assert!(!super::connection_allowed(4, 16, true, 5, 4));
+    }
+
+    #[test]
+    fn inbound_count_is_per_remote_ip() {
+        let mut links = std::collections::HashMap::new();
+        let id_a = libp2p::PeerId::random();
+        let id_b = libp2p::PeerId::random();
+        let id_c = libp2p::PeerId::random();
+        let id_d = libp2p::PeerId::random();
+        links.insert(
+            id_a,
+            super::Link {
+                outgoing: false,
+                remote: "/ip4/203.0.113.9/tcp/40001".into(),
+                dialed: None,
+            },
+        );
+        links.insert(
+            id_b,
+            super::Link {
+                outgoing: false,
+                remote: "/ip4/203.0.113.9/tcp/40002".into(),
+                dialed: None,
+            },
+        );
+        links.insert(
+            id_c,
+            super::Link {
+                outgoing: true,
+                remote: "/ip4/203.0.113.9/tcp/40003".into(),
+                dialed: None,
+            },
+        );
+        links.insert(
+            id_d,
+            super::Link {
+                outgoing: false,
+                remote: "/ip4/198.51.100.4/tcp/40004".into(),
+                dialed: None,
+            },
+        );
+        let ip: std::net::IpAddr = "203.0.113.9".parse().unwrap();
+        assert_eq!(super::inbound_count_for_ip(&links, ip), 2);
+    }
+
+    #[test]
+    fn status_poll_is_calm_when_idle_and_prompt_when_catching_up() {
+        assert_eq!(
+            super::status_poll_interval(false, false),
+            super::STATUS_IDLE
+        );
+        assert_eq!(super::STATUS_IDLE, std::time::Duration::from_secs(5));
+        assert_eq!(super::status_poll_interval(true, false), super::STATUS_BUSY);
+        assert_eq!(super::status_poll_interval(false, true), super::STATUS_BUSY);
+        assert_eq!(super::STATUS_BUSY, std::time::Duration::from_millis(400));
     }
 }

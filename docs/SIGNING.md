@@ -1,10 +1,31 @@
 # Installer signing
 
-v0.1 does not sign the desktop app.
+Desktop installers and CLI binaries are unsigned unless the matching GitHub Actions secrets are set. `.github/workflows/installers.yml` signs automatically when those secrets exist, and still produces working unsigned artifacts when they do not.
 
-- macOS: no Apple Developer ID, no notarization, no stapling. The GitHub Actions workflow asks for an unsigned `.dmg` on `macos-15` (Apple silicon) and on `macos-15-intel` (Intel). `macos-13` was retired on 2025-12-04, so the Intel job no longer uses that label. Gatekeeper will warn.
-- Windows: no Authenticode certificate. The Windows job builds an unsigned NSIS installer. SmartScreen will warn.
+## macOS
 
-CI does not receive a certificate secret. Adding one later belongs in the platform's signing service, not in this repository.
+Set:
+
+- `APPLE_CERTIFICATE` — base64 Developer ID Application certificate
+- `APPLE_CERTIFICATE_PASSWORD`
+- `APPLE_SIGNING_IDENTITY`
+- `APPLE_ID`
+- `APPLE_PASSWORD` — app-specific password
+- `APPLE_TEAM_ID`
+
+Tauri uses those values to sign and notarize the `.dmg`. The workflow also `codesign`s the standalone `canary` CLI when `APPLE_SIGNING_IDENTITY` is present.
+
+Without the secrets, Gatekeeper warns on first launch.
+
+## Windows
+
+Set:
+
+- `WINDOWS_CERTIFICATE` — base64 Authenticode `.pfx`
+- `WINDOWS_CERTIFICATE_PASSWORD`
+
+The workflow signs the NSIS installer and `canary.exe` with `signtool`. Without the secrets, SmartScreen warns.
+
+## Tests
 
 The Ubuntu test job does not build the webview shell. `cargo test --workspace --exclude canary-desktop` is the check that runs there.

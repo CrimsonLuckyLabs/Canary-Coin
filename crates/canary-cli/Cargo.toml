@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "canary — local devnet and node"
+description = "canary — node, wallet, and miner"
 
 [[bin]]
 name = "canary"
@@ -14,5 +14,9 @@ path = "src/main.rs"
 canary-node = { workspace = true }
 canary-consensus = { workspace = true }
 canary-crypto = { workspace = true }
+canary-wallet = { workspace = true }
+canary-primitives = { workspace = true }
 clap = { version = "4", features = ["derive"] }
+serde_json = { workspace = true }
 zeroize = { workspace = true }
+ctrlc = "3"

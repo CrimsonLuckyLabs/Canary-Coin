@@ -10,7 +10,7 @@ mod rpc;
 use canary_consensus::{ApplyResult, Block, Chain, NetworkParams, OutPoint, Script, Tx};
 use canary_crypto::KdfParams;
 use canary_mempool::Mempool;
-use canary_p2p::{spawn, BlockTake, Cmd, HeaderPlan, Hooks, Net, Tip};
+use canary_p2p::{spawn, BlockTake, Cmd, HeaderPlan, Hooks, Net, PeerLimits, Tip};
 use canary_primitives::Hash;
 use canary_storage::Store;
 use canary_wallet::{script_from_address, Wallet};
@@ -47,6 +47,11 @@ pub struct NodeConfig {
     /// Empty means this node advertises itself only if a public interface
     /// address exists.
     pub public_addr: Option<String>,
+    /// Connected peer cap. Zero selects the desktop default of 16.
+    /// Public seeds typically set 128 or higher.
+    pub max_peers: usize,
+    /// Inbound connections allowed from one remote IP. Zero selects 8.
+    pub max_peers_per_ip: usize,
 }
 
 struct MinerStats {
@@ -89,6 +94,21 @@ struct Shared {
     /// Wall time after which a quiet chain should rescan a wallet that is behind.
     rescan_due_ms: AtomicU64,
     scan_running: AtomicBool,
+    /// Highest height reported by a connected peer. Zero until Status arrives.
+    best_peer_height: Arc<AtomicU64>,
+    /// When true, hashing pauses at 0 peers and resumes when a peer connects.
+    pause_without_peers: AtomicBool,
+    /// User asked to mine. Distinct from hashing, which may be paused.
+    mine_requested: AtomicBool,
+}
+
+/// Progress while [`Node::start_with_progress`] opens the local chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeStartEvent {
+    /// Replaying stored blocks. `done` and `total` are real heights from disk.
+    LoadingChain { done: u64, total: u64 },
+    /// Local chain is loaded. P2P and RPC are starting.
+    StartingNetwork,
 }
 
 pub struct Node {
@@ -99,6 +119,13 @@ pub struct Node {
 
 impl Node {
     pub fn start(config: NodeConfig) -> Result<Self, String> {
+        Self::start_with_progress(config, |_| {})
+    }
+
+    pub fn start_with_progress(
+        config: NodeConfig,
+        progress: impl Fn(NodeStartEvent) + Send + Sync,
+    ) -> Result<Self, String> {
         if config
             .params
             .honeypot_override
@@ -122,10 +149,14 @@ impl Node {
             ));
         }
         std::fs::create_dir_all(&config.datadir).map_err(|e| e.to_string())?;
+        progress(NodeStartEvent::LoadingChain { done: 0, total: 0 });
         let store = Store::open(&config.datadir.join("chain.redb")).map_err(|e| e.to_string())?;
         let loaded = store
-            .load(config.params.clone())
+            .load_with_progress(config.params.clone(), |done, total| {
+                progress(NodeStartEvent::LoadingChain { done, total });
+            })
             .map_err(|e| e.to_string())?;
+        progress(NodeStartEvent::StartingNetwork);
         if let Some(msg) = &loaded.stopped {
             eprintln!("replay kept the blocks before the first rejected one: {msg}");
         }
@@ -185,6 +216,9 @@ impl Node {
             save_error: Mutex::new(None),
             rescan_due_ms: AtomicU64::new(0),
             scan_running: AtomicBool::new(false),
+            best_peer_height: Arc::new(AtomicU64::new(0)),
+            pause_without_peers: AtomicBool::new(false),
+            mine_requested: AtomicBool::new(false),
         });
         let p2p_port = shared.params.p2p_port;
         let identity = config.datadir.join("p2p.key");
@@ -194,6 +228,7 @@ impl Node {
             "/ip4/127.0.0.1/tcp/0".to_string()
         };
         let public_addr = config.public_addr.clone();
+        let limits = PeerLimits::new(config.max_peers, config.max_peers_per_ip);
         let net = match spawn(
             hooks(shared.clone()),
             shared.peers.clone(),
@@ -201,6 +236,8 @@ impl Node {
             &listen_on,
             &identity,
             public_addr.clone(),
+            shared.best_peer_height.clone(),
+            limits,
         ) {
             Ok(net) => net,
             // The network port is busy. Listen on an OS-chosen port so this
@@ -212,6 +249,8 @@ impl Node {
                 "/ip4/0.0.0.0/tcp/0",
                 &identity,
                 public_addr,
+                shared.best_peer_height.clone(),
+                limits,
             )
             .map_err(|fallback| format!("{err}; {fallback}"))?,
             Err(err) => return Err(err),
@@ -275,6 +314,10 @@ impl Node {
         self.net.peers.lock().unwrap().len()
     }
 
+    pub fn best_peer_height(&self) -> u64 {
+        self.net.best_peer_height.load(Ordering::Relaxed)
+    }
+
     pub fn height(&self) -> u64 {
         self.shared.chain.lock().unwrap().height()
     }
@@ -305,6 +348,36 @@ impl Node {
 
     pub fn set_mining(&self, on: bool) -> Result<(), String> {
         self.shared.set_mining(on)
+    }
+
+    pub fn set_payout_address(&self, address: &str) -> Result<(), String> {
+        self.shared.set_payout_address(address)
+    }
+
+    pub fn set_pause_without_peers(&self, on: bool) {
+        self.shared.set_pause_without_peers(on);
+    }
+
+    pub fn mining_paused_for_peers(&self) -> bool {
+        self.shared.paused_for_peers()
+    }
+
+    pub fn cookie_path(&self) -> PathBuf {
+        self.shared
+            .wallet_path
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .join("rpc.cookie")
+    }
+}
+
+fn parse_scheme_id(name: &str) -> Result<canary_primitives::SchemeId, String> {
+    match name {
+        "falcon-512" => Ok(canary_primitives::SchemeId::Falcon512),
+        "ml-dsa-65" => Ok(canary_primitives::SchemeId::MlDsa65),
+        "falcon-1024" => Ok(canary_primitives::SchemeId::Falcon1024),
+        "slh-dsa-shake-128s" => Ok(canary_primitives::SchemeId::SlhDsaShake128s),
+        _ => Err("unknown scheme".into()),
     }
 }
 
@@ -486,6 +559,10 @@ fn miner_loop(shared: Arc<Shared>) {
     let mut cursor_key = (canary_primitives::Hash::zero(), 0u64);
     while !shared.stop.load(Ordering::Relaxed) {
         if !shared.mining.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        if shared.paused_for_peers() {
             std::thread::sleep(Duration::from_millis(50));
             continue;
         }
@@ -741,7 +818,7 @@ impl Shared {
             .lock()
             .unwrap()
             .as_ref()
-            .and_then(|wallet| wallet.last_address())
+            .and_then(|wallet| wallet.receive_address())
             .unwrap_or_default();
         Ok((hex::encode(id.0), address))
     }
@@ -853,7 +930,15 @@ impl Shared {
     }
 
     fn send(&self, to: &str, amount: &str) -> Result<String, String> {
+        self.send_scheme(to, amount, None)
+    }
+
+    fn send_scheme(&self, to: &str, amount: &str, scheme: Option<&str>) -> Result<String, String> {
         let skip = self.reserved();
+        let only = match scheme {
+            Some(name) if !name.trim().is_empty() => Some(parse_scheme_id(name)?),
+            _ => None,
+        };
         let tx = {
             let mut slot = self.wallet.lock().unwrap();
             let wallet = slot.as_mut().ok_or("no wallet")?;
@@ -863,7 +948,7 @@ impl Shared {
                 return Err("that address is for a different Canary network".into());
             }
             let tx = wallet
-                .send_canary(&chain, to, amount, &skip)
+                .send_canary_scheme(&chain, to, amount, &skip, only)
                 .map_err(|e| e.to_string())?;
             drop(chain);
             Self::save_wallet(wallet, &self.wallet_path)?;
@@ -876,15 +961,44 @@ impl Shared {
 
     fn set_mining(&self, on: bool) -> Result<(), String> {
         if on {
-            let mut slot = self.wallet.lock().unwrap();
-            let wallet = slot.as_mut().ok_or("create a wallet before mining")?;
-            let script = wallet.receive_script().map_err(|e| e.to_string())?;
-            Self::save_wallet(wallet, &self.wallet_path)?;
-            *self.payout.lock().unwrap() = Some(script);
+            if self.payout.lock().unwrap().is_none() {
+                let mut slot = self.wallet.lock().unwrap();
+                let wallet = slot.as_mut().ok_or("create a wallet before mining")?;
+                let script = wallet.mining_script().map_err(|e| e.to_string())?;
+                Self::save_wallet(wallet, &self.wallet_path)?;
+                *self.payout.lock().unwrap() = Some(script);
+            }
         }
+        self.mine_requested.store(on, Ordering::Relaxed);
         self.mining.store(on, Ordering::Relaxed);
         self.touch();
         Ok(())
+    }
+
+    fn set_payout_address(&self, address: &str) -> Result<(), String> {
+        let script = canary_wallet::script_from_address(address).map_err(|e| e.to_string())?;
+        *self.payout.lock().unwrap() = Some(script);
+        if let Some(wallet) = self.wallet.lock().unwrap().as_mut() {
+            if wallet.is_unlocked() {
+                let _ = wallet.set_mining_payout(address);
+                let _ = Self::save_wallet(wallet, &self.wallet_path);
+            }
+        }
+        Ok(())
+    }
+
+    fn set_pause_without_peers(&self, on: bool) {
+        self.pause_without_peers.store(on, Ordering::Relaxed);
+    }
+
+    fn paused_for_peers(&self) -> bool {
+        self.pause_without_peers.load(Ordering::Relaxed)
+            && self.peers.lock().unwrap().is_empty()
+            && self.mine_requested.load(Ordering::Relaxed)
+    }
+
+    fn peer_count_now(&self) -> usize {
+        self.peers.lock().unwrap().len()
     }
 
     fn set_miner_config(&self, threads: usize, eco: bool) -> usize {
@@ -941,6 +1055,52 @@ fn write_cookie(path: &Path, cookie: &str) -> Result<(), String> {
     }
     let mut file = options.open(path).map_err(|e| e.to_string())?;
     writeln!(file, "__cookie__:{cookie}").map_err(|e| e.to_string())
+}
+
+/// Cookie secret from `datadir/rpc.cookie`. The file is `__cookie__:<hex>`.
+pub fn read_rpc_cookie(datadir: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(datadir.join("rpc.cookie")).map_err(|e| e.to_string())?;
+    parse_rpc_cookie(&bytes)
+}
+
+fn parse_rpc_cookie(bytes: &[u8]) -> Result<String, String> {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let text = std::str::from_utf8(bytes).map_err(|_| "rpc.cookie is not text".to_string())?;
+    let line = text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim();
+    let Some(secret) = line.strip_prefix("__cookie__:") else {
+        return Err("rpc.cookie is not in the expected form".into());
+    };
+    let secret = secret.trim();
+    if secret.is_empty() {
+        return Err("rpc.cookie has no password".into());
+    }
+    Ok(secret.to_string())
+}
+
+/// JSON-RPC against a local node. `cookie` is the secret, not the file line.
+pub fn rpc_call(
+    addr: SocketAddr,
+    cookie: &str,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    rpc::request(addr, "__cookie__", cookie, method, params)
+}
+
+/// JSON-RPC with an explicit user and password.
+pub fn rpc_call_as(
+    addr: SocketAddr,
+    user: &str,
+    password: &str,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    rpc::request(addr, user, password, method, params)
 }
 
 /// Lines from a seed file. Blank lines and `#` comments are skipped.
@@ -1038,49 +1198,74 @@ pub fn append_seed_line(path: &Path, seed: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-/// The public seed written into a desktop install. The hostname is kept
+/// The first public seed written into a desktop install. The hostname is kept
 /// so a change of the proxy address does not leave a stale IP behind.
 pub const PUBLIC_SEED: &str = "iriguchi.proxy.rlwy.net:29867";
 
-/// Make sure `path` contains the public seed. A missing file is created.
-/// An existing file keeps every line and gains the seed when it is absent.
+/// Second live Railway seed.
+pub const PUBLIC_SEED_B: &str = "reseau.proxy.rlwy.net:32116";
+
+/// Default mainnet seeds. Both hostnames stay names so a proxy IP change
+/// does not strand a compiled-in address.
+pub const PUBLIC_SEEDS: &[&str] = &[PUBLIC_SEED, PUBLIC_SEED_B];
+
+/// Make sure `path` contains both public seeds. A missing file is created.
+/// An existing file keeps every line and gains any missing seed.
 pub fn ensure_public_seed(path: &Path) -> Result<bool, String> {
     if !path.exists() {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let body = format!(
+        let mut body = String::from(
             "# One peer per line: host:port or a multiaddr.\n\
-             # The public seed uses its proxy port, not 18620.\n\
-             {PUBLIC_SEED}\n"
+             # The public seeds use their proxy ports, not 18620.\n",
         );
+        for seed in PUBLIC_SEEDS {
+            body.push_str(seed);
+            body.push('\n');
+        }
         std::fs::write(path, body).map_err(|e| e.to_string())?;
         return Ok(true);
     }
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    if text_has_public_seed(&text) {
-        return Ok(false);
+    let mut changed = false;
+    for seed in PUBLIC_SEEDS {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        if text_has_seed(&text, seed) {
+            continue;
+        }
+        append_seed_line(path, seed)?;
+        changed = true;
     }
-    append_seed_line(path, PUBLIC_SEED)
+    Ok(changed)
 }
 
-fn text_has_public_seed(text: &str) -> bool {
+fn text_has_seed(text: &str, seed: &str) -> bool {
     read_seed_lines(text)
         .iter()
-        .any(|line| line_is_public_seed(line))
+        .any(|line| line_is_seed(line, seed))
 }
 
-fn line_is_public_seed(line: &str) -> bool {
+fn line_is_seed(line: &str, seed: &str) -> bool {
     let line = line.trim();
-    if line.eq_ignore_ascii_case(PUBLIC_SEED) {
+    if line.eq_ignore_ascii_case(seed) {
         return true;
     }
+    let Some((host, port)) = seed.rsplit_once(':') else {
+        return false;
+    };
     let lower = line.to_ascii_lowercase();
+    let needle = format!("{host}/tcp/{port}");
     lower
         .strip_prefix("/dns4/")
         .or_else(|| lower.strip_prefix("/dns6/"))
         .or_else(|| lower.strip_prefix("/dns/"))
-        .is_some_and(|rest| rest.starts_with("iriguchi.proxy.rlwy.net/tcp/29867"))
+        .is_some_and(|rest| rest.starts_with(&needle))
+}
+
+/// True when hashing should wait because mining is on, pause-without-peers is
+/// set, and no peer is connected.
+pub fn mining_paused_without_peers(mining: bool, pause: bool, peers: usize) -> bool {
+    mining && pause && peers == 0
 }
 
 /// `seed` is a multiaddr, `host:port`, or a DNS name. A hostname stays a
@@ -1147,6 +1332,8 @@ pub fn run_devnet() -> Result<String, String> {
         threads: 0,
         eco: false,
         public_addr: None,
+        max_peers: 0,
+        max_peers_per_ip: 0,
     };
     let a = Node::start(mk("a"))?;
     let b = Node::start(mk("b"))?;
@@ -1247,6 +1434,8 @@ pub fn run_testnet_sample() -> Result<String, String> {
         threads: 0,
         eco: false,
         public_addr: None,
+        max_peers: 0,
+        max_peers_per_ip: 0,
     };
     let a = Node::start(mk("a"))?;
     let b = Node::start(mk("b"))?;
@@ -1370,6 +1559,8 @@ mod tests {
             threads: 1,
             eco: false,
             public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
         };
         let first = Node::start(config()).unwrap();
         let first_id = peer_of(first.listen());
@@ -1379,6 +1570,98 @@ mod tests {
         assert_eq!(first_id, second_id);
         assert!(dir.join("p2p.key").is_file());
         drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mining_pauses_only_when_asked_and_no_peer_is_connected() {
+        assert!(super::mining_paused_without_peers(true, true, 0));
+        assert!(!super::mining_paused_without_peers(true, true, 1));
+        assert!(!super::mining_paused_without_peers(true, false, 0));
+        assert!(!super::mining_paused_without_peers(false, true, 0));
+    }
+
+    #[test]
+    fn a_send_keeps_the_receive_and_payout_addresses() {
+        let dir = std::env::temp_dir().join(format!("canary-payout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let node = Node::start(NodeConfig {
+            datadir: dir.clone(),
+            rpc_port: 0,
+            params: NetworkParams::devnet(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        })
+        .expect("devnet starts");
+        node.create_wallet("pw").unwrap();
+        let receive = node
+            .rpc("getreceivingaddress", serde_json::json!([]))
+            .unwrap()["result"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        node.rpc("setminingpayout", serde_json::json!([receive.clone()]))
+            .unwrap();
+        node.set_mining(true).unwrap();
+        wait_until("mature coinbase", || node.height() >= 2).unwrap();
+        node.set_mining(false).unwrap();
+        let bob = {
+            let other =
+                std::env::temp_dir().join(format!("canary-payout-bob-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&other);
+            let peer = Node::start(NodeConfig {
+                datadir: other.clone(),
+                rpc_port: 0,
+                params: NetworkParams::devnet(),
+                fast_kdf: true,
+                rpc_password: None,
+                seeds: Vec::new(),
+                listen_public: false,
+                threads: 1,
+                eco: false,
+                public_addr: None,
+                max_peers: 0,
+                max_peers_per_ip: 0,
+            })
+            .unwrap();
+            peer.create_wallet("pw").unwrap();
+            let addr = peer.new_address().unwrap();
+            drop(peer);
+            let _ = std::fs::remove_dir_all(&other);
+            addr
+        };
+        node.send(&bob, "1").unwrap();
+        let again = node
+            .rpc("getreceivingaddress", serde_json::json!([]))
+            .unwrap();
+        assert_eq!(again["result"], receive);
+        let payout = node.rpc("getminingpayout", serde_json::json!([])).unwrap();
+        assert_eq!(payout["result"], receive);
+        let listed = node.rpc("listaddresses", serde_json::json!([])).unwrap();
+        let rows = listed["result"].as_array().unwrap();
+        assert!(rows.iter().any(|row| row["kind"] == "Receive"));
+        assert!(rows.iter().any(|row| row["kind"] == "Change"));
+        node.rpc("setpausewithoutpeers", serde_json::json!([true]))
+            .unwrap();
+        node.set_mining(true).unwrap();
+        let info = node.rpc("getmininginfo", serde_json::json!([])).unwrap();
+        assert_eq!(info["result"]["mining"], true);
+        assert_eq!(info["result"]["pause_without_peers"], true);
+        assert_eq!(info["result"]["peers"], 0);
+        assert_eq!(info["result"]["paused"], true);
+        assert!(info["result"]["warning"]
+            .as_str()
+            .unwrap_or("")
+            .contains("isolated fork"));
+        node.set_mining(false).unwrap();
+        drop(node);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1406,6 +1689,8 @@ mod tests {
             threads: 0,
             eco: false,
             public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
         })
         .expect("mainnet starts");
         let bound = node
@@ -1469,6 +1754,8 @@ mod tests {
             threads: 0,
             eco: false,
             public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
         });
         let node = started.expect("pinned mainnet starts");
         assert!(!node
@@ -1498,6 +1785,8 @@ mod tests {
             threads: 0,
             eco: false,
             public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
         });
         match started {
             Err(err) => assert!(err.contains("missing honeypot"), "{err}"),
@@ -1591,6 +1880,7 @@ mod tests {
         assert!(text.contains("# mine"));
         assert!(text.contains("example.com:18620"));
         assert!(text.contains(super::PUBLIC_SEED));
+        assert!(text.contains(super::PUBLIC_SEED_B));
         assert!(!super::ensure_public_seed(&path).unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
 
@@ -1602,10 +1892,12 @@ mod tests {
             "/dns4/iriguchi.proxy.rlwy.net/tcp/29867/p2p/12D3KooW\nfriend.example:9\n",
         )
         .unwrap();
-        assert!(!super::ensure_public_seed(&multi).unwrap());
+        assert!(super::ensure_public_seed(&multi).unwrap());
         let kept = std::fs::read_to_string(&multi).unwrap();
         assert!(kept.contains("friend.example:9"));
         assert!(!kept.lines().any(|line| line == super::PUBLIC_SEED));
+        assert!(kept.contains(super::PUBLIC_SEED_B));
+        assert!(!super::ensure_public_seed(&multi).unwrap());
 
         let fresh = std::env::temp_dir().join(format!(
             "canary-seeds-fresh-{}-{}.txt",
@@ -1617,9 +1909,9 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&fresh);
         assert!(super::ensure_public_seed(&fresh).unwrap());
-        assert!(std::fs::read_to_string(&fresh)
-            .unwrap()
-            .contains(super::PUBLIC_SEED));
+        let fresh_text = std::fs::read_to_string(&fresh).unwrap();
+        assert!(fresh_text.contains(super::PUBLIC_SEED));
+        assert!(fresh_text.contains(super::PUBLIC_SEED_B));
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&multi);
         let _ = std::fs::remove_file(&fresh);
@@ -1629,6 +1921,9 @@ mod tests {
     fn a_hostname_seed_keeps_its_name() {
         let dial = super::resolve_seed(super::PUBLIC_SEED, 18620).unwrap();
         assert_eq!(dial, "/dns4/iriguchi.proxy.rlwy.net/tcp/29867");
+        let dial_b = super::resolve_seed(super::PUBLIC_SEED_B, 18620).unwrap();
+        assert_eq!(dial_b, "/dns4/reseau.proxy.rlwy.net/tcp/32116");
+        assert_eq!(super::PUBLIC_SEEDS.len(), 2);
         assert!(super::resolve_seed("localhost:18620", 18620).is_none());
         assert_eq!(
             super::resolve_seed("1.1.1.1:18620", 9).as_deref(),
@@ -1699,6 +1994,8 @@ mod tests {
             threads: 0,
             eco: false,
             public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
         })
         .expect("devnet starts");
         let first = node
@@ -1721,6 +2018,52 @@ mod tests {
         );
         let info = node.rpc("getnetworkinfo", serde_json::json!([])).unwrap();
         assert_eq!(info["result"]["seeds"][0], "/ip4/127.0.0.1/tcp/9");
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_reports_real_chain_load_progress() {
+        let dir =
+            std::env::temp_dir().join(format!("canary-start-progress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let events = std::sync::Mutex::new(Vec::new());
+        let node = Node::start_with_progress(
+            NodeConfig {
+                datadir: dir.clone(),
+                rpc_port: 0,
+                params: NetworkParams::devnet(),
+                fast_kdf: true,
+                rpc_password: None,
+                seeds: Vec::new(),
+                listen_public: false,
+                threads: 1,
+                eco: false,
+                public_addr: None,
+                max_peers: 0,
+                max_peers_per_ip: 0,
+            },
+            |event| events.lock().unwrap().push(event),
+        )
+        .expect("devnet starts");
+        let seen = events.lock().unwrap().clone();
+        assert!(
+            seen.iter()
+                .any(|event| matches!(event, super::NodeStartEvent::LoadingChain { .. })),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|event| matches!(event, super::NodeStartEvent::StartingNetwork)),
+            "{seen:?}"
+        );
+        let info = node.rpc("getnetworkinfo", serde_json::json!([])).unwrap();
+        assert_eq!(info["result"]["height"], 0);
+        assert_eq!(info["result"]["peer_height"], 0);
+        assert!(info["result"]["sync"]
+            .as_str()
+            .unwrap_or("")
+            .contains("connecting"));
         drop(node);
         let _ = std::fs::remove_dir_all(&dir);
     }

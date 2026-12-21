@@ -2,5 +2,5 @@
   "identifier": "default",
   "description": "Local wallet window",
   "windows": ["main"],
-  "permissions": ["core:default", "allow-read-rpc-cookie"]
+  "permissions": ["core:default", "allow-read-rpc-cookie", "allow-desktop-helpers"]
 }
