@@ -9,7 +9,9 @@
 //! That parent must already be in the pool. Ancestor chains are capped at
 //! 25 transactions. The pool itself stops at 4,096 transactions or 8 MB.
 
-use canary_consensus::{is_coinbase, sighash, Chain, OutPoint, Script, Tx, UtxoEntry, Witness};
+use canary_consensus::{
+    is_coinbase, sighash, Chain, OutPoint, Script, Tx, UtxoEntry, Witness, MAX_TX_BYTES,
+};
 use canary_primitives::{fee_feathers, Hash};
 use std::collections::{HashMap, HashSet};
 
@@ -26,6 +28,9 @@ pub enum MempoolError {
     Consensus,
     Full,
     Ancestors,
+    /// Encoded size over `MAX_TX_BYTES`. Peers cannot decode it, so it can
+    /// neither relay nor go into a block.
+    TooLarge,
 }
 
 pub struct Mempool {
@@ -92,6 +97,9 @@ impl Mempool {
             return Ok(txid);
         }
         let size = tx.encode().len();
+        if size > MAX_TX_BYTES {
+            return Err(MempoolError::TooLarge);
+        }
         if self.txs.len() >= MAX_TXS || self.bytes.saturating_add(size) > MAX_BYTES {
             return Err(MempoolError::Full);
         }
@@ -431,6 +439,39 @@ mod tests {
             canary_consensus::NetworkParams::devnet().relay_fee_feathers_per_byte,
             1
         );
+    }
+
+    #[test]
+    fn a_transaction_no_peer_can_decode_is_refused() {
+        let chain = Chain::open(NetworkParams::devnet());
+        let input = |n: u8| TxIn {
+            prev: OutPoint {
+                txid: canary_primitives::Hash([n; 32]),
+                vout: 0,
+            },
+            sequence: 0,
+            witness: Witness::Standard {
+                scheme: SchemeId::MlDsa65,
+                public: vec![1; 2_000],
+                signature: vec![2; 14_000],
+            },
+        };
+        let tx = Tx {
+            version: 1,
+            inputs: (1..=7).map(input).collect(),
+            outputs: vec![],
+            lock_time: 0,
+            extra: 0,
+        };
+        let raw = tx.encode();
+        assert!(raw.len() > MAX_TX_BYTES);
+        assert!(
+            Tx::decode(&raw).is_err(),
+            "peers could not decode it either"
+        );
+        let mut pool = Mempool::new();
+        assert_eq!(pool.insert(&chain, tx), Err(MempoolError::TooLarge));
+        assert_eq!(pool.len(), 0);
     }
 
     #[test]
