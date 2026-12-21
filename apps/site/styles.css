@@ -662,6 +662,9 @@ h2 {
   padding: 0 1rem;
   background: #f7f4ea;
   color: #111;
+  font-size: 16px;
+  -webkit-user-select: text;
+  user-select: text;
 }
 .lookup button {
   width: 44px;
@@ -934,4 +937,14 @@ h2 {
 @media (max-width: 959px) {
   .header-search { display: none; }
   #page-search-slot .lookup { display: none; }
+
+  #search-sheet {
+    top: var(--header-h);
+    bottom: auto;
+    max-height: min(78dvh, 34rem);
+    border-radius: 0 0 22px 22px;
+    border-top: 0;
+    border-bottom: 1px solid rgba(253, 211, 3, 0.28);
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+  }
 }
