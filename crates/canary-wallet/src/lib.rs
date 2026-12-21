@@ -976,7 +976,11 @@ impl Wallet {
                 }
                 sum = sum.saturating_add(entry.value);
                 out.push((op, entry, known.clone()));
-                if need != u64::MAX && sum >= need && only.is_none() {
+                // Stop once the amount is covered, with or without a scheme
+                // filter. Taking every output of the scheme made each send a
+                // sweep: fees grew with the wallet, and a wallet with many
+                // coinbases built transactions too large to decode.
+                if need != u64::MAX && sum >= need {
                     return Ok(out);
                 }
             }
@@ -1368,7 +1372,15 @@ mod tests {
             "no change key taken"
         );
 
+        let small = wallet.send(&chain, &dest, reward / 2).unwrap();
+        assert_eq!(
+            small.inputs.len(),
+            1,
+            "a small send takes one coin, not all 24"
+        );
+
         let tx = wallet.send(&chain, &dest, reward * 3).unwrap();
+        assert_eq!(tx.inputs.len(), 4, "three rewards and the fee");
         assert!(tx.encode().len() <= MAX_TX_BYTES);
     }
 
