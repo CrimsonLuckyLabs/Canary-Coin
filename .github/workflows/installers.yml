@@ -36,9 +36,9 @@ jobs:
             value="$2"
             if [ -n "$value" ]; then
               {
-                echo "${name}<<'EOF'"
+                echo "${name}<<CANARY_SIGN_EOF"
                 printf '%s\n' "$value"
-                echo "EOF"
+                echo "CANARY_SIGN_EOF"
               } >> "$GITHUB_ENV"
             fi
           }
@@ -99,9 +99,9 @@ jobs:
             value="$2"
             if [ -n "$value" ]; then
               {
-                echo "${name}<<'EOF'"
+                echo "${name}<<CANARY_SIGN_EOF"
                 printf '%s\n' "$value"
-                echo "EOF"
+                echo "CANARY_SIGN_EOF"
               } >> "$GITHUB_ENV"
             fi
           }
