@@ -141,6 +141,42 @@ To solve it, decode `block`, then for each nonce set `header.nonce`, clear `head
 
 `submitblock <hex>` checks the block in full and returns `result` (`extended`, `reorg`, `side`, `duplicate`, or `orphan`), `hash`, `height`, and the current `tip`. A block that fails a check returns an error that starts with `rejected:`. Accepted blocks are announced to peers.
 
+`validateaddress <address>` returns `isvalid` and, when false, an `error`. An address for another Canary network is not valid. Pools use it to check the login of each miner.
+
+#### Share checks for pool servers: `canary-ffi`
+
+`crates/canary-ffi` builds `libcanary_ffi.so` (`canary_ffi.dll` on Windows), a C library with three functions. A pool calls it instead of re-implementing the proof of work:
+
+- `canary_block_header(block, len, out, cap, out_len)`: the header of a template block with the nonce zeroed and no vector. This is the work a miner gets.
+- `canary_ticket(header, len, nonce, hash_out)`: one attempt. Returns `1` and writes the 32-byte block hash when the nonce gives a ticket, `0` when it does not.
+- `canary_seal(block, len, nonce, out, cap, out_len)`: the full block with that nonce and its vector, ready for `submitblock`.
+
+Bad input returns `-1`, a small output buffer `-2`. Hashes compare as big-endian numbers. A share at difficulty `d` needs `hash < 2^256 / d`, so `d` is the expected number of tickets per share.
+
+```bash
+cargo build --release -p canary-ffi
+```
+
+#### Mining for a pool: `canary pool-mine`
+
+```bash
+canary pool-mine --pool pool.example:3333 --user canary1….rig1 --threads 4
+```
+
+No local node is needed: the pool sends the work. `--user` is your payout address, optionally followed by `.worker`. `--eco` and `--threads` work as they do for `canary node --mine`. The miner reconnects on its own and stops only when the pool refuses the login.
+
+The protocol is newline-delimited JSON-RPC over TCP:
+
+```text
+-> mining.subscribe  ["canary/<version>"]          <- ["<session>", "<extranonce: 4 hex>"]
+-> mining.authorize  ["<address>[.<worker>]", "<password>"]   <- true
+<- mining.set_target ["<share target: 64 hex>"]
+<- mining.notify     ["<job>", "<header hex>", <height>, <clean>]
+-> mining.submit     ["<address>[.<worker>]", "<job>", "<nonce: 16 hex>"]   <- true
+```
+
+The top 16 bits of every nonce are the connection's extranonce, so two miners never search the same nonces. The pool checks a share by running `canary_ticket` on the same header and nonce.
+
 ## Economics, in short
 
 - Target spacing is 2 minutes on mainnet and 8 seconds of header time on devnet.

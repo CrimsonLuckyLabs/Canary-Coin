@@ -2131,6 +2131,18 @@ mod tests {
         a.create_wallet("pool-password").unwrap();
         let payout = a.new_address().unwrap();
 
+        let valid = a.rpc("validateaddress", json!([payout])).unwrap();
+        assert_eq!(valid["result"]["isvalid"], true, "{valid}");
+        let foreign = a
+            .rpc(
+                "validateaddress",
+                json!([payout.replacen("dcanary1", "canary1", 1)]),
+            )
+            .unwrap();
+        assert_eq!(foreign["result"]["isvalid"], false, "{foreign}");
+        let junk = a.rpc("validateaddress", json!(["not-an-address"])).unwrap();
+        assert_eq!(junk["result"]["isvalid"], false, "{junk}");
+
         let lonely = a.rpc("getblocktemplate", json!([payout])).unwrap();
         assert!(
             lonely["error"]["message"]
