@@ -3,7 +3,20 @@ import QRCode from "qrcode";
 import { clearRpcSecret, hasRpcSecret, rpc, setRpcSecret } from "./rpc";
 
 type Info = { network: string; blocks: number; canary: string; relay_fee: string; genesis: string };
-type Balance = { feathers: number; amount: string };
+type SchemeBalance = { scheme: string; feathers: number; amount: string };
+type Balance = { feathers: number; amount: string; schemes?: SchemeBalance[] };
+type WalletAddress = {
+  address: string;
+  kind: string;
+  scheme: string;
+  label: string;
+  index: number;
+  utxos: number;
+  feathers: number;
+  amount: string;
+  payout: boolean;
+};
+type UpdateInfo = { available: boolean; version: string; summary: string; download_url: string };
 type Canary = {
   status: string;
   max_solved_dimension: number;
@@ -37,6 +50,12 @@ type Preview = {
 };
 type MineInfo = {
   mining: boolean;
+  hashing?: boolean;
+  paused?: boolean;
+  pause_without_peers?: boolean;
+  peers?: number;
+  warning?: string | null;
+  payout?: string | null;
   height: number;
   threads: number;
   eco: boolean;
@@ -89,11 +108,13 @@ type Screen =
   | "security"
   | "settings"
   | "book"
+  | "addresses"
   | "backup";
 
 const BOOK_KEY = "canary.book.v1";
 const THEME_KEY = "canary.theme";
 const UNITS_KEY = "canary.units";
+const PAUSE_KEY = "canary.pauseWithoutPeers";
 
 function loadBook(): BookEntry[] {
   try {
@@ -215,6 +236,12 @@ export default function App() {
   const [rpcPass, setRpcPass] = useState("");
   const [peer, setPeer] = useState("");
   const [nodeStatus, setNodeStatus] = useState<NodeStatus | null>(null);
+  const [scheme, setScheme] = useState("");
+  const [walletAddresses, setWalletAddresses] = useState<WalletAddress[]>([]);
+  const [pauseWithoutPeers, setPauseWithoutPeers] = useState(localStorage.getItem(PAUSE_KEY) === "1");
+  const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [payoutDraft, setPayoutDraft] = useState("");
+  const [labelDraft, setLabelDraft] = useState("");
   const addressRef = useRef("");
   const refreshing = useRef(false);
 
@@ -259,20 +286,26 @@ export default function App() {
     }
     const bal = await rpc<Balance>("getbalance");
     setBalance(bal);
+    const funded = (bal.schemes ?? []).filter((row) => row.feathers > 0);
+    if (funded.length === 1) setScheme(funded[0].scheme);
+    if (funded.length > 1 && !funded.some((row) => row.scheme === scheme)) {
+      setScheme(funded[0].scheme);
+    }
     const tx = await rpc<Row[]>("listtransactions");
     setRows(tx);
     const gauge = await rpc<Canary>("getcanarystatus");
     setCanary(gauge);
-    if (screenRef.current === "mining") {
-      const gen = mineGen.current;
-      const info = await rpc<MineInfo>("getmininginfo");
-      if (gen === mineGen.current) {
-        mineCfg.current = { threads: info.threads || 1, eco: info.eco };
-        setMine(info);
-      }
+    const gen = mineGen.current;
+    const mineInfo = await rpc<MineInfo>("getmininginfo").catch(() => null);
+    if (mineInfo && gen === mineGen.current) {
+      mineCfg.current = { threads: mineInfo.threads || 1, eco: mineInfo.eco };
+      setMine(mineInfo);
     }
     if (screenRef.current === "network") {
       setNet(await rpc<NetInfo>("getnetworkinfo"));
+    }
+    if (screenRef.current === "addresses" || screenRef.current === "receive" || screenRef.current === "mining") {
+      setWalletAddresses(await rpc<WalletAddress[]>("listaddresses").catch(() => []));
     }
     if (!addressRef.current) {
       const existing = await rpc<string>("getreceivingaddress").catch(() => "");
@@ -300,6 +333,24 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem(UNITS_KEY, units);
   }, [units]);
+
+  useEffect(() => {
+    localStorage.setItem(PAUSE_KEY, pauseWithoutPeers ? "1" : "0");
+    if (!hasRpcSecret()) return;
+    void rpc("setpausewithoutpeers", [pauseWithoutPeers]).catch(() => undefined);
+  }, [pauseWithoutPeers]);
+
+  useEffect(() => {
+    const invoke = shellInvoke();
+    if (!invoke) return;
+    void invoke("check_update")
+      .then((value) => {
+        if (value && typeof value === "object" && (value as UpdateInfo).available) {
+          setUpdate(value as UpdateInfo);
+        }
+      })
+      .catch(() => undefined);
+  }, []);
 
   useEffect(() => {
     let stop = false;
@@ -333,6 +384,7 @@ export default function App() {
           if (stop) return;
           setRpcSecret("__cookie__", secret);
         }
+        void rpc("setpausewithoutpeers", [localStorage.getItem(PAUSE_KEY) === "1"]).catch(() => undefined);
         await refresh();
         if (shell) {
           const status = await readNodeStatus();
@@ -393,7 +445,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (screen !== "home" && screen !== "send" && screen !== "activity" && screen !== "mining" && screen !== "network") return;
+    if (screen !== "home" && screen !== "send" && screen !== "activity" && screen !== "mining" && screen !== "network" && screen !== "addresses" && screen !== "receive") return;
     let timer = 0;
     let lastTouch = 0;
     const arm = () => {
@@ -436,12 +488,12 @@ export default function App() {
         setPreview(null);
         return;
       }
-      void rpc<Preview>("previewsend", [value === "max" ? "max" : value])
+      void rpc<Preview>("previewsend", scheme ? [value === "max" ? "max" : value, scheme] : [value === "max" ? "max" : value])
         .then(setPreview)
         .catch(() => setPreview(null));
     }, 300);
     return () => window.clearTimeout(handle);
-  }, [amount, screen]);
+  }, [amount, screen, scheme]);
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
@@ -550,7 +602,10 @@ export default function App() {
     setBusy(true);
     setError("");
     try {
-      const txid = await rpc<string>("sendtoaddress", [to.trim(), amount.trim()]);
+      const txid = await rpc<string>(
+        "sendtoaddress",
+        scheme ? [to.trim(), amount.trim(), scheme] : [to.trim(), amount.trim()],
+      );
       setNotice(`Sent. ${txid.slice(0, 18)}…`);
       setAmount("");
       setPreview(null);
@@ -665,6 +720,9 @@ export default function App() {
   const catchingUp = nodeStatus?.phase === "syncing" || nodeStatus?.phase === "connecting";
   const currentKey = canary?.active_scheme ?? "falcon-512";
   const nextKey = canary?.next_scheme ?? "ml-dsa-65";
+  const fundedSchemes = (balance?.schemes ?? []).filter((row) => row.feathers > 0);
+  const selectedSchemeBalance = fundedSchemes.find((row) => row.scheme === scheme);
+  const miningWithoutPeers = Boolean(mine?.mining) && (mine?.peers ?? net?.peers ?? nodeStatus?.peers ?? 0) === 0;
 
   return (
     <main className="app" data-screen={screen}>
@@ -693,6 +751,26 @@ export default function App() {
         <section className={`sync-banner sync-${nodeStatus.phase}`} role="status">
           <p className="sync-label">{syncLabel(nodeStatus.phase)}</p>
           <p>{nodeStatus.message}</p>
+        </section>
+      )}
+
+      {update?.available && (
+        <section className="sync-banner update-banner" role="status">
+          <p className="sync-label">Update available</p>
+          <p>
+            Version {update.version}
+            {update.summary ? ` — ${update.summary}` : ""}
+          </p>
+        </section>
+      )}
+
+      {miningWithoutPeers && (
+        <section className="sync-banner mine-warn" role="status">
+          <p className="sync-label">Mining without peers</p>
+          <p>
+            Mining is active with 0 connected peers. Blocks mined while disconnected may end up on an isolated fork.
+            {mine?.paused ? " Mining is paused until a peer reconnects." : ""}
+          </p>
         </section>
       )}
 
@@ -883,6 +961,15 @@ export default function App() {
           <div className="hero">
             <p className="eyebrow">Balance</p>
             <p className="balance">{balance ? show(balance.amount, balance.feathers) : "…"}</p>
+            {fundedSchemes.length > 1 && (
+              <div className="scheme-split">
+                {fundedSchemes.map((row) => (
+                  <p key={row.scheme} className="hero-foot">
+                    {row.scheme} · {show(row.amount, row.feathers)}
+                  </p>
+                ))}
+              </div>
+            )}
             <Dial status={status} />
             <div className="hero-row">
               <p className="hero-foot">{info?.network ?? "mainnet"} · height {info?.blocks ?? 0}</p>
@@ -899,7 +986,8 @@ export default function App() {
             <Pill title="Mining" hint="Threads and rate" onClick={() => { go("mining"); void loadMine(); }} />
             <Pill title="Network" hint="Peers and seeds" onClick={() => { go("network"); void loadNet(); }} />
             <Pill title="Ladder" hint={ladderName(status)} onClick={() => go("security")} />
-            <Pill title="Addresses" hint={`${book.length} saved`} onClick={() => go("book")} />
+            <Pill title="Addresses" hint="Receive, change, payout" onClick={() => { go("addresses"); void rpc<WalletAddress[]>("listaddresses").then(setWalletAddresses); }} />
+            <Pill title="Address book" hint={`${book.length} saved`} onClick={() => go("book")} />
             <Pill title="Settings" hint="Lock, theme, units" onClick={() => go("settings")} />
           </nav>
           {error && <p className="error">{error}</p>}
@@ -913,6 +1001,25 @@ export default function App() {
           <button className="btn btn-primary" type="button" onClick={() => void copyAddress()} disabled={!address}>
             {copied ? "Copied" : "Copy address"}
           </button>
+          <button
+            className="btn btn-quiet"
+            type="button"
+            onClick={() => {
+              setBusy(true);
+              void rpc<string>("getnewaddress", ["falcon-512"])
+                .then((next) => {
+                  addressRef.current = next;
+                  setAddress(next);
+                  return rpc<WalletAddress[]>("listaddresses");
+                })
+                .then(setWalletAddresses)
+                .catch((err: unknown) => setError(err instanceof Error ? err.message : "could not derive an address"))
+                .finally(() => setBusy(false));
+            }}
+          >
+            New address
+          </button>
+          {error && <p className="error">{error}</p>}
         </section>
       )}
 
@@ -937,6 +1044,20 @@ export default function App() {
                 if (value) setTo(value);
               }}
             />
+          )}
+          {fundedSchemes.length > 1 && (
+            <Menu
+              label="Spend from"
+              value={scheme}
+              options={fundedSchemes.map((row) => ({
+                value: row.scheme,
+                label: `${row.scheme} · ${show(row.amount, row.feathers)}`,
+              }))}
+              onChange={setScheme}
+            />
+          )}
+          {fundedSchemes.length > 1 && selectedSchemeBalance && (
+            <p className="muted">Available on {scheme}: {show(selectedSchemeBalance.amount, selectedSchemeBalance.feathers)}. One send cannot mix schemes.</p>
           )}
           <label className="stack">
             <span className="menu-label">Amount</span>
@@ -1015,7 +1136,7 @@ export default function App() {
       {screen === "mining" && (
         <section className="stack">
           <div className="hero">
-            <p className="eyebrow">{mine?.mining ? "Mining" : "Idle"}</p>
+            <p className="eyebrow">{mine?.paused ? "Paused" : mine?.mining ? "Mining" : "Idle"}</p>
             <p className="balance">{mine ? mine.tickets_per_second.toFixed(2) : "…"}</p>
             <p className="hero-meta">Tickets per second</p>
           </div>
@@ -1043,6 +1164,18 @@ export default function App() {
               />
               Eco mode, about a quarter of one core
             </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={pauseWithoutPeers}
+                onChange={(event) => setPauseWithoutPeers(event.target.checked)}
+              />
+              Pause mining when no peers are connected
+            </label>
+            {mine?.payout && <p className="break muted">Mining payout {mine.payout}</p>}
+            {miningWithoutPeers && (
+              <p className="error">Mining with 0 connected peers. Blocks found now may sit on an isolated fork.</p>
+            )}
             <p>Nonces tried: {(mine?.attempts ?? 0).toLocaleString()}. Successful tickets: {(mine?.tickets ?? 0).toLocaleString()}.</p>
             <p>Blocks found this session: {mine?.blocks_found ?? 0}</p>
             <p className="muted">
@@ -1112,6 +1245,7 @@ export default function App() {
             </form>
             {error && <p className="error">{error}</p>}
             {notice && <p className="ok">{notice}</p>}
+            <DiagnosticsButtons setNotice={setNotice} setError={setError} />
           </div>
         </section>
       )}
@@ -1230,6 +1364,72 @@ export default function App() {
         </form>
       )}
 
+      {screen === "addresses" && (
+        <section className="stack">
+          {walletAddresses.length === 0 && <p className="card muted">No addresses yet.</p>}
+          {walletAddresses.map((row) => (
+            <div className="card stack" key={row.address}>
+              <p className="menu-label">
+                {row.kind} · {row.scheme}
+                {row.payout ? " · mining payout" : ""}
+              </p>
+              {row.label && <p>{row.label}</p>}
+              <p className="break">{row.address}</p>
+              <p className="muted">
+                {row.utxos} UTXO{row.utxos === 1 ? "" : "s"} · {show(row.amount, row.feathers)}
+              </p>
+              <button
+                className="btn btn-quiet"
+                type="button"
+                onClick={() => {
+                  void rpc("setminingpayout", [row.address])
+                    .then(() => rpc<WalletAddress[]>("listaddresses"))
+                    .then(setWalletAddresses)
+                    .then(() => setNotice("Mining payout pinned."))
+                    .catch((err: unknown) => setError(err instanceof Error ? err.message : "could not pin payout"));
+                }}
+              >
+                Use as mining payout
+              </button>
+              <button
+                className="text-btn"
+                type="button"
+                onClick={() => {
+                  addressRef.current = row.address;
+                  setAddress(row.address);
+                  go("receive");
+                }}
+              >
+                Show on Receive
+              </button>
+            </div>
+          ))}
+          <div className="card stack">
+            <input className="field" value={labelDraft} onChange={(event) => setLabelDraft(event.target.value)} placeholder="Label" />
+            <input className="field" value={payoutDraft} onChange={(event) => setPayoutDraft(event.target.value)} placeholder="Address to label" spellCheck={false} />
+            <button
+              className="btn"
+              type="button"
+              onClick={() => {
+                if (!payoutDraft.trim()) return;
+                void rpc("setaddresslabel", [payoutDraft.trim(), labelDraft.trim()])
+                  .then(() => rpc<WalletAddress[]>("listaddresses"))
+                  .then((rows) => {
+                    setWalletAddresses(rows);
+                    setLabelDraft("");
+                    setPayoutDraft("");
+                  })
+                  .catch((err: unknown) => setError(err instanceof Error ? err.message : "could not save label"));
+              }}
+            >
+              Save label
+            </button>
+          </div>
+          {error && <p className="error">{error}</p>}
+          {notice && <p className="ok">{notice}</p>}
+        </section>
+      )}
+
       {screen === "book" && (
         <section className="card stack">
           {book.length === 0 && <p className="muted">No saved addresses yet.</p>}
@@ -1319,9 +1519,60 @@ export default function App() {
             Rescan wallet
           </button>
           <p className="muted">Looks through the stored chain for coins this wallet has not counted yet.</p>
+          <DiagnosticsButtons setNotice={setNotice} setError={setError} />
+          {notice && <p className="ok">{notice}</p>}
+          {error && <p className="error">{error}</p>}
         </section>
       )}
     </main>
+  );
+}
+
+function DiagnosticsButtons({
+  setNotice,
+  setError,
+}: {
+  setNotice: (value: string) => void;
+  setError: (value: string) => void;
+}) {
+  return (
+    <div className="stack">
+      <button
+        className="btn btn-quiet"
+        type="button"
+        onClick={() => {
+          const invoke = shellInvoke();
+          if (!invoke) {
+            setError("Diagnostics are available in the desktop app.");
+            return;
+          }
+          void invoke("copy_diagnostics")
+            .then(async (text) => {
+              await navigator.clipboard.writeText(String(text ?? ""));
+              setNotice("Diagnostics copied.");
+            })
+            .catch((err: unknown) => setError(err instanceof Error ? err.message : "could not copy diagnostics"));
+        }}
+      >
+        Copy diagnostics
+      </button>
+      <button
+        className="btn btn-quiet"
+        type="button"
+        onClick={() => {
+          const invoke = shellInvoke();
+          if (!invoke) {
+            setError("The log folder is available in the desktop app.");
+            return;
+          }
+          void invoke("open_log_folder")
+            .then(() => setNotice("Opened the log folder."))
+            .catch((err: unknown) => setError(err instanceof Error ? err.message : "could not open the log folder"));
+        }}
+      >
+        Open log folder
+      </button>
+    </div>
   );
 }
 
@@ -1350,8 +1601,10 @@ function titleFor(screen: Screen): string {
       return "Ladder";
     case "backup":
       return "Backup";
-    case "book":
+    case "addresses":
       return "Addresses";
+    case "book":
+      return "Address book";
     case "settings":
       return "Settings";
     case "rpc":
@@ -1373,6 +1626,7 @@ function backTarget(screen: Screen): Screen | null {
     case "security":
     case "settings":
     case "book":
+    case "addresses":
       return "home";
     case "review":
       return "send";

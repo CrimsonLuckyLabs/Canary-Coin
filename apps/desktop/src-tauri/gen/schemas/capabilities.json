@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Local wallet window","local":true,"windows":["main"],"permissions":["core:default","allow-read-rpc-cookie"]}}
+{"default":{"identifier":"default","description":"Local wallet window","local":true,"windows":["main"],"permissions":["core:default","allow-read-rpc-cookie","allow-desktop-helpers"]}}

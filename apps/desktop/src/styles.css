@@ -612,8 +612,19 @@ h1 {
 .sync-syncing,
 .sync-connecting,
 .sync-loading_chain,
-.sync-starting_network {
+.sync-starting_network,
+.update-banner {
   border: 2px solid var(--yellow);
+}
+
+.mine-warn {
+  border: 2px solid var(--amber);
+}
+
+.scheme-split {
+  display: grid;
+  gap: 4px;
+  margin-top: 8px;
 }
 
 .facts {

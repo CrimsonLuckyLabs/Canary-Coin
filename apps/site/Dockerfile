@@ -3,7 +3,7 @@
 FROM nginx:1.27-alpine
 COPY nginx.conf.template /etc/nginx/nginx.conf.template
 COPY docker-entrypoint.sh /docker-entrypoint.sh
-COPY index.html styles.css explorer.js /usr/share/nginx/html/
+COPY index.html styles.css explorer.js version.json /usr/share/nginx/html/
 RUN chmod +x /docker-entrypoint.sh
 ENV PORT=8080
 EXPOSE 8080

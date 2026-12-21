@@ -1,14 +1,15 @@
 //! Desktop shell. Starts a mainnet node on 127.0.0.1:18621 and leaves it running.
 //! The wallet listens for peers and remembers public addresses that worked.
 //! It does not publish a private network address. `seeds.txt` includes the
-//! public seed hostname. An existing file keeps its other lines and gains
-//! that seed when it is missing. Devnet and testnet stay on the CLI.
+//! public seed hostnames. An existing file keeps its other lines and gains
+//! those seeds when they are missing. Devnet and testnet stay on the CLI.
 //! Wallet RPC stays on this computer.
 
 // A release Windows binary is a GUI program, so Explorer does not open a
 // console. Debug builds stay console apps, which is the usual Tauri setup.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod log;
 mod status;
 
 use canary_consensus::NetworkParams;
@@ -16,6 +17,9 @@ use canary_node::{ensure_public_seed, read_seed_file, Node, NodeConfig, NodeStar
 use status::NodeStatus;
 use std::sync::Mutex;
 use tauri::{Manager, State};
+
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_UPDATE_URL: &str = "https://canary.network/version.json";
 
 struct AppNode {
     node: Mutex<Option<Node>>,
@@ -31,6 +35,7 @@ fn set_status(app: &tauri::AppHandle, next: NodeStatus) {
 fn start_mainnet(app: &tauri::AppHandle) -> Result<Node, String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    log::init(&dir);
     let seed_path = dir.join("seeds.txt");
     ensure_public_seed(&seed_path)?;
     let seeds = read_seed_file(&seed_path)?;
@@ -49,6 +54,8 @@ fn start_mainnet(app: &tauri::AppHandle) -> Result<Node, String> {
             public_addr: std::env::var("CANARY_PUBLIC_ADDR")
                 .ok()
                 .filter(|value| !value.trim().is_empty()),
+            max_peers: 0,
+            max_peers_per_ip: 0,
         },
         move |event| match event {
             NodeStartEvent::LoadingChain { done, total } => {
@@ -72,6 +79,14 @@ fn boot_node(app: tauri::AppHandle) {
         set_status(&app, NodeStatus::loading(0, 0));
         match start_mainnet(&app) {
             Ok(node) => {
+                log::info(&format!(
+                    "node ready height {} peers {}",
+                    node.height(),
+                    node.peer_count()
+                ));
+                if node.peer_count() == 0 {
+                    log::warn("node started with 0 connected peers");
+                }
                 let live = NodeStatus::live(
                     node.height(),
                     node.peer_count() as u64,
@@ -81,6 +96,7 @@ fn boot_node(app: tauri::AppHandle) {
                 set_status(&app, live);
             }
             Err(err) => {
+                log::error(&err);
                 set_status(&app, NodeStatus::error(err));
             }
         }
@@ -135,7 +151,8 @@ fn ensure_node(state: State<AppNode>) -> Result<String, String> {
 /// never becomes part of the password.
 fn parse_rpc_cookie(bytes: &[u8]) -> Result<String, String> {
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    let text = std::str::from_utf8(bytes).map_err(|_| "The node cookie file is not text.".to_string())?;
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| "The node cookie file is not text.".to_string())?;
     let line = text
         .trim_start_matches('\u{feff}')
         .lines()
@@ -164,7 +181,9 @@ fn read_rpc_cookie(state: State<AppNode>, app: tauri::AppHandle) -> Result<Strin
         return Err(err);
     }
     if !status.ready {
-        return Err("The local node cookie is not ready. It is written when the node starts.".into());
+        return Err(
+            "The local node cookie is not ready. It is written when the node starts.".into(),
+        );
     }
     let dir = app
         .path()
@@ -174,6 +193,118 @@ fn read_rpc_cookie(state: State<AppNode>, app: tauri::AppHandle) -> Result<Strin
         "The local node cookie is not ready. It is written when the node starts.".to_string()
     })?;
     parse_rpc_cookie(&bytes)
+}
+
+#[tauri::command]
+fn copy_diagnostics(state: State<AppNode>, app: tauri::AppHandle) -> Result<String, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "The app data directory is not available.".to_string())?;
+    let status = live_status(&state);
+    let body = format!(
+        "Canary {APP_VERSION}\nphase {}\nheight {}\npeers {}\nmessage {}\n\n{}",
+        status.phase,
+        status.height,
+        status.peers,
+        log::redact(&status.message),
+        log::tail(&dir, 80)
+    );
+    Ok(body)
+}
+
+#[tauri::command]
+fn open_log_folder(app: tauri::AppHandle) -> Result<String, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "The app data directory is not available.".to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    open_folder(&dir)?;
+    Ok(dir.display().to_string())
+}
+
+fn open_folder(dir: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+#[derive(serde::Serialize)]
+struct UpdateInfo {
+    available: bool,
+    version: String,
+    summary: String,
+    download_url: String,
+}
+
+#[tauri::command]
+fn check_update() -> UpdateInfo {
+    let url = std::env::var("CANARY_UPDATE_URL").unwrap_or_else(|_| DEFAULT_UPDATE_URL.to_string());
+    match fetch_version(&url) {
+        Ok(info) if version_newer(&info.version, APP_VERSION) => info,
+        _ => UpdateInfo {
+            available: false,
+            version: APP_VERSION.into(),
+            summary: String::new(),
+            download_url: String::new(),
+        },
+    }
+}
+
+fn fetch_version(url: &str) -> Result<UpdateInfo, String> {
+    let response = ureq::get(url)
+        .timeout(std::time::Duration::from_secs(4))
+        .call()
+        .map_err(|e| e.to_string())?;
+    let value: serde_json::Value = response.into_json().map_err(|e| e.to_string())?;
+    Ok(UpdateInfo {
+        available: true,
+        version: value["version"].as_str().unwrap_or("").to_string(),
+        summary: value["summary"].as_str().unwrap_or("").to_string(),
+        download_url: value["download_url"]
+            .as_str()
+            .or_else(|| value["downloadUrl"].as_str())
+            .unwrap_or("")
+            .to_string(),
+    })
+}
+
+fn version_newer(latest: &str, current: &str) -> bool {
+    parse_version(latest) > parse_version(current)
+}
+
+fn parse_version(text: &str) -> (u64, u64, u64) {
+    let mut parts = text.trim().trim_start_matches('v').split('.');
+    let major = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let patch = parts
+        .next()
+        .and_then(|p| p.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(0);
+    (major, minor, patch)
 }
 
 fn focus_main(app: &tauri::AppHandle) {
@@ -194,17 +325,27 @@ fn main() {
             status: Mutex::new(NodeStatus::loading(0, 0)),
         })
         .setup(|app| {
+            if let Ok(dir) = app.path().app_data_dir() {
+                log::init(&dir);
+            }
             boot_node(app.handle().clone());
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![ensure_node, read_rpc_cookie, node_status])
+        .invoke_handler(tauri::generate_handler![
+            ensure_node,
+            read_rpc_cookie,
+            node_status,
+            copy_diagnostics,
+            open_log_folder,
+            check_update
+        ])
         .run(tauri::generate_context!())
         .expect("canary desktop");
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_rpc_cookie;
+    use super::{parse_rpc_cookie, parse_version, version_newer};
 
     #[test]
     fn bom_is_not_part_of_the_password() {
@@ -215,7 +356,10 @@ mod tests {
 
     #[test]
     fn trailing_newlines_are_not_part_of_the_password() {
-        assert_eq!(parse_rpc_cookie(b"__cookie__:deadbeef\n\n").unwrap(), "deadbeef");
+        assert_eq!(
+            parse_rpc_cookie(b"__cookie__:deadbeef\n\n").unwrap(),
+            "deadbeef"
+        );
     }
 
     #[test]
@@ -228,5 +372,13 @@ mod tests {
     fn other_lines_are_refused() {
         assert!(parse_rpc_cookie(b"canary:secret\n").is_err());
         assert!(parse_rpc_cookie(b"\n").is_err());
+    }
+
+    #[test]
+    fn newer_versions_compare_by_number() {
+        assert!(version_newer("0.2.1", "0.2.0"));
+        assert!(!version_newer("0.2.0", "0.2.0"));
+        assert!(!version_newer("0.1.9", "0.2.0"));
+        assert_eq!(parse_version("v1.2.3"), (1, 2, 3));
     }
 }

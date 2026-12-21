@@ -633,18 +633,22 @@ dependencies = [
 
 [[package]]
 name = "canary-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "canary-consensus",
  "canary-crypto",
  "canary-node",
+ "canary-primitives",
+ "canary-wallet",
  "clap",
+ "ctrlc",
+ "serde_json",
  "zeroize",
 ]
 
 [[package]]
 name = "canary-consensus"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "canary-crypto",
  "canary-pow",
@@ -655,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "canary-crypto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aead",
  "aes",
@@ -678,7 +682,7 @@ dependencies = [
 
 [[package]]
 name = "canary-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "canary-consensus",
  "canary-node",
@@ -687,11 +691,12 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-single-instance",
+ "ureq",
 ]
 
 [[package]]
 name = "canary-mempool"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "canary-consensus",
  "canary-crypto",
@@ -700,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "canary-miner"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "canary-consensus",
  "canary-primitives",
@@ -709,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "canary-node"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "canary-consensus",
  "canary-crypto",
@@ -728,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "canary-p2p"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "canary-primitives",
  "cbor4ii",
@@ -740,7 +745,7 @@ dependencies = [
 
 [[package]]
 name = "canary-pow"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "canary-primitives",
  "hex",
@@ -750,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "canary-primitives"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "hex",
@@ -759,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "canary-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "canary-consensus",
  "canary-crypto",
@@ -770,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "canary-wallet"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "canary-consensus",
  "canary-crypto",
@@ -1190,6 +1195,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0369ee1ad671834580515889b80f2ea915f23b8be8d0daa4bbaf2ac5c7590835"
 dependencies = [
  "cipher",
+]
+
+[[package]]
+name = "ctrlc"
+version = "3.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e3856ec917bc75acd6f710368fe26b352b5d274c20642d2c0a3ee620e27f818"
+dependencies = [
+ "dispatch2",
+ "nix",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4597,6 +4613,7 @@ version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
+ "log",
  "once_cell",
  "ring",
  "rustls-pki-types",
@@ -5830,6 +5847,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
+name = "ureq"
+version = "2.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02d1a66277ed75f640d608235660df48c8e3c19f3b4edb6a263315626cc3c01d"
+dependencies = [
+ "base64 0.22.1",
+ "flate2",
+ "log",
+ "once_cell",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "url",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
 name = "url"
 version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6095,6 +6130,24 @@ dependencies = [
  "pkg-config",
  "soup3-sys",
  "system-deps 9.0.1",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "0.26.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
+dependencies = [
+ "webpki-roots 1.0.12",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]

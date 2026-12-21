@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 pub use address::{
     address_for, address_hrp, backup_hash, decode_address, pk_hash, Address, AddressKind,
 };
-pub use kdf::{mnemonic_from_phrase, new_mnemonic, subseed, Mnemonic};
+pub use kdf::{mnemonic_from_phrase, new_mnemonic, subseed, subseed_hd, Mnemonic};
 pub use honeypot::{
     honeypot_test_keypair, honeypot_test_public, honeypot_test_subseed, open_honeypot_keys,
     seal_honeypot_keys, HONEYPOT_TEST_DOMAIN,

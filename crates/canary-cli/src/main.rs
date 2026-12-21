@@ -1,18 +1,25 @@
-//! `canary node` runs a node. `canary devnet` runs the three-node payment and exits.
+//! `canary node` runs a node. `canary mine` is the same process with mining on.
+//! `canary wallet` manages the local wallet. `canary status`, `peers`,
+//! `mine-start`, `mine-stop`, and `rpc` talk to a running node and read
+//! `datadir/rpc.cookie` by default.
 //! `canary genesis` prints a genesis hash and does not start a network.
 //! `canary honeypot keygen` writes an encrypted secret file and prints public keys.
-//! Mainnet uses the pinned headline and honeypot public keys. A start with
-//! those keys missing is still refused.
 
 use canary_consensus::NetworkParams;
 use canary_crypto::{seal_honeypot_keys, KdfParams};
-use canary_node::{resolve_seed, Node, NodeConfig};
+use canary_node::{read_rpc_cookie, resolve_seed, rpc_call, Node, NodeConfig, PUBLIC_SEEDS};
+use canary_wallet::Wallet;
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use serde_json::{json, Value};
+use std::io::{self, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
-#[command(name = "canary", about = "Canary node")]
+#[command(name = "canary", about = "Canary node, wallet, and miner")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -60,6 +67,15 @@ enum Command {
         /// Cap the miner at about a quarter of one core.
         #[arg(long)]
         eco: bool,
+        /// Start mining after the node is up.
+        #[arg(long)]
+        mine: bool,
+        /// Coinbase payout address. Defaults to the wallet mining payout.
+        #[arg(long)]
+        payout: Option<String>,
+        /// Pause hashing while no peer is connected, and resume when one is.
+        #[arg(long)]
+        pause_without_peers: bool,
         /// Address other nodes can dial. A Railway seed uses the public proxy
         /// host and port, for example iriguchi.proxy.rlwy.net:29867. The
         /// container port is not that port. Unset, a node advertises itself
@@ -69,11 +85,220 @@ enum Command {
         /// Read-only explorer, for example 127.0.0.1:18622. Not the wallet RPC.
         #[arg(long)]
         explorer: Option<String>,
+        /// Connected peer cap. Desktop and home nodes default to 16.
+        /// A public seed can raise this, for example `--max-peers 128`.
+        #[arg(long, default_value_t = 16)]
+        max_peers: usize,
+        /// Inbound connections allowed from one remote IP.
+        #[arg(long, default_value_t = 8)]
+        max_peers_per_ip: usize,
+    },
+    /// Start a node and mine. Same flags as `canary node --mine`.
+    Mine {
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+        #[arg(long)]
+        rpc_password: Option<String>,
+        #[arg(long = "seed")]
+        seeds: Vec<String>,
+        #[arg(long)]
+        seed_file: Option<PathBuf>,
+        #[arg(long)]
+        listen_public: bool,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        #[arg(long)]
+        eco: bool,
+        #[arg(long)]
+        payout: Option<String>,
+        #[arg(long)]
+        pause_without_peers: bool,
+        #[arg(long)]
+        public_addr: Option<String>,
+        #[arg(long)]
+        explorer: Option<String>,
+        #[arg(long, default_value_t = 16)]
+        max_peers: usize,
+        #[arg(long, default_value_t = 8)]
+        max_peers_per_ip: usize,
+    },
+    /// Wallet commands. Talk to a running node when one is up.
+    Wallet {
+        #[command(subcommand)]
+        command: WalletCommand,
+    },
+    /// Chain and miner status from the local node.
+    Status {
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+    },
+    /// Connected peers.
+    Peers {
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+    },
+    /// Ask a running node to start mining.
+    MineStart {
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+        #[arg(long)]
+        payout: Option<String>,
+    },
+    /// Ask a running node to stop mining.
+    MineStop {
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+    },
+    /// Raw JSON-RPC. Reads `datadir/rpc.cookie` unless `--rpc-password` is set.
+    Rpc {
+        method: String,
+        /// JSON values or bare strings, in order.
+        params: Vec<String>,
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+        #[arg(long)]
+        rpc_password: Option<String>,
     },
     /// Generate honeypot keypairs. Prints public keys. Writes secrets only to an encrypted file.
     Honeypot {
         #[command(subcommand)]
         command: HoneypotCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum WalletCommand {
+    /// Create `datadir/wallet.json` and print the 24 words once.
+    Create {
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long)]
+        password_file: Option<PathBuf>,
+        #[arg(long, default_value = "")]
+        passphrase: String,
+    },
+    /// Restore from 24 words.
+    Restore {
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        phrase: Option<String>,
+        #[arg(long)]
+        phrase_file: Option<PathBuf>,
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long)]
+        password_file: Option<PathBuf>,
+        #[arg(long, default_value = "")]
+        passphrase: String,
+    },
+    /// Unlock the wallet on a running node.
+    Unlock {
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long)]
+        password_file: Option<PathBuf>,
+        #[arg(long, default_value = "")]
+        passphrase: String,
+    },
+    /// Print the current receive address.
+    Address {
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+    },
+    /// Derive the next receive address.
+    NewAddress {
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+        #[arg(long, default_value = "falcon-512")]
+        scheme: String,
+    },
+    /// List receive, change, and legacy addresses.
+    Addresses {
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+        /// Pin this address as the mining payout.
+        #[arg(long)]
+        payout: Option<String>,
+    },
+    /// Spendable balance, with a per-scheme breakdown when more than one scheme holds coins.
+    Balance {
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+    },
+    /// Send CANARY. `--scheme` is required when more than one scheme has a balance.
+    Send {
+        to: String,
+        amount: String,
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+        #[arg(long)]
+        scheme: Option<String>,
+    },
+    /// Move coins to the next ladder scheme.
+    Migrate {
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
     },
 }
 
@@ -121,18 +346,6 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("headline: {}", params.headline);
             println!("genesis: {}", genesis.hash());
             println!("launchable: {}", params.launchable);
-            let committed = NetworkParams::mainnet_draft();
-            if params.name == "mainnet" && !committed.launchable {
-                println!(
-                    "Finalise by setting MAINNET_HEADLINE in crates/canary-consensus/src/rules.rs"
-                );
-                println!("to this headline, pinning this genesis hash in the consensus test, and rebuilding.");
-                println!("Until that constant drops the word PLACEHOLDER, `canary node --network mainnet` refuses to start.");
-                println!(
-                    "Mainnet also refuses to start until MAINNET_HONEYPOT_PUBLIC holds the four public keys"
-                );
-                println!("from `canary honeypot keygen --network mainnet --password-file <path> --out <path>`.");
-            }
             Ok(())
         }
         Command::Honeypot { command } => match command {
@@ -147,58 +360,604 @@ fn run(cli: Cli) -> Result<(), String> {
             datadir,
             rpc_port,
             rpc_password,
-            mut seeds,
+            seeds,
             seed_file,
             listen_public,
             threads,
             eco,
+            mine,
+            payout,
+            pause_without_peers,
             public_addr,
             explorer,
+            max_peers,
+            max_peers_per_ip,
+        } => run_node(
+            &network,
+            datadir,
+            rpc_port,
+            rpc_password,
+            seeds,
+            seed_file,
+            listen_public,
+            threads,
+            eco,
+            mine,
+            payout,
+            pause_without_peers,
+            public_addr,
+            explorer,
+            max_peers,
+            max_peers_per_ip,
+        ),
+        Command::Mine {
+            network,
+            datadir,
+            rpc_port,
+            rpc_password,
+            seeds,
+            seed_file,
+            listen_public,
+            threads,
+            eco,
+            payout,
+            pause_without_peers,
+            public_addr,
+            explorer,
+            max_peers,
+            max_peers_per_ip,
+        } => run_node(
+            &network,
+            datadir,
+            rpc_port,
+            rpc_password,
+            seeds,
+            seed_file,
+            listen_public,
+            threads,
+            eco,
+            true,
+            payout,
+            pause_without_peers,
+            public_addr,
+            explorer,
+            max_peers,
+            max_peers_per_ip,
+        ),
+        Command::Wallet { command } => run_wallet(command),
+        Command::Status {
+            datadir,
+            network,
+            rpc_port,
         } => {
-            let params = params_for(&network)?;
-            if let Some(path) = seed_file {
-                let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-                seeds.extend(canary_node::read_seed_lines(&text));
+            let info = rpc_wallet(&datadir, &network, rpc_port, "getblockchaininfo", json!([]))?;
+            let net = rpc_wallet(&datadir, &network, rpc_port, "getnetworkinfo", json!([]))?;
+            let mine = rpc_wallet(&datadir, &network, rpc_port, "getmininginfo", json!([]))?;
+            print_status(&info, &net, &mine);
+            Ok(())
+        }
+        Command::Peers {
+            datadir,
+            network,
+            rpc_port,
+        } => {
+            let peers = rpc_wallet(&datadir, &network, rpc_port, "getpeerinfo", json!([]))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&peers).unwrap_or_default()
+            );
+            Ok(())
+        }
+        Command::MineStart {
+            datadir,
+            network,
+            rpc_port,
+            payout,
+        } => {
+            if let Some(address) = payout {
+                rpc_wallet(
+                    &datadir,
+                    &network,
+                    rpc_port,
+                    "setminingpayout",
+                    json!([address]),
+                )?;
             }
-            let rpc_port = rpc_port.unwrap_or(params.rpc_port);
-            let node = Node::start(NodeConfig {
-                datadir,
-                rpc_port,
-                params: params.clone(),
-                fast_kdf: false,
-                rpc_password,
-                seeds: seeds.clone(),
-                listen_public,
-                threads,
-                eco,
-                public_addr: public_addr
-                    .or_else(|| std::env::var("CANARY_PUBLIC_ADDR").ok())
-                    .filter(|value| !value.trim().is_empty()),
-            })?;
-            println!("{} node", params.name);
-            println!("p2p  {}", node.listen());
-            println!("rpc  http://{}/", node.rpc_addr());
-            println!("cookie {}", node_cookie_hint());
-            if let Some(explorer) = explorer {
-                let addr: std::net::SocketAddr = explorer
-                    .parse()
-                    .map_err(|_| format!("explorer address must be host:port, not {explorer}"))?;
-                let bound = node.serve_explorer(addr)?;
-                println!("explorer http://{bound}/api/explorer");
-            }
-            if !params.launchable {
-                println!("this network refused to start");
-            }
-            for seed in &seeds {
-                if resolve_seed(seed, params.p2p_port).is_none() {
-                    println!("seed not resolved: {seed}");
-                }
-            }
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(3600));
-            }
+            rpc_wallet(&datadir, &network, rpc_port, "setmining", json!([true]))?;
+            println!("mining");
+            Ok(())
+        }
+        Command::MineStop {
+            datadir,
+            network,
+            rpc_port,
+        } => {
+            rpc_wallet(&datadir, &network, rpc_port, "setmining", json!([false]))?;
+            println!("stopped");
+            Ok(())
+        }
+        Command::Rpc {
+            method,
+            params,
+            datadir,
+            network,
+            rpc_port,
+            rpc_password,
+        } => {
+            let parsed: Vec<Value> = params.iter().map(|item| parse_rpc_param(item)).collect();
+            let result = if let Some(password) = rpc_password {
+                let params = params_for(&network)?;
+                let port = rpc_port.unwrap_or(params.rpc_port);
+                let addr = SocketAddr::from(([127, 0, 0, 1], port));
+                let reply = canary_node_rpc_password(addr, &password, &method, json!(parsed))?;
+                rpc_result(reply)?
+            } else {
+                rpc_wallet(&datadir, &network, rpc_port, &method, json!(parsed))?
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result).unwrap_or_default()
+            );
+            Ok(())
         }
     }
+}
+
+fn run_node(
+    network: &str,
+    datadir: PathBuf,
+    rpc_port: Option<u16>,
+    rpc_password: Option<String>,
+    mut seeds: Vec<String>,
+    seed_file: Option<PathBuf>,
+    listen_public: bool,
+    threads: usize,
+    eco: bool,
+    mine: bool,
+    payout: Option<String>,
+    pause_without_peers: bool,
+    public_addr: Option<String>,
+    explorer: Option<String>,
+    max_peers: usize,
+    max_peers_per_ip: usize,
+) -> Result<(), String> {
+    let params = params_for(network)?;
+    if let Some(path) = seed_file {
+        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        seeds.extend(canary_node::read_seed_lines(&text));
+    }
+    if seeds.is_empty() {
+        let stored = datadir.join("seeds.txt");
+        if stored.exists() {
+            seeds.extend(canary_node::read_seed_file(&stored)?);
+        }
+    }
+    if seeds.is_empty() && params.name == "mainnet" {
+        seeds.extend(PUBLIC_SEEDS.iter().map(|seed| seed.to_string()));
+    }
+    let rpc_port = rpc_port.unwrap_or(params.rpc_port);
+    let node = Node::start(NodeConfig {
+        datadir: datadir.clone(),
+        rpc_port,
+        params: params.clone(),
+        fast_kdf: false,
+        rpc_password,
+        seeds: seeds.clone(),
+        listen_public,
+        threads,
+        eco,
+        public_addr: public_addr
+            .or_else(|| std::env::var("CANARY_PUBLIC_ADDR").ok())
+            .filter(|value| !value.trim().is_empty()),
+        max_peers,
+        max_peers_per_ip,
+    })?;
+    if pause_without_peers {
+        node.set_pause_without_peers(true);
+    }
+    if let Some(address) = payout.as_deref() {
+        node.set_payout_address(address)?;
+    }
+    println!("{} node", params.name);
+    println!("p2p  {}", node.listen());
+    println!("rpc  http://{}/", node.rpc_addr());
+    println!("cookie {}", node_cookie_hint());
+    if let Some(explorer) = explorer {
+        let addr: std::net::SocketAddr = explorer
+            .parse()
+            .map_err(|_| format!("explorer address must be host:port, not {explorer}"))?;
+        let bound = node.serve_explorer(addr)?;
+        println!("explorer http://{bound}/api/explorer");
+    }
+    if !params.launchable {
+        println!("this network refused to start");
+    }
+    for seed in &seeds {
+        if resolve_seed(seed, params.p2p_port).is_none() {
+            println!("seed not resolved: {seed}");
+        }
+    }
+    if mine {
+        node.set_mining(true)?;
+        println!("mining");
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    ctrlc::set_handler(move || {
+        flag.store(true, Ordering::Relaxed);
+    })
+    .map_err(|e| e.to_string())?;
+    while !stop.load(Ordering::Relaxed) {
+        print_live(&node);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    let _ = node.set_mining(false);
+    println!("\nshutting down");
+    drop(node);
+    Ok(())
+}
+
+fn print_live(node: &Node) {
+    let mine = node
+        .rpc("getmininginfo", json!([]))
+        .ok()
+        .and_then(|value| value.get("result").cloned())
+        .unwrap_or(json!({}));
+    let hashing = mine["hashing"].as_bool().unwrap_or(false);
+    let paused = mine["paused"].as_bool().unwrap_or(false);
+    let state = if paused {
+        "paused"
+    } else if hashing || mine["mining"].as_bool().unwrap_or(false) {
+        "mining"
+    } else {
+        "idle"
+    };
+    let rate = mine["tickets_per_second"].as_f64().unwrap_or(0.0);
+    let found = mine["blocks_found"].as_u64().unwrap_or(0);
+    print!(
+        "\rheight {}  peers {}  {}  {:.2} t/s  found {}   ",
+        node.height(),
+        node.peer_count(),
+        state,
+        rate,
+        found
+    );
+    let _ = io::stdout().flush();
+    if node.peer_count() == 0 && mine["mining"].as_bool().unwrap_or(false) {
+        print!("\nwarning: mining with 0 connected peers. Blocks found while disconnected may end up on an isolated fork.\n");
+        if paused {
+            print!("mining paused until a peer reconnects.\n");
+        }
+    }
+}
+
+fn print_status(info: &Value, net: &Value, mine: &Value) {
+    println!("network {}", info["network"].as_str().unwrap_or(""));
+    println!("height  {}", info["blocks"]);
+    println!("peers   {}", net["peers"]);
+    println!("sync    {}", net["sync"].as_str().unwrap_or(""));
+    let mining = mine["mining"].as_bool().unwrap_or(false);
+    let paused = mine["paused"].as_bool().unwrap_or(false);
+    println!(
+        "mining  {}",
+        if paused {
+            "paused (0 peers)"
+        } else if mining {
+            "on"
+        } else {
+            "off"
+        }
+    );
+    println!(
+        "rate    {:.2} tickets/s",
+        mine["tickets_per_second"].as_f64().unwrap_or(0.0)
+    );
+    if let Some(warning) = mine["warning"].as_str() {
+        println!("warning: {warning}");
+    }
+}
+
+fn run_wallet(command: WalletCommand) -> Result<(), String> {
+    match command {
+        WalletCommand::Create {
+            datadir,
+            network,
+            password,
+            password_file,
+            passphrase,
+        } => {
+            let password = wallet_password(password, password_file)?;
+            if node_up(&datadir, &network, None) {
+                let result = rpc_wallet(
+                    &datadir,
+                    &network,
+                    None,
+                    "createwallet",
+                    json!([password, passphrase]),
+                )?;
+                println!("{}", result["mnemonic"].as_str().unwrap_or(""));
+                println!("shown once; write these 24 words down");
+                return Ok(());
+            }
+            create_wallet_file(&datadir, &network, &password, &passphrase)
+        }
+        WalletCommand::Restore {
+            datadir,
+            network,
+            phrase,
+            phrase_file,
+            password,
+            password_file,
+            passphrase,
+        } => {
+            let password = wallet_password(password, password_file)?;
+            let phrase = wallet_phrase(phrase, phrase_file)?;
+            if node_up(&datadir, &network, None) {
+                rpc_wallet(
+                    &datadir,
+                    &network,
+                    None,
+                    "restore",
+                    json!([phrase, password, passphrase]),
+                )?;
+                println!("restored");
+                return Ok(());
+            }
+            restore_wallet_file(&datadir, &network, &phrase, &password, &passphrase)
+        }
+        WalletCommand::Unlock {
+            datadir,
+            network,
+            rpc_port,
+            password,
+            password_file,
+            passphrase,
+        } => {
+            let password = wallet_password(password, password_file)?;
+            rpc_wallet(
+                &datadir,
+                &network,
+                rpc_port,
+                "unlock",
+                json!([password, passphrase]),
+            )?;
+            println!("unlocked");
+            Ok(())
+        }
+        WalletCommand::Address {
+            datadir,
+            network,
+            rpc_port,
+        } => {
+            let address = rpc_wallet(
+                &datadir,
+                &network,
+                rpc_port,
+                "getreceivingaddress",
+                json!([]),
+            )?;
+            println!("{}", address.as_str().unwrap_or(""));
+            Ok(())
+        }
+        WalletCommand::NewAddress {
+            datadir,
+            network,
+            rpc_port,
+            scheme,
+        } => {
+            let address = rpc_wallet(
+                &datadir,
+                &network,
+                rpc_port,
+                "getnewaddress",
+                json!([scheme]),
+            )?;
+            println!("{}", address.as_str().unwrap_or(""));
+            Ok(())
+        }
+        WalletCommand::Addresses {
+            datadir,
+            network,
+            rpc_port,
+            payout,
+        } => {
+            if let Some(address) = payout {
+                rpc_wallet(
+                    &datadir,
+                    &network,
+                    rpc_port,
+                    "setminingpayout",
+                    json!([address]),
+                )?;
+            }
+            let rows = rpc_wallet(&datadir, &network, rpc_port, "listaddresses", json!([]))?;
+            if let Some(list) = rows.as_array() {
+                for row in list {
+                    println!(
+                        "{}  {}  {}  utxos {}  {}{}",
+                        row["kind"].as_str().unwrap_or(""),
+                        row["scheme"].as_str().unwrap_or(""),
+                        row["address"].as_str().unwrap_or(""),
+                        row["utxos"],
+                        row["amount"].as_str().unwrap_or(""),
+                        if row["payout"].as_bool().unwrap_or(false) {
+                            "  payout"
+                        } else {
+                            ""
+                        }
+                    );
+                    if let Some(label) = row["label"].as_str() {
+                        if !label.is_empty() {
+                            println!("  label {label}");
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        WalletCommand::Balance {
+            datadir,
+            network,
+            rpc_port,
+        } => {
+            let balance = rpc_wallet(&datadir, &network, rpc_port, "getbalance", json!([]))?;
+            println!("{}", balance["amount"].as_str().unwrap_or("0"));
+            if let Some(schemes) = balance["schemes"].as_array() {
+                if schemes.len() > 1 {
+                    for row in schemes {
+                        println!(
+                            "  {}  {}",
+                            row["scheme"].as_str().unwrap_or(""),
+                            row["amount"].as_str().unwrap_or("")
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        WalletCommand::Send {
+            to,
+            amount,
+            datadir,
+            network,
+            rpc_port,
+            scheme,
+        } => {
+            let mut params = vec![json!(to), json!(amount)];
+            if let Some(scheme) = scheme {
+                params.push(json!(scheme));
+            }
+            let txid = rpc_wallet(&datadir, &network, rpc_port, "sendtoaddress", json!(params))?;
+            println!("{}", txid.as_str().unwrap_or(""));
+            Ok(())
+        }
+        WalletCommand::Migrate {
+            datadir,
+            network,
+            rpc_port,
+        } => {
+            let moved = rpc_wallet(&datadir, &network, rpc_port, "migrate", json!([]))?;
+            println!("{}", moved["txid"].as_str().unwrap_or(""));
+            println!("{}", moved["address"].as_str().unwrap_or(""));
+            Ok(())
+        }
+    }
+}
+
+fn create_wallet_file(
+    datadir: &Path,
+    network: &str,
+    password: &str,
+    passphrase: &str,
+) -> Result<(), String> {
+    std::fs::create_dir_all(datadir).map_err(|e| e.to_string())?;
+    let path = datadir.join("wallet.json");
+    if path.exists() {
+        return Err("a wallet already exists in this datadir".into());
+    }
+    let params = params_for(network)?;
+    let (mut wallet, phrase) =
+        Wallet::create_with_passphrase(password, KdfParams::recommended(), passphrase)
+            .map_err(|e| e.to_string())?;
+    wallet.set_hrp(&params.hrp);
+    wallet
+        .new_address(canary_primitives::SchemeId::Falcon512)
+        .map_err(|e| e.to_string())?;
+    wallet.save(&path).map_err(|e| e.to_string())?;
+    println!("{phrase}");
+    println!("shown once; write these 24 words down");
+    Ok(())
+}
+
+fn restore_wallet_file(
+    datadir: &Path,
+    network: &str,
+    phrase: &str,
+    password: &str,
+    passphrase: &str,
+) -> Result<(), String> {
+    std::fs::create_dir_all(datadir).map_err(|e| e.to_string())?;
+    let path = datadir.join("wallet.json");
+    if path.exists() {
+        return Err("a wallet already exists in this datadir".into());
+    }
+    let params = params_for(network)?;
+    let mut wallet =
+        Wallet::restore_with_passphrase(phrase, password, KdfParams::recommended(), passphrase)
+            .map_err(|e| e.to_string())?;
+    wallet.set_hrp(&params.hrp);
+    wallet.save(&path).map_err(|e| e.to_string())?;
+    println!("restored");
+    Ok(())
+}
+
+fn wallet_password(
+    password: Option<String>,
+    password_file: Option<PathBuf>,
+) -> Result<String, String> {
+    if let Some(path) = password_file {
+        let bytes = read_password(&path)?;
+        return String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string());
+    }
+    if let Some(password) = password {
+        return Ok(password);
+    }
+    eprint!("Wallet password: ");
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    Ok(line.trim_end_matches(['\n', '\r']).to_string())
+}
+
+fn wallet_phrase(phrase: Option<String>, phrase_file: Option<PathBuf>) -> Result<String, String> {
+    if let Some(path) = phrase_file {
+        return std::fs::read_to_string(path)
+            .map(|text| text.trim().to_string())
+            .map_err(|e| e.to_string());
+    }
+    phrase.ok_or_else(|| "pass --phrase or --phrase-file".into())
+}
+
+fn node_up(datadir: &Path, network: &str, rpc_port: Option<u16>) -> bool {
+    rpc_wallet(datadir, network, rpc_port, "getblockcount", json!([])).is_ok()
+}
+
+fn rpc_wallet(
+    datadir: &Path,
+    network: &str,
+    rpc_port: Option<u16>,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let params_net = params_for(network)?;
+    let port = rpc_port.unwrap_or(params_net.rpc_port);
+    let cookie = read_rpc_cookie(datadir)?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let reply = rpc_call(addr, &cookie, method, params)?;
+    rpc_result(reply)
+}
+
+fn rpc_result(reply: Value) -> Result<Value, String> {
+    if let Some(err) = reply.get("error") {
+        return Err(err["message"].as_str().unwrap_or("rpc error").to_string());
+    }
+    Ok(reply.get("result").cloned().unwrap_or(Value::Null))
+}
+
+fn canary_node_rpc_password(
+    addr: SocketAddr,
+    password: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    // Password auth uses user `canary`. Cookie auth is the default path.
+    canary_node::rpc_call_as(addr, "canary", password, method, params)
+}
+
+fn parse_rpc_param(item: &str) -> Value {
+    serde_json::from_str(item).unwrap_or_else(|_| json!(item))
 }
 
 fn honeypot_keygen(network: &str, password_file: &PathBuf, out: &PathBuf) -> Result<(), String> {
@@ -285,4 +1044,162 @@ fn params_for(network: &str) -> Result<NetworkParams, String> {
 
 fn node_cookie_hint() -> &'static str {
     "user __cookie__ reads datadir/rpc.cookie; user canary uses --rpc-password"
+}
+
+/// Parse helpers used by tests.
+pub fn parse_cli_for_tests(args: &[&str]) -> Result<String, String> {
+    let cli = Cli::try_parse_from(args).map_err(|e| e.to_string())?;
+    Ok(match cli.command {
+        Command::Node {
+            mine,
+            pause_without_peers,
+            payout,
+            threads,
+            eco,
+            max_peers,
+            max_peers_per_ip,
+            ..
+        } => {
+            format!("node mine={mine} pause={pause_without_peers} payout={payout:?} threads={threads} eco={eco} max_peers={max_peers} max_peers_per_ip={max_peers_per_ip}")
+        }
+        Command::Mine {
+            payout,
+            threads,
+            eco,
+            pause_without_peers,
+            max_peers,
+            max_peers_per_ip,
+            ..
+        } => {
+            format!("mine payout={payout:?} threads={threads} eco={eco} pause={pause_without_peers} max_peers={max_peers} max_peers_per_ip={max_peers_per_ip}")
+        }
+        Command::Wallet { command } => match command {
+            WalletCommand::Create { .. } => "wallet create".into(),
+            WalletCommand::Restore { .. } => "wallet restore".into(),
+            WalletCommand::Unlock { .. } => "wallet unlock".into(),
+            WalletCommand::Address { .. } => "wallet address".into(),
+            WalletCommand::NewAddress { .. } => "wallet new-address".into(),
+            WalletCommand::Addresses { .. } => "wallet addresses".into(),
+            WalletCommand::Balance { .. } => "wallet balance".into(),
+            WalletCommand::Send { scheme, .. } => format!("wallet send scheme={scheme:?}"),
+            WalletCommand::Migrate { .. } => "wallet migrate".into(),
+        },
+        Command::Status { .. } => "status".into(),
+        Command::Peers { .. } => "peers".into(),
+        Command::MineStart { .. } => "mine-start".into(),
+        Command::MineStop { .. } => "mine-stop".into(),
+        Command::Rpc { method, .. } => format!("rpc {method}"),
+        Command::Devnet => "devnet".into(),
+        Command::Genesis { .. } => "genesis".into(),
+        Command::Honeypot { .. } => "honeypot".into(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_node_mine_wallet_and_rpc_commands() {
+        assert!(parse_cli_for_tests(&[
+            "canary",
+            "node",
+            "--mine",
+            "--payout",
+            "canary1qq",
+            "--threads",
+            "2",
+            "--eco",
+            "--pause-without-peers"
+        ])
+        .unwrap()
+        .contains("mine=true"));
+        assert_eq!(
+            parse_cli_for_tests(&["canary", "mine", "--threads", "3"]).unwrap(),
+            "mine payout=None threads=3 eco=false pause=false max_peers=16 max_peers_per_ip=8"
+        );
+        assert_eq!(
+            parse_cli_for_tests(&[
+                "canary",
+                "node",
+                "--max-peers",
+                "128",
+                "--max-peers-per-ip",
+                "4"
+            ])
+            .unwrap(),
+            "node mine=false pause=false payout=None threads=0 eco=false max_peers=128 max_peers_per_ip=4"
+        );
+        assert_eq!(
+            parse_cli_for_tests(&["canary", "wallet", "create"]).unwrap(),
+            "wallet create"
+        );
+        assert_eq!(
+            parse_cli_for_tests(&["canary", "wallet", "restore"]).unwrap(),
+            "wallet restore"
+        );
+        assert_eq!(
+            parse_cli_for_tests(&["canary", "wallet", "unlock"]).unwrap(),
+            "wallet unlock"
+        );
+        assert_eq!(
+            parse_cli_for_tests(&["canary", "wallet", "address"]).unwrap(),
+            "wallet address"
+        );
+        assert_eq!(
+            parse_cli_for_tests(&["canary", "wallet", "new-address"]).unwrap(),
+            "wallet new-address"
+        );
+        assert_eq!(
+            parse_cli_for_tests(&["canary", "wallet", "addresses"]).unwrap(),
+            "wallet addresses"
+        );
+        assert_eq!(
+            parse_cli_for_tests(&["canary", "wallet", "balance"]).unwrap(),
+            "wallet balance"
+        );
+        assert_eq!(
+            parse_cli_for_tests(&[
+                "canary",
+                "wallet",
+                "send",
+                "canary1qq",
+                "1",
+                "--scheme",
+                "falcon-512"
+            ])
+            .unwrap(),
+            "wallet send scheme=Some(\"falcon-512\")"
+        );
+        assert_eq!(
+            parse_cli_for_tests(&["canary", "wallet", "migrate"]).unwrap(),
+            "wallet migrate"
+        );
+        assert_eq!(
+            parse_cli_for_tests(&["canary", "status"]).unwrap(),
+            "status"
+        );
+        assert_eq!(parse_cli_for_tests(&["canary", "peers"]).unwrap(), "peers");
+        assert_eq!(
+            parse_cli_for_tests(&["canary", "mine-start"]).unwrap(),
+            "mine-start"
+        );
+        assert_eq!(
+            parse_cli_for_tests(&["canary", "mine-stop"]).unwrap(),
+            "mine-stop"
+        );
+        assert_eq!(
+            parse_cli_for_tests(&["canary", "rpc", "getblockcount"]).unwrap(),
+            "rpc getblockcount"
+        );
+    }
+
+    #[test]
+    fn cookie_parser_strips_the_prefix() {
+        let dir = std::env::temp_dir().join(format!("canary-cli-cookie-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("rpc.cookie"), "__cookie__:abcd\n").unwrap();
+        assert_eq!(read_rpc_cookie(&dir).unwrap(), "abcd");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

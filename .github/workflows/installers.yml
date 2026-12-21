@@ -11,6 +11,13 @@ permissions:
 jobs:
   macos-arm64:
     runs-on: macos-15
+    env:
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -29,15 +36,32 @@ jobs:
           projectPath: apps/desktop
           args: --bundles dmg
           includeUpdaterJson: false
+      - name: Build the CLI
+        run: cargo build --release -p canary-cli
+      - name: Sign the CLI when a Developer ID is present
+        if: env.APPLE_SIGNING_IDENTITY != ''
+        run: codesign --force --options runtime --sign "$APPLE_SIGNING_IDENTITY" target/release/canary
       - uses: actions/upload-artifact@v4
         with:
           name: Canary-macos-arm64-dmg
           path: target/release/bundle/dmg/*.dmg
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Canary-macos-arm64-cli
+          path: target/release/canary
+          if-no-files-found: error
 
   macos-x64:
     # macos-13 was retired on 2025-12-04. macos-15-intel is the hosted x86_64 image.
     runs-on: macos-15-intel
+    env:
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -56,14 +80,27 @@ jobs:
           projectPath: apps/desktop
           args: --bundles dmg
           includeUpdaterJson: false
+      - name: Build the CLI
+        run: cargo build --release -p canary-cli
+      - name: Sign the CLI when a Developer ID is present
+        if: env.APPLE_SIGNING_IDENTITY != ''
+        run: codesign --force --options runtime --sign "$APPLE_SIGNING_IDENTITY" target/release/canary
       - uses: actions/upload-artifact@v4
         with:
           name: Canary-macos-x64-dmg
           path: target/release/bundle/dmg/*.dmg
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Canary-macos-x64-cli
+          path: target/release/canary
+          if-no-files-found: error
 
   windows:
     runs-on: windows-latest
+    env:
+      WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+      WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -82,8 +119,42 @@ jobs:
           projectPath: apps/desktop
           args: --bundles nsis
           includeUpdaterJson: false
+      - name: Build the CLI
+        run: cargo build --release -p canary-cli
+      - name: Sign Windows artifacts when an Authenticode certificate is present
+        if: env.WINDOWS_CERTIFICATE != ''
+        shell: pwsh
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP "canary-sign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+            Where-Object { $_.FullName -match "x64" } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) { throw "signtool.exe was not found" }
+          Get-ChildItem target/release/bundle/nsis/*.exe, target/release/canary.exe | ForEach-Object {
+            & $signtool sign /fd SHA256 /f $pfx /p $env:WINDOWS_CERTIFICATE_PASSWORD $_.FullName
+          }
+          Remove-Item $pfx -Force
       - uses: actions/upload-artifact@v4
         with:
           name: Canary-windows-nsis
           path: target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Canary-windows-x64-cli
+          path: target/release/canary.exe
+          if-no-files-found: error
+
+  linux-x64-cli:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Build the CLI
+        run: cargo build --release -p canary-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Canary-linux-x64-cli
+          path: target/release/canary
           if-no-files-found: error
