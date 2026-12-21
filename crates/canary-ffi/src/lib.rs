@@ -5,12 +5,18 @@
 //! vector `find_vector` returns for the nonce's lattice seed, so a share is
 //! checked by repeating the work, never by trusting a submitted vector.
 //!
+//! Repeating the work costs the pool as much as the miner's attempt. A miner
+//! may also send the vector it found; [`canary_precheck`] then refuses junk
+//! for the price of one matrix-vector product, and only shares that pass it
+//! are repeated with [`canary_ticket`].
+//!
 //! All functions are pure. Return codes: `1` ticket (a short vector exists
 //! for this nonce), `0` no ticket, `-1` bad input, `-2` output buffer too
 //! small. Hashes are 32 bytes, compared as big-endian numbers: a block needs
 //! `hash < lottery_target`.
 
 use canary_consensus::{Block, Header, SealAttempt};
+use canary_primitives::Hash;
 
 /// Writes the encoded header of `block` (template bytes) to `out`, with the
 /// nonce zeroed and the vector empty. `out_len` receives the length.
@@ -102,6 +108,72 @@ pub unsafe extern "C" fn canary_seal(
     write(&parsed.encode(), out, out_cap, out_len)
 }
 
+/// Cheap share check for a nonce sent with its vector: `vector` must be in
+/// this nonce's lattice, short enough, sign-normalised, and give a block hash
+/// below `target` (32 bytes, big-endian). On a pass, writes that hash to
+/// `out_hash` and returns 1; returns 0 when the share fails.
+///
+/// This does not re-run the search, so it does not show that `vector` is the
+/// one `find_vector` returns, which is the only vector a block may carry. A
+/// share that passes still goes through [`canary_ticket`], and the two hashes
+/// must match. What this saves is the search for shares that fail.
+///
+/// # Safety
+/// `header` must point to `header_len` readable bytes, `vector` to
+/// `vector_len` readable `i64`s, `target` to 32 readable bytes and
+/// `out_hash` to 32 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn canary_precheck(
+    header: *const u8,
+    header_len: usize,
+    nonce: u64,
+    vector: *const i64,
+    vector_len: usize,
+    target: *const u8,
+    out_hash: *mut u8,
+) -> i32 {
+    let Some(bytes) = input(header, header_len) else {
+        return -1;
+    };
+    if vector.is_null() || vector_len == 0 || target.is_null() || out_hash.is_null() {
+        return -1;
+    }
+    let Ok(mut header) = Block::decode_header(bytes) else {
+        return -1;
+    };
+    if vector_len != usize::from(header.dimension) {
+        return 0;
+    }
+    let vector = std::slice::from_raw_parts(vector, vector_len);
+    let mut share_target = [0u8; 32];
+    std::ptr::copy_nonoverlapping(target, share_target.as_mut_ptr(), 32);
+    match precheck(&mut header, nonce, vector, &Hash(share_target)) {
+        Some(hash) => {
+            std::ptr::copy_nonoverlapping(hash.as_ptr(), out_hash, 32);
+            1
+        }
+        None => 0,
+    }
+}
+
+fn precheck(header: &mut Header, nonce: u64, vector: &[i64], target: &Hash) -> Option<[u8; 32]> {
+    header.nonce = nonce;
+    header.vector.clear();
+    let seed = header.lattice_seed();
+    header.vector = vector.to_vec();
+    let hash = header.hash();
+    canary_pow::verify_stored(
+        &seed.0,
+        header.dimension,
+        header.f_millis,
+        vector,
+        &hash,
+        target,
+    )
+    .ok()?;
+    Some(hash.0)
+}
+
 fn attempt(header: &mut Header, nonce: u64) -> Option<[u8; 32]> {
     match header.attempt(nonce) {
         SealAttempt::Miss => None,
@@ -132,7 +204,7 @@ unsafe fn write(bytes: &[u8], out: *mut u8, cap: usize, out_len: *mut usize) -> 
 mod tests {
     use super::*;
     use canary_consensus::{Chain, NetworkParams, Script};
-    use canary_primitives::{Hash, SchemeId};
+    use canary_primitives::SchemeId;
 
     fn template() -> Block {
         let chain = Chain::open(NetworkParams::devnet());
@@ -200,6 +272,106 @@ mod tests {
         let now = sealed.header.time;
         chain.consider(sealed, now).unwrap();
         assert_eq!(chain.height(), 1);
+    }
+
+    fn header_bytes(block: &Block) -> Vec<u8> {
+        let raw = block.encode();
+        let mut header = vec![0u8; 4096];
+        let mut len = 0usize;
+        let code = unsafe {
+            canary_block_header(
+                raw.as_ptr(),
+                raw.len(),
+                header.as_mut_ptr(),
+                header.len(),
+                &mut len,
+            )
+        };
+        assert_eq!(code, 1);
+        header.truncate(len);
+        header
+    }
+
+    fn precheck_code(
+        header: &[u8],
+        nonce: u64,
+        vector: &[i64],
+        target: &[u8; 32],
+    ) -> (i32, [u8; 32]) {
+        let mut hash = [0u8; 32];
+        let code = unsafe {
+            canary_precheck(
+                header.as_ptr(),
+                header.len(),
+                nonce,
+                vector.as_ptr(),
+                vector.len(),
+                target.as_ptr(),
+                hash.as_mut_ptr(),
+            )
+        };
+        (code, hash)
+    }
+
+    #[test]
+    fn precheck_passes_the_miners_vector_and_refuses_junk_without_a_search() {
+        let block = template();
+        let header = header_bytes(&block);
+        let easy = [0xffu8; 32];
+
+        // a nonce with a ticket, and the vector the miner found for it
+        let mut miner = block.header.clone();
+        let nonce = (0u64..1_000)
+            .find(|n| miner.attempt(*n) != SealAttempt::Miss)
+            .expect("a ticket");
+        let vector = miner.vector.clone();
+
+        let (code, hash) = precheck_code(&header, nonce, &vector, &easy);
+        assert_eq!(code, 1);
+        assert_eq!(hash, miner.hash().0);
+
+        // the full check agrees on the hash
+        let mut full = [0u8; 32];
+        let code =
+            unsafe { canary_ticket(header.as_ptr(), header.len(), nonce, full.as_mut_ptr()) };
+        assert_eq!(code, 1);
+        assert_eq!(full, hash);
+
+        // a hash not below the share target fails
+        let (code, _) = precheck_code(&header, nonce, &vector, &hash);
+        assert_eq!(code, 0, "hash equal to the target is not below it");
+
+        // the vector of one nonce is not a vector of another nonce's lattice
+        let (code, _) = precheck_code(&header, nonce + 1, &vector, &easy);
+        assert_eq!(code, 0);
+
+        // junk: wrong length, all zeros, not in the lattice
+        let (code, _) = precheck_code(&header, nonce, &vector[1..], &easy);
+        assert_eq!(code, 0);
+        let (code, _) = precheck_code(&header, nonce, &vec![0i64; vector.len()], &easy);
+        assert_eq!(code, 0);
+        let mut bent = vector.clone();
+        let last = bent.len() - 1;
+        bent[last] += 1;
+        let (code, _) = precheck_code(&header, nonce, &bent, &easy);
+        assert_eq!(code, 0);
+
+        // bad pointers
+        let mut out = [0u8; 32];
+        assert_eq!(
+            unsafe {
+                canary_precheck(
+                    header.as_ptr(),
+                    header.len(),
+                    nonce,
+                    std::ptr::null(),
+                    0,
+                    easy.as_ptr(),
+                    out.as_mut_ptr(),
+                )
+            },
+            -1
+        );
     }
 
     #[test]

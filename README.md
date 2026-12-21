@@ -145,10 +145,11 @@ To solve it, decode `block`, then for each nonce set `header.nonce`, clear `head
 
 #### Share checks for pool servers: `canary-ffi`
 
-`crates/canary-ffi` builds `libcanary_ffi.so` (`canary_ffi.dll` on Windows), a C library with three functions. A pool calls it instead of re-implementing the proof of work:
+`crates/canary-ffi` builds `libcanary_ffi.so` (`canary_ffi.dll` on Windows), a C library with four functions. A pool calls it instead of re-implementing the proof of work:
 
 - `canary_block_header(block, len, out, cap, out_len)`: the header of a template block with the nonce zeroed and no vector. This is the work a miner gets.
 - `canary_ticket(header, len, nonce, hash_out)`: one attempt. Returns `1` and writes the 32-byte block hash when the nonce gives a ticket, `0` when it does not.
+- `canary_precheck(header, len, nonce, vector, vector_len, target, hash_out)`: the cheap check for a share sent with its vector. Returns `1` when the vector is in the nonce's lattice, short enough, and gives a hash below `target`; `0` otherwise. It does not re-run the search, so a share that passes still goes through `canary_ticket` and the hashes must match.
 - `canary_seal(block, len, nonce, out, cap, out_len)`: the full block with that nonce and its vector, ready for `submitblock`.
 
 Bad input returns `-1`, a small output buffer `-2`. Hashes compare as big-endian numbers. A share at difficulty `d` needs `hash < 2^256 / d`, so `d` is the expected number of tickets per share.
@@ -172,10 +173,10 @@ The protocol is newline-delimited JSON-RPC over TCP:
 -> mining.authorize  ["<address>[.<worker>]", "<password>"]   <- true
 <- mining.set_target ["<share target: 64 hex>"]
 <- mining.notify     ["<job>", "<header hex>", <height>, <clean>]
--> mining.submit     ["<address>[.<worker>]", "<job>", "<nonce: 16 hex>"]   <- true
+-> mining.submit     ["<address>[.<worker>]", "<job>", "<nonce: 16 hex>", "<vector>"]   <- true
 ```
 
-The top 16 bits of every nonce are the connection's extranonce, so two miners never search the same nonces. The pool checks a share by running `canary_ticket` on the same header and nonce.
+The top 16 bits of every nonce are the connection's extranonce, so two miners never search the same nonces. The pool checks a share by running `canary_ticket` on the same header and nonce. The fourth submit parameter is the vector the miner found (comma-separated integers): a pool can run `canary_precheck` on it first and refuse junk without repeating the search.
 
 ## Economics, in short
 
