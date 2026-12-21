@@ -1817,6 +1817,162 @@ mod tests {
         assert!(denied_pool.contains("read requests"), "{denied_pool}");
         let missing = http_get(&bound, "GET", "/api/sendtoaddress");
         assert!(missing.contains("Not found"), "{missing}");
+        let missing_tx = http_get(&bound, "GET", "/api/tx");
+        assert!(missing_tx.contains("400"), "{missing_tx}");
+        assert!(
+            missing_tx.contains("Missing transaction id"),
+            "{missing_tx}"
+        );
+        let bad_tx = http_get(&bound, "GET", "/api/tx?q=not-a-txid");
+        assert!(bad_tx.contains("400"), "{bad_tx}");
+        assert!(bad_tx.contains("not a transaction id"), "{bad_tx}");
+        let unknown = http_get(
+            &bound,
+            "GET",
+            "/api/tx?q=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        );
+        assert!(unknown.contains("404"), "{unknown}");
+        assert!(unknown.contains("not found"), "{unknown}");
+        let denied_tx = http_get(&bound, "POST", "/api/tx");
+        assert!(denied_tx.contains("read requests"), "{denied_tx}");
+        let genesis = http_json(&bound, "/api/block?q=0");
+        assert_eq!(genesis["height"], 0);
+        assert_eq!(
+            genesis["hash"],
+            "2e3eda3849a528b9496cb3d9c258523dade38bbb1ee1a3e741e959c85d3bb1db"
+        );
+        let genesis_txid = genesis["txs"][0]
+            .as_str()
+            .expect("genesis txid")
+            .to_string();
+        let confirmed = http_json(&bound, &format!("/api/tx?q={genesis_txid}"));
+        assert_eq!(confirmed["txid"], genesis_txid);
+        assert_eq!(confirmed["status"], "confirmed");
+        assert_eq!(confirmed["pending"], false);
+        assert_eq!(confirmed["coinbase"], true);
+        assert_eq!(confirmed["height"], 0);
+        assert_eq!(confirmed["block_hash"], genesis["hash"]);
+        assert!(confirmed["size"].as_u64().unwrap() > 0);
+        assert!(confirmed["outputs"].as_array().unwrap().len() >= 1);
+        assert_eq!(confirmed["outputs"][0]["kind"], "null");
+        let by_hash = http_json(
+            &bound,
+            "/api/block?q=2e3eda3849a528b9496cb3d9c258523dade38bbb1ee1a3e741e959c85d3bb1db",
+        );
+        assert_eq!(by_hash["height"], 0);
+        let missing_block = http_get(&bound, "GET", "/api/block?q=99");
+        assert!(missing_block.contains("404"), "{missing_block}");
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_http_finds_mempool_and_confirmed_transactions() {
+        let dir = std::env::temp_dir().join(format!(
+            "canary-explorer-tx-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let node = Node::start(NodeConfig {
+            datadir: dir.clone(),
+            rpc_port: 0,
+            params: NetworkParams::devnet(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        })
+        .expect("devnet starts");
+        let bound = node
+            .serve_explorer("127.0.0.1:0".parse().unwrap())
+            .expect("explorer");
+        node.create_wallet("pw").unwrap();
+        let receive = node
+            .rpc("getreceivingaddress", serde_json::json!([]))
+            .unwrap()["result"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        node.rpc("setminingpayout", serde_json::json!([receive.clone()]))
+            .unwrap();
+        node.set_mining(true).unwrap();
+        wait_until("mature coinbase", || node.height() >= 2).unwrap();
+        node.set_mining(false).unwrap();
+        let bob_dir = dir.join("bob");
+        let bob_node = Node::start(NodeConfig {
+            datadir: bob_dir,
+            rpc_port: 0,
+            params: NetworkParams::devnet(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        })
+        .expect("bob starts");
+        bob_node.create_wallet("pw").unwrap();
+        let bob = bob_node.new_address().unwrap();
+        drop(bob_node);
+        let txid = node.send(&bob, "1").unwrap();
+        let pool = http_json(&bound, "/api/mempool");
+        assert!(
+            pool["txs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tx| tx["txid"] == txid),
+            "{pool}"
+        );
+        let pending = http_json(&bound, &format!("/api/tx?q={txid}"));
+        assert_eq!(pending["txid"], txid);
+        assert_eq!(pending["status"], "mempool");
+        assert_eq!(pending["pending"], true);
+        assert_eq!(pending["coinbase"], false);
+        assert!(pending["height"].is_null());
+        assert!(pending["block_hash"].is_null());
+        assert!(pending["size"].as_u64().unwrap() > 0);
+        assert!(pending["fee_feathers"].as_u64().unwrap() > 0);
+        assert!(pending["fee_rate_feathers"].as_u64().is_some());
+        let inputs = pending["inputs"].as_array().unwrap();
+        assert!(!inputs.is_empty());
+        assert!(inputs[0]["txid"].as_str().unwrap().len() == 64);
+        assert!(inputs[0]["amount"].as_str().is_some());
+        let outputs = pending["outputs"].as_array().unwrap();
+        assert!(outputs.iter().any(|output| output["address"] == bob));
+        let mined_at = node.height();
+        node.set_mining(true).unwrap();
+        wait_until("tx leaves mempool", || {
+            node.shared.mempool.lock().unwrap().is_empty() && node.height() > mined_at
+        })
+        .unwrap();
+        node.set_mining(false).unwrap();
+        let confirmed = http_json(&bound, &format!("/api/tx?q={txid}"));
+        assert_eq!(confirmed["status"], "confirmed");
+        assert_eq!(confirmed["pending"], false);
+        assert!(confirmed["height"].as_u64().unwrap() > 0);
+        assert_eq!(confirmed["block_hash"].as_str().unwrap().len(), 64);
+        assert!(confirmed["confirmations"].as_u64().unwrap() >= 1);
+        let height = confirmed["height"].as_u64().unwrap();
+        let block = http_json(&bound, &format!("/api/block?q={height}"));
+        assert_eq!(block["hash"], confirmed["block_hash"]);
+        assert!(block["txs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id == &txid));
         drop(node);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1834,6 +1990,12 @@ mod tests {
         let mut buf = String::new();
         stream.read_to_string(&mut buf).unwrap();
         buf
+    }
+
+    fn http_json(addr: &std::net::SocketAddr, path: &str) -> serde_json::Value {
+        let raw = http_get(addr, "GET", path);
+        let body = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+        serde_json::from_str(body).unwrap_or_else(|err| panic!("{path}: {err}: {raw}"))
     }
 
     #[test]
