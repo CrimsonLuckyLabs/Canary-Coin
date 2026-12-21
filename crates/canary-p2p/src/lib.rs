@@ -130,6 +130,9 @@ pub struct Net {
     pub listen: String,
     pub peers: Arc<Mutex<Vec<String>>>,
     pub banned: Arc<AtomicU64>,
+    /// Highest height any connected peer has reported. Zero until a peer
+    /// answers Status. This is a real reported height, not a percent.
+    pub best_peer_height: Arc<AtomicU64>,
 }
 
 /// Load the libp2p key at `path`, or create it on the first start.
@@ -182,6 +185,7 @@ pub fn spawn(
     listen_on: &str,
     identity_path: &Path,
     public_addr: Option<String>,
+    best_peer_height: Arc<AtomicU64>,
 ) -> Result<Net, String> {
     let keypair = load_or_create_keypair(identity_path)?;
     let listen_on = listen_on.to_string();
@@ -189,6 +193,7 @@ pub fn spawn(
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let peers_thread = peers.clone();
     let banned_thread = banned.clone();
+    let best_thread = best_peer_height.clone();
     let ready_err = ready_tx.clone();
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
@@ -206,6 +211,7 @@ pub fn spawn(
             cmd_rx,
             peers_thread,
             banned_thread,
+            best_thread,
             ready_tx,
             &listen_on,
             keypair,
@@ -220,6 +226,7 @@ pub fn spawn(
             listen,
             peers,
             banned,
+            best_peer_height,
         }),
         Ok(Err(err)) => Err(err),
         Err(_) => Err("p2p listen timed out".into()),
@@ -259,11 +266,17 @@ impl PeerBook {
     }
 }
 
+fn refresh_best_peer_height(book: &PeerBook, best: &AtomicU64) {
+    let height = book.heights.values().copied().max().unwrap_or(0);
+    best.store(height, Ordering::Relaxed);
+}
+
 async fn run(
     hooks: Hooks,
     mut cmd_rx: mpsc::UnboundedReceiver<Cmd>,
     peers: Arc<Mutex<Vec<String>>>,
     banned_count: Arc<AtomicU64>,
+    best_peer_height: Arc<AtomicU64>,
     ready: std::sync::mpsc::Sender<Result<String, String>>,
     listen_on: &str,
     keypair: libp2p::identity::Keypair,
@@ -383,6 +396,7 @@ async fn run(
                     SwarmEvent::ConnectionClosed { peer_id, .. } => {
                         remember(&peers, peer_id, false);
                         book.heights.remove(&peer_id);
+                        refresh_best_peer_height(&book, &best_peer_height);
                         header_wait.remove(&peer_id);
                         block_cursor.remove(&peer_id);
                         links.remove(&peer_id);
@@ -427,6 +441,7 @@ async fn run(
                                     &hooks,
                                     &mut swarm,
                                     &mut book,
+                                    &best_peer_height,
                                     &mut header_wait,
                                     &mut block_cursor,
                                     &mut known,
@@ -1366,6 +1381,7 @@ fn handle_response(
     hooks: &Hooks,
     swarm: &mut libp2p::Swarm<NetBehaviour>,
     book: &mut PeerBook,
+    best_peer_height: &AtomicU64,
     header_wait: &mut HashMap<PeerId, HeaderAsk>,
     block_cursor: &mut HashMap<PeerId, BlockAsk>,
     known: &mut Vec<String>,
@@ -1411,6 +1427,7 @@ fn handle_response(
                 hear_addrs(swarm, known, candidates, hints, vec![addr]);
             }
             book.heights.insert(peer, height);
+            refresh_best_peer_height(book, best_peer_height);
             let different = tip != local.hash;
             if height > local.height || (height == local.height && different) {
                 let from = if height > local.height && !different {

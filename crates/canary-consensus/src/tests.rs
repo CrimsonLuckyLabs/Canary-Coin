@@ -1112,6 +1112,72 @@ fn equal_work_keeps_the_lower_header_hash() {
     assert_eq!(other.tip(), low.hash());
 }
 
+#[test]
+fn stored_replay_matches_full_verification_and_is_fast() {
+    let wallet = Wallet::new(0);
+    let miner = wallet.script();
+    let mut live = Chain::open(NetworkParams::devnet());
+    let mut blocks = Vec::new();
+    for extra in 0..8 {
+        let block = mine_to(&live, miner.clone(), extra, vec![]);
+        apply(&mut live, block.clone());
+        blocks.push(block);
+    }
+
+    let mut full = Chain::open(NetworkParams::devnet());
+    let full_started = std::time::Instant::now();
+    for block in &blocks {
+        full.consider(block.clone(), block.header.time).unwrap();
+    }
+    let full_elapsed = full_started.elapsed();
+
+    let mut stored = Chain::open(NetworkParams::devnet());
+    let stored_started = std::time::Instant::now();
+    for block in &blocks {
+        stored
+            .consider_stored(block.clone(), block.header.time)
+            .unwrap();
+    }
+    let stored_elapsed = stored_started.elapsed();
+
+    assert_eq!(stored.tip(), full.tip());
+    assert_eq!(stored.tip(), live.tip());
+    assert_eq!(stored.height(), live.height());
+    assert_eq!(stored.tip_work(), full.tip_work());
+    assert_eq!(stored.tip_work(), live.tip_work());
+    let mut live_utxo: Vec<_> = live
+        .utxos()
+        .map(|(op, entry)| (op.clone(), entry.clone()))
+        .collect();
+    let mut stored_utxo: Vec<_> = stored
+        .utxos()
+        .map(|(op, entry)| (op.clone(), entry.clone()))
+        .collect();
+    live_utxo.sort_by(|a, b| a.0.txid.cmp(&b.0.txid).then(a.0.vout.cmp(&b.0.vout)));
+    stored_utxo.sort_by(|a, b| a.0.txid.cmp(&b.0.txid).then(a.0.vout.cmp(&b.0.vout)));
+    assert_eq!(stored_utxo, live_utxo);
+    assert!(
+        stored_elapsed < full_elapsed,
+        "stored replay {stored_elapsed:?} was not faster than full verify {full_elapsed:?}"
+    );
+}
+
+#[test]
+fn untrusted_blocks_still_reject_invalid_proof_of_work() {
+    let wallet = Wallet::new(0);
+    let mut chain = Chain::open(NetworkParams::devnet());
+    let mut block = mine_to(&chain, wallet.script(), 0, vec![]);
+    block.header.vector[0] = block.header.vector[0].saturating_add(1);
+    let err = chain
+        .consider(block.clone(), block.header.time)
+        .expect_err("tampered proof must fail full verification");
+    assert!(
+        matches!(err, crate::Error::Pow) || err.to_string().to_lowercase().contains("pow"),
+        "{err}"
+    );
+    assert_eq!(chain.height(), 0);
+}
+
 fn strip_comments(src: &str) -> String {
     let mut out = String::new();
     let bytes = src.as_bytes();

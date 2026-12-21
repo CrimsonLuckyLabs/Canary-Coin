@@ -418,13 +418,17 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
                 .parent()
                 .unwrap_or(std::path::Path::new("."));
             let path = dir.join("seeds.txt");
+            let peers = shared.peers.lock().unwrap().len();
+            let height = shared.chain.lock().unwrap().height();
+            let peer_height = shared.best_peer_height.load(Ordering::Relaxed);
             Ok(json!({
                 "network": shared.params.name,
-                "peers": shared.peers.lock().unwrap().len(),
+                "peers": peers,
                 "banned": shared.net_banned(),
                 "listen": shared.listen.lock().unwrap().clone(),
-                "height": shared.chain.lock().unwrap().height(),
-                "sync": "peer height is known; a percent is not computed",
+                "height": height,
+                "peer_height": peer_height,
+                "sync": sync_copy(peers, height, peer_height),
                 "seeds": crate::read_seed_file(&path).unwrap_or_default(),
                 "remembered": crate::read_seed_file(&dir.join("peers.txt")).unwrap_or_default(),
             }))
@@ -699,6 +703,19 @@ fn header_json(block: &Block, height: Option<u64>) -> Value {
         "nonce": h.nonce,
         "tx_count": h.tx_count,
     })
+}
+
+fn sync_copy(peers: usize, height: u64, peer_height: u64) -> String {
+    if peers == 0 {
+        return format!("connecting to peers; local height {height}");
+    }
+    if peer_height == 0 {
+        return format!("connected to {peers} peer(s); waiting for a reported peer height; local height {height}");
+    }
+    if peer_height > height {
+        return format!("syncing; local height {height}; peer height {peer_height}; {peers} peer(s)");
+    }
+    format!("synced at height {height}; {peers} peer(s)")
 }
 
 fn parse_hash(text: &str) -> Result<canary_primitives::Hash, String> {

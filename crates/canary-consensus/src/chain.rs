@@ -13,7 +13,7 @@ use crate::types::{
     is_coinbase, merkle_root, sighash, sigop_count, utxo_commitment, witness_commitment, Block,
     Header, OutPoint, Script, TreasuryKind, Tx, TxIn, TxOut, Witness, MAX_SIGOPS,
 };
-use canary_pow::verify;
+use canary_pow::{verify, verify_stored};
 use canary_primitives::{Hash, SchemeId};
 use num_bigint::BigUint;
 use std::collections::{HashMap, HashSet};
@@ -133,6 +133,15 @@ impl Chain {
 
     pub fn tip(&self) -> Hash {
         self.tip
+    }
+
+    /// Cumulative work of the active tip. Replay tests compare this with a
+    /// full verification of the same blocks.
+    pub fn tip_work(&self) -> BigUint {
+        self.work
+            .get(&self.tip)
+            .cloned()
+            .unwrap_or_else(|| BigUint::from(0u32))
     }
 
     pub fn canon_hashes(&self) -> &[Hash] {
@@ -349,17 +358,25 @@ impl Chain {
     }
 
     pub fn consider(&mut self, block: Block, now: u64) -> Result<Apply, Error> {
-        self.consider_inner(block, now, true)
+        self.consider_inner(block, now, true, true)
     }
 
     /// Replay a stored block. Witnesses stay in the body, and the witness
-    /// commitment is checked the same way as a live block. A rewritten
-    /// database still needs its own proof-of-work to be a different chain.
+    /// commitment, parent linkage, height, UTXO set, and cheap proof checks
+    /// still run. The integer LLL search is skipped: the block was already
+    /// accepted under full verification when it was first stored. Untrusted
+    /// blocks from peers, RPC, mining, or import still use [`Self::consider`].
     pub fn consider_stored(&mut self, block: Block, now: u64) -> Result<Apply, Error> {
-        self.consider_inner(block, now, true)
+        self.consider_inner(block, now, true, false)
     }
 
-    fn consider_inner(&mut self, block: Block, now: u64, check_sigs: bool) -> Result<Apply, Error> {
+    fn consider_inner(
+        &mut self,
+        block: Block,
+        now: u64,
+        check_sigs: bool,
+        search_pow: bool,
+    ) -> Result<Apply, Error> {
         let hash = block.hash();
         if self.blocks.contains_key(&hash) {
             return Ok(Apply {
@@ -380,10 +397,10 @@ impl Chain {
                 disconnected: Vec::new(),
             });
         }
-        self.precheck(&block, now, check_sigs)?;
+        self.precheck(&block, now, check_sigs, search_pow)?;
         if block.header.prev == self.tip {
-            self.connect_on_tip(block, now, check_sigs)?;
-            let disconnected = self.drain_orphans(now, check_sigs);
+            self.connect_on_tip(block, now, check_sigs, search_pow)?;
+            let disconnected = self.drain_orphans(now, check_sigs, search_pow);
             return Ok(Apply {
                 result: ApplyResult::Extended,
                 disconnected,
@@ -409,14 +426,14 @@ impl Chain {
                 disconnected: Vec::new(),
             });
         }
-        let disconnected = self.reorg_to(hash, now, check_sigs)?;
+        let disconnected = self.reorg_to(hash, now, check_sigs, search_pow)?;
         Ok(Apply {
             result: ApplyResult::Reorg,
             disconnected,
         })
     }
 
-    fn drain_orphans(&mut self, now: u64, check_sigs: bool) -> Vec<Tx> {
+    fn drain_orphans(&mut self, now: u64, check_sigs: bool, search_pow: bool) -> Vec<Tx> {
         let mut out = Vec::new();
         for _ in 0..32 {
             let ready: Vec<Block> = self
@@ -430,7 +447,7 @@ impl Chain {
             }
             for block in ready {
                 self.orphans.remove(&block.hash());
-                if let Ok(apply) = self.consider_inner(block, now, check_sigs) {
+                if let Ok(apply) = self.consider_inner(block, now, check_sigs, search_pow) {
                     out.extend(apply.disconnected);
                 }
             }
@@ -438,7 +455,13 @@ impl Chain {
         out
     }
 
-    fn reorg_to(&mut self, new_tip: Hash, now: u64, check_sigs: bool) -> Result<Vec<Tx>, Error> {
+    fn reorg_to(
+        &mut self,
+        new_tip: Hash,
+        now: u64,
+        check_sigs: bool,
+        search_pow: bool,
+    ) -> Result<Vec<Tx>, Error> {
         let fork = self.collect_fork(new_tip)?;
         let ancestor = fork[0].header.prev;
         if !self.height_of.contains_key(&ancestor) {
@@ -458,13 +481,13 @@ impl Chain {
             }
         }
         for block in &fork {
-            if let Err(e) = self.connect_on_tip(block.clone(), now, check_sigs) {
+            if let Err(e) = self.connect_on_tip(block.clone(), now, check_sigs, search_pow) {
                 let failed = block.hash();
                 while self.tip != ancestor {
                     let _ = self.disconnect_tip();
                 }
                 for block in old.iter().rev() {
-                    self.connect_on_tip(block.clone(), now, true)
+                    self.connect_on_tip(block.clone(), now, true, true)
                         .map_err(|_| Error::Message("reorg rollback failed"))?;
                 }
                 self.discard_branch(failed);
@@ -496,11 +519,17 @@ impl Chain {
         Ok(seq)
     }
 
-    fn connect_on_tip(&mut self, block: Block, now: u64, check_sigs: bool) -> Result<(), Error> {
+    fn connect_on_tip(
+        &mut self,
+        block: Block,
+        now: u64,
+        check_sigs: bool,
+        search_pow: bool,
+    ) -> Result<(), Error> {
         if block.header.prev != self.tip {
             return Err(Error::BadParent);
         }
-        self.precheck(&block, now, check_sigs)?;
+        self.precheck(&block, now, check_sigs, search_pow)?;
         let height = self.height + 1;
         let delta = self.assess(&block, height, check_sigs)?;
         if block.header.utxo_root != Self::commitment_of(&self.utxo, &delta) {
@@ -589,7 +618,13 @@ impl Chain {
         self.blocks.insert(hash, block);
     }
 
-    fn precheck(&self, block: &Block, now: u64, _check_sigs: bool) -> Result<(), Error> {
+    fn precheck(
+        &self,
+        block: &Block,
+        now: u64,
+        _check_sigs: bool,
+        search_pow: bool,
+    ) -> Result<(), Error> {
         let header = &block.header;
         if header.version != 1 || header.network_id != self.params.network_id {
             return Err(Error::Message("version or network"));
@@ -656,15 +691,26 @@ impl Chain {
             return Err(Error::Message("unexpected work parameters"));
         }
         let seed = header.lattice_seed();
-        verify(
-            &seed.0,
-            header.dimension,
-            header.f_millis,
-            &header.vector,
-            &header.hash(),
-            &header.lottery_target,
-        )
-        .map_err(|_| Error::Pow)?;
+        let checked = if search_pow {
+            verify(
+                &seed.0,
+                header.dimension,
+                header.f_millis,
+                &header.vector,
+                &header.hash(),
+                &header.lottery_target,
+            )
+        } else {
+            verify_stored(
+                &seed.0,
+                header.dimension,
+                header.f_millis,
+                &header.vector,
+                &header.hash(),
+                &header.lottery_target,
+            )
+        };
+        checked.map_err(|_| Error::Pow)?;
         Ok(())
     }
 

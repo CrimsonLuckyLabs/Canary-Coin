@@ -89,6 +89,17 @@ struct Shared {
     /// Wall time after which a quiet chain should rescan a wallet that is behind.
     rescan_due_ms: AtomicU64,
     scan_running: AtomicBool,
+    /// Highest height reported by a connected peer. Zero until Status arrives.
+    best_peer_height: Arc<AtomicU64>,
+}
+
+/// Progress while [`Node::start_with_progress`] opens the local chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeStartEvent {
+    /// Replaying stored blocks. `done` and `total` are real heights from disk.
+    LoadingChain { done: u64, total: u64 },
+    /// Local chain is loaded. P2P and RPC are starting.
+    StartingNetwork,
 }
 
 pub struct Node {
@@ -99,6 +110,13 @@ pub struct Node {
 
 impl Node {
     pub fn start(config: NodeConfig) -> Result<Self, String> {
+        Self::start_with_progress(config, |_| {})
+    }
+
+    pub fn start_with_progress(
+        config: NodeConfig,
+        progress: impl Fn(NodeStartEvent) + Send + Sync,
+    ) -> Result<Self, String> {
         if config
             .params
             .honeypot_override
@@ -122,10 +140,14 @@ impl Node {
             ));
         }
         std::fs::create_dir_all(&config.datadir).map_err(|e| e.to_string())?;
+        progress(NodeStartEvent::LoadingChain { done: 0, total: 0 });
         let store = Store::open(&config.datadir.join("chain.redb")).map_err(|e| e.to_string())?;
         let loaded = store
-            .load(config.params.clone())
+            .load_with_progress(config.params.clone(), |done, total| {
+                progress(NodeStartEvent::LoadingChain { done, total });
+            })
             .map_err(|e| e.to_string())?;
+        progress(NodeStartEvent::StartingNetwork);
         if let Some(msg) = &loaded.stopped {
             eprintln!("replay kept the blocks before the first rejected one: {msg}");
         }
@@ -185,6 +207,7 @@ impl Node {
             save_error: Mutex::new(None),
             rescan_due_ms: AtomicU64::new(0),
             scan_running: AtomicBool::new(false),
+            best_peer_height: Arc::new(AtomicU64::new(0)),
         });
         let p2p_port = shared.params.p2p_port;
         let identity = config.datadir.join("p2p.key");
@@ -201,6 +224,7 @@ impl Node {
             &listen_on,
             &identity,
             public_addr.clone(),
+            shared.best_peer_height.clone(),
         ) {
             Ok(net) => net,
             // The network port is busy. Listen on an OS-chosen port so this
@@ -212,6 +236,7 @@ impl Node {
                 "/ip4/0.0.0.0/tcp/0",
                 &identity,
                 public_addr,
+                shared.best_peer_height.clone(),
             )
             .map_err(|fallback| format!("{err}; {fallback}"))?,
             Err(err) => return Err(err),
@@ -273,6 +298,10 @@ impl Node {
 
     pub fn peer_count(&self) -> usize {
         self.net.peers.lock().unwrap().len()
+    }
+
+    pub fn best_peer_height(&self) -> u64 {
+        self.net.best_peer_height.load(Ordering::Relaxed)
     }
 
     pub fn height(&self) -> u64 {
@@ -1721,6 +1750,49 @@ mod tests {
         );
         let info = node.rpc("getnetworkinfo", serde_json::json!([])).unwrap();
         assert_eq!(info["result"]["seeds"][0], "/ip4/127.0.0.1/tcp/9");
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_reports_real_chain_load_progress() {
+        let dir = std::env::temp_dir().join(format!("canary-start-progress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let events = std::sync::Mutex::new(Vec::new());
+        let node = Node::start_with_progress(
+            NodeConfig {
+                datadir: dir.clone(),
+                rpc_port: 0,
+                params: NetworkParams::devnet(),
+                fast_kdf: true,
+                rpc_password: None,
+                seeds: Vec::new(),
+                listen_public: false,
+                threads: 1,
+                eco: false,
+                public_addr: None,
+            },
+            |event| events.lock().unwrap().push(event),
+        )
+        .expect("devnet starts");
+        let seen = events.lock().unwrap().clone();
+        assert!(
+            seen.iter()
+                .any(|event| matches!(event, super::NodeStartEvent::LoadingChain { .. })),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|event| matches!(event, super::NodeStartEvent::StartingNetwork)),
+            "{seen:?}"
+        );
+        let info = node.rpc("getnetworkinfo", serde_json::json!([])).unwrap();
+        assert_eq!(info["result"]["height"], 0);
+        assert_eq!(info["result"]["peer_height"], 0);
+        assert!(info["result"]["sync"]
+            .as_str()
+            .unwrap_or("")
+            .contains("connecting"));
         drop(node);
         let _ = std::fs::remove_dir_all(&dir);
     }

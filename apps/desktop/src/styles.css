@@ -168,6 +168,7 @@ h1 {
 }
 
 .card {
+  container-type: inline-size;
   background: var(--card);
   border-radius: 28px;
   padding: 18px;
@@ -175,6 +176,7 @@ h1 {
 }
 
 .hero {
+  container-type: inline-size;
   position: relative;
   overflow: hidden;
   border-radius: 32px;
@@ -213,10 +215,14 @@ h1 {
 
 .balance {
   margin: 8px 0 0;
-  font-size: 3.15rem;
+  font-size: clamp(1.28rem, 8cqi, 2.15rem);
   font-weight: 700;
-  letter-spacing: -0.05em;
-  line-height: 0.95;
+  letter-spacing: -0.045em;
+  line-height: 1.1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
 }
 
 .hero-row {
@@ -577,4 +583,81 @@ h1 {
 
 .capitalize {
   text-transform: capitalize;
+}
+
+.sync-banner {
+  border-radius: 22px;
+  background: var(--card);
+  box-shadow: var(--shadow);
+  padding: 12px 16px;
+}
+
+.sync-banner p {
+  margin: 0;
+}
+
+.sync-label {
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin-bottom: 4px !important;
+}
+
+.sync-error {
+  border: 2px solid var(--red);
+}
+
+.sync-syncing,
+.sync-connecting,
+.sync-loading_chain,
+.sync-starting_network {
+  border: 2px solid var(--yellow);
+}
+
+.facts {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+}
+
+.facts div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.facts div:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+.facts dt {
+  color: var(--muted);
+  font-weight: 650;
+}
+
+.facts dd {
+  margin: 0;
+  font-weight: 700;
+  text-align: right;
+}
+
+.plain-list {
+  margin: 0;
+  padding-left: 1.15rem;
+  display: grid;
+  gap: 8px;
+}
+
+.fab:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.hero-meta {
+  white-space: normal;
 }
