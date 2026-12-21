@@ -540,11 +540,8 @@ fn autolock_loop(shared: Arc<Shared>) {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        let idle = shared.last_activity.lock().unwrap().elapsed();
         let limit = Duration::from_secs(shared.autolock_secs.load(Ordering::Relaxed).max(1));
-        if idle >= limit {
-            shared.lock_wallet();
-        }
+        shared.lock_if_idle(limit);
         let due = shared.rescan_due_ms.load(Ordering::Relaxed);
         if due > 0 && now_ms() >= due && !shared.scan_running.load(Ordering::Relaxed) {
             shared.rescan_due_ms.store(0, Ordering::Relaxed);
@@ -744,6 +741,23 @@ impl Shared {
         }
     }
 
+    /// Locks the wallet once it has been idle for `limit`. The idle time is read
+    /// while the wallet is held, after any unlock in progress has finished, so an
+    /// unlock is never undone by a decision made before it.
+    fn lock_if_idle(&self, limit: Duration) -> bool {
+        let mut slot = self.wallet.lock().unwrap();
+        if self.last_activity.lock().unwrap().elapsed() < limit {
+            return false;
+        }
+        match slot.as_mut() {
+            Some(wallet) if wallet.is_unlocked() => {
+                wallet.lock();
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn wallet_status(&self) -> (bool, bool) {
         match self.wallet.lock().unwrap().as_ref() {
             Some(wallet) => (true, wallet.is_unlocked()),
@@ -796,6 +810,9 @@ impl Shared {
         wallet
             .unlock_with_passphrase(password, passphrase)
             .map_err(|e| e.to_string())?;
+        // Count the unlock as activity before the wallet is released: the rescan
+        // below runs unlocked and can take a while.
+        self.touch();
         let needs_scan =
             (wallet.known_len() == 0 && !wallet.scanned()) || wallet.scan_is_behind(height);
         drop(slot);
@@ -1610,6 +1627,45 @@ mod tests {
         assert_eq!(first_id, second_id);
         assert!(dir.join("p2p.key").is_file());
         drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autolock_never_undoes_a_fresh_unlock() {
+        let dir = std::env::temp_dir().join(format!("canary-autolock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let node = Node::start(NodeConfig {
+            datadir: dir.clone(),
+            rpc_port: 0,
+            params: NetworkParams::devnet(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        })
+        .expect("devnet starts");
+        node.create_wallet("pw").unwrap();
+        node.rpc("lock", serde_json::json!([])).unwrap();
+        let limit = Duration::from_secs(2);
+        std::thread::sleep(limit + Duration::from_millis(200));
+        assert!(!node.shared.lock_if_idle(limit), "already locked");
+
+        // The wallet has been idle past the limit. An unlock now must not be
+        // undone by the next autolock pass.
+        node.rpc("unlock", serde_json::json!(["pw"])).unwrap();
+        assert!(!node.shared.lock_if_idle(limit));
+        assert!(node.shared.wallet_status().1, "still unlocked");
+
+        // Idle again: the autolock still works.
+        std::thread::sleep(limit + Duration::from_millis(200));
+        assert!(node.shared.lock_if_idle(limit));
+        assert!(!node.shared.wallet_status().1, "locked after idling");
+        drop(node);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
