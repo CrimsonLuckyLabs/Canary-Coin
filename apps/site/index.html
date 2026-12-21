@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
   <title>Canary · $CANARY explorer</title>
-  <meta name="description" content="Canary ($CANARY) is a post-quantum proof-of-work cryptocurrency. Live mainnet explorer: height, supply, lattice difficulty, quantum ladder, blocks, and mempool.">
+  <meta name="description" content="Canary ($CANARY) is a post-quantum proof-of-work cryptocurrency. Live mainnet explorer: height, supply, lattice difficulty, quantum ladder, blocks, mempool, and community pool mining.">
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="styles.css?v=2">
   <script src="explorer.js?v=2" defer></script>
@@ -49,6 +49,7 @@
       <a href="#explorer">Explorer</a>
       <a href="#ladder">Ladder</a>
       <a href="#blocks">Blocks</a>
+      <a href="#pool">Pool</a>
       <a href="#about">About</a>
       <a href="#start">Start</a>
     </nav>
@@ -81,6 +82,7 @@
       <a href="#blocks">Recent blocks</a>
       <a href="#mempool">Mempool</a>
       <a href="#address">Address</a>
+      <a href="#pool">Community pool</a>
       <a href="#about">What Canary is</a>
       <a href="#specs">Protocol specs</a>
       <a href="#start">Run a node / mine</a>
@@ -193,6 +195,50 @@
       </section>
     </div>
 
+    <section class="pool-guide" id="pool">
+      <div class="section-head">
+        <h2>Community pool</h2>
+        <p class="hint">Miningcore · Canary Lattice · mainnet</p>
+      </div>
+      <p class="pool-lead">Mine on the community pool at <a href="https://canarypool.space">canarypool.space</a>. Stats, dashboard, miners, blocks, and payments live there. This explorer does not run the pool.</p>
+      <p>Use the <span class="mono-inline">canary</span> CLI from a Canary release. No local node is needed: the pool sends the work. Replace <span class="mono-inline">YOUR_CANARY_ADDRESS</span> with your mainnet payout address.</p>
+
+      <article class="cmd-block">
+        <div class="cmd-head">
+          <div>
+            <p class="eyebrow">Shared rewards (PPLNS)</p>
+            <p class="cmd-note">Paid by your share of recent work. Port 3333.</p>
+          </div>
+          <button type="button" class="copy" data-copy="canary pool-mine --pool stratum.canarypool.space:3333 --user YOUR_CANARY_ADDRESS.rig1" aria-label="Copy PPLNS mining command">Copy</button>
+        </div>
+        <pre class="cmd">canary pool-mine --pool stratum.canarypool.space:3333 --user YOUR_CANARY_ADDRESS.rig1</pre>
+      </article>
+
+      <article class="cmd-block">
+        <div class="cmd-head">
+          <div>
+            <p class="eyebrow">Solo</p>
+            <p class="cmd-note">Keep the full block reward when you find one. Port 3334.</p>
+          </div>
+          <button type="button" class="copy" data-copy="canary pool-mine --pool stratum.canarypool.space:3334 --user YOUR_CANARY_ADDRESS.rig1" aria-label="Copy Solo mining command">Copy</button>
+        </div>
+        <pre class="cmd">canary pool-mine --pool stratum.canarypool.space:3334 --user YOUR_CANARY_ADDRESS.rig1</pre>
+      </article>
+
+      <dl class="specs pool-specs">
+        <div><dt>Pool fee</dt><dd>1% on both PPLNS and Solo.</dd></div>
+        <div><dt>Minimum payout</dt><dd>1 CANARY, paid automatically to your mining address after 110 confirmations.</dd></div>
+        <div><dt>VarDiff</dt><dd>Starts at 32 (minimum 4).</dd></div>
+        <div><dt>Worker name</dt><dd>The name after the dot, such as <span class="mono-inline">.rig1</span>, is optional. Up to 32 characters: letters, digits, <span class="mono-inline">-</span>, and <span class="mono-inline">_</span>.</dd></div>
+        <div><dt>CLI flags</dt><dd><span class="mono-inline">--threads N</span> (default: all cores) and <span class="mono-inline">--eco</span> (lower CPU priority).</dd></div>
+        <div><dt>Software</dt><dd>Miningcore pools <span class="mono-inline">canary-pplns</span> and <span class="mono-inline">canary-solo</span> on Canary mainnet.</dd></div>
+      </dl>
+
+      <p class="get-links pool-links">
+        <a href="https://canarypool.space">Community pool: canarypool.space</a>
+      </p>
+    </section>
+
     <section class="about" id="about">
       <h2 class="about-kicker">About Canary</h2>
 
@@ -254,6 +300,7 @@ npm run dev</pre>
 canary node --network mainnet --datadir .canary --listen-public
 canary node --mine --threads 3 --eco --payout &lt;address&gt; --datadir .canary</pre>
           <p>With no <span class="mono-inline">--seed</span> and no seed file, a mainnet node dials the two public seeds above. If mining is on with 0 connected peers, newly found blocks may end up on an isolated fork.</p>
+          <p>To mine without a local node, use the <a href="#pool">community pool</a> instructions above.</p>
         </div>
       </details>
     </section>
