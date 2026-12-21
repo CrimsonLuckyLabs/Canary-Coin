@@ -9,7 +9,9 @@
 //! `canary-subseed-v1` addresses. Those legacy keys still load, count toward
 //! the balance, and spend.
 
-use canary_consensus::{sighash, Chain, OutPoint, Script, Tx, TxIn, TxOut, UtxoEntry, Witness};
+use canary_consensus::{
+    sighash, Chain, OutPoint, Script, Tx, TxIn, TxOut, UtxoEntry, Witness, MAX_TX_BYTES,
+};
 use canary_crypto::{
     address_for, backup_hash, decode_address, decrypt_blob, encrypt_blob, keygen, max_sig_len,
     mnemonic_from_phrase, new_mnemonic, pk_hash, public_len, sign, subseed, subseed_hd,
@@ -826,6 +828,10 @@ impl Wallet {
         if emergency && !backup_allowed(chain, scheme) {
             return Err(WalletError::NotRed);
         }
+        // before a change key is taken, so a refused send changes nothing
+        if estimated_size(inputs.len(), 2, scheme) > MAX_TX_BYTES as u64 {
+            return Err(too_large(inputs.len()));
+        }
         let change_index = self.meta.next_change;
         self.meta.next_change = self.meta.next_change.saturating_add(1);
         let change_known = self.known_hd(scheme, HD_CHANGE, change_index, "change")?;
@@ -851,7 +857,11 @@ impl Wallet {
                 change,
                 emergency,
             )?;
-            let need = fee_feathers(tx.encode().len() as u64, rate).unwrap_or(fee);
+            let size = tx.encode().len();
+            if size > MAX_TX_BYTES {
+                return Err(too_large(inputs.len()));
+            }
+            let need = fee_feathers(size as u64, rate).unwrap_or(fee);
             let paid = sum
                 - tx.outputs
                     .iter()
@@ -1189,6 +1199,16 @@ pub fn script_from_address(address: &str) -> Result<Script, WalletError> {
     })
 }
 
+/// A transaction over `MAX_TX_BYTES` cannot be decoded by any node, so the
+/// wallet refuses to build one instead of handing the node a spend that can
+/// never confirm.
+fn too_large(inputs: usize) -> WalletError {
+    WalletError::Message(format!(
+        "this send needs {inputs} inputs, more than fit in one transaction \
+         ({MAX_TX_BYTES} bytes); send a smaller amount, then the rest"
+    ))
+}
+
 fn estimated_size(inputs: usize, outputs: usize, scheme: SchemeId) -> u64 {
     let pk = public_len(scheme) as u64;
     let sig = max_sig_len(scheme) as u64;
@@ -1312,6 +1332,44 @@ mod tests {
         let fresh = restored.new_address(SchemeId::Falcon512).unwrap();
         assert_ne!(fresh, change);
         assert_ne!(fresh, receive);
+    }
+
+    #[test]
+    fn a_send_too_large_for_one_transaction_is_refused_and_changes_nothing() {
+        use canary_consensus::{Chain, NetworkParams};
+
+        let params = NetworkParams::devnet();
+        let mut chain = Chain::open(params.clone());
+        let (mut wallet, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        wallet.set_hrp(params.hrp);
+        // ML-DSA-65 inputs are about 5 KB each, so 20 of them pass 100 KB
+        let receive = wallet.new_address(SchemeId::MlDsa65).unwrap();
+        let script = script_from_address(&receive).unwrap();
+        let mut reward = 0;
+        for extra in 1..=24 {
+            let time = chain.tip_time() + params.target_spacing_ms;
+            let block = chain.mine(script.clone(), extra, time, vec![], 48).unwrap();
+            reward = block.txs[0].outputs[0].value;
+            chain.consider(block.clone(), block.header.time).unwrap();
+        }
+        let (mut bob, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        bob.set_hrp(params.hrp);
+        let dest = bob.new_address(SchemeId::MlDsa65).unwrap();
+
+        let records = wallet.address_records().len();
+        let err = wallet.send(&chain, &dest, reward * 20).unwrap_err();
+        assert!(
+            err.to_string().contains("more than fit in one transaction"),
+            "{err}"
+        );
+        assert_eq!(
+            wallet.address_records().len(),
+            records,
+            "no change key taken"
+        );
+
+        let tx = wallet.send(&chain, &dest, reward * 3).unwrap();
+        assert!(tx.encode().len() <= MAX_TX_BYTES);
     }
 
     #[test]

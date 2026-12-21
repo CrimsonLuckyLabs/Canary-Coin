@@ -35,4 +35,5 @@ mod tests;
 pub use types::{
     is_coinbase, merkle_root, sighash, sigop_count, utxo_commitment, witness_commitment, Block,
     Header, OutPoint, Script, SealAttempt, TreasuryKind, Tx, TxIn, TxOut, Witness, MAX_SIGOPS,
+    MAX_TX_BYTES,
 };
