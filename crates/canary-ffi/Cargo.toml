@@ -4,13 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "C ABI for pool servers: header from a template, one proof-of-work attempt, and sealing a block for a nonce."
+description = "C ABI for pool servers: header from a template, one proof-of-work attempt, a cheap share pre-check, and sealing a block for a nonce."
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 canary-consensus = { workspace = true }
-
-[dev-dependencies]
+canary-pow = { workspace = true }
 canary-primitives = { workspace = true }

@@ -9,7 +9,7 @@
 //! <- {"id":2,"result":true,"error":null}
 //! <- {"id":null,"method":"mining.set_target","params":["<share target: 64 hex digits>"]}
 //! <- {"id":null,"method":"mining.notify","params":["<job>","<header hex>",<height>,<clean>]}
-//! -> {"id":3,"method":"mining.submit","params":["<address>[.<worker>]","<job>","<nonce: 16 hex digits>"]}
+//! -> {"id":3,"method":"mining.submit","params":["<address>[.<worker>]","<job>","<nonce: 16 hex digits>","<vector>"]}
 //! <- {"id":3,"result":true,"error":null}
 //! ```
 //!
@@ -18,6 +18,11 @@
 //! connection, so two miners never search the same nonce. A nonce is a share
 //! when it has a ticket (a short lattice vector) and the block hash is below
 //! the share target. The pool repeats that one attempt to check it.
+//!
+//! The fourth submit parameter is the vector the miner found, as
+//! comma-separated integers. With it a pool can refuse a junk share cheaply
+//! (`canary_precheck`) before it repeats the attempt. Pools that do not
+//! read it ignore it.
 
 use canary_consensus::{Block, Header, SealAttempt};
 use serde_json::{json, Value};
@@ -293,7 +298,7 @@ fn work(state: &State, eco: bool) {
                     let message = json!({
                         "id": id,
                         "method": "mining.submit",
-                        "params": [state.user, job.id, format!("{nonce:016x}")],
+                        "params": [state.user, job.id, format!("{nonce:016x}"), vector_text(&header.vector)],
                     });
                     if send(state, message).is_ok() {
                         state.submitted.fetch_add(1, Ordering::Relaxed);
@@ -305,6 +310,15 @@ fn work(state: &State, eco: bool) {
             }
         }
     }
+}
+
+/// The share's vector as comma-separated integers.
+fn vector_text(vector: &[i64]) -> String {
+    vector
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn report(state: &State) {
@@ -419,6 +433,15 @@ mod tests {
                         assert_eq!(nonce >> NONCE_BITS, 0x00a5, "extranonce prefix");
                         let mut check = header.clone();
                         assert_ne!(check.attempt(nonce), SealAttempt::Miss);
+                        // the miner sends the vector it found, which is the
+                        // one the full check finds
+                        let sent: Vec<i64> = msg["params"][3]
+                            .as_str()
+                            .unwrap()
+                            .split(',')
+                            .map(|c| c.parse().unwrap())
+                            .collect();
+                        assert_eq!(sent, check.vector);
                         verified += 1;
                         json!({"id": id, "result": true, "error": null})
                     }
