@@ -804,6 +804,11 @@ h2 {
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
+.move strong.tx-row-id {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
 .move em {
   grid-column: 1 / -1;
   font-style: normal;

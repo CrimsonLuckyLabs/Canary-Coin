@@ -1280,8 +1280,10 @@ function ioParty(row) {
   }
   const label = document.createElement("span");
   if (row.kind === "note" && row.note) label.textContent = row.note;
+  else if (row.kind === "note" && row.note_hex) label.textContent = "note · " + shortHash(row.note_hex);
   else if (row.kind === "honeypot") label.textContent = row.scheme ? "honeypot · " + row.scheme : "honeypot";
   else if (row.kind === "treasury") label.textContent = row.treasury ? "treasury · " + row.treasury : "treasury";
+  else if (row.kind === "null") label.textContent = "null output";
   else label.textContent = row.kind || "output";
   return label;
 }
@@ -1456,11 +1458,9 @@ function paintBlock(fromClick) {
       id.className = "kind";
       id.textContent = index === 0 ? "coinbase" : "tx " + index;
       const hash = document.createElement("strong");
-      hash.textContent = shortHash(txid);
-      hash.title = txid;
-      const meta = document.createElement("em");
-      meta.append(txButton(txid), copyButton(txid, "Copy transaction ID"));
-      row.append(id, hash, meta);
+      hash.className = "tx-row-id";
+      hash.append(txButton(txid), copyButton(txid, "Copy transaction ID"));
+      row.append(id, hash);
       list.append(row);
     });
     out.append(list);
@@ -1592,6 +1592,7 @@ async function load() {
     } else {
       applyHashrate(data);
     }
+    const openedHash = !hashReady;
     if (!hashReady) {
       hashReady = true;
       syncFromHash();
@@ -1599,6 +1600,7 @@ async function load() {
       markNav();
     }
     await refreshLookup();
+    if (openedHash && hashRoute()) revealLookup();
     await refreshMempool();
   } catch (err) {
     if (live.hidden) {
@@ -1632,8 +1634,10 @@ document.addEventListener("visibilitychange", () => {
 
 window.addEventListener("popstate", () => {
   syncFromHash();
-  refreshLookup();
   markNav();
+  refreshLookup().then(() => {
+    if (hashRoute()) revealLookup();
+  });
 });
 
 window.addEventListener("hashchange", () => {
@@ -1645,7 +1649,9 @@ window.addEventListener("hashchange", () => {
   if (!hashRoute() && !activeQuery) return;
   if (!hashRoute()) return;
   syncFromHash();
-  refreshLookup();
+  refreshLookup().then(() => {
+    if (hashRoute()) revealLookup();
+  });
 });
 
 function copyButton(value, label) {
