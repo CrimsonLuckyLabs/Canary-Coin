@@ -124,6 +124,23 @@ canary mine-stop --datadir .canary
 canary rpc getblockcount --datadir .canary
 ```
 
+### Pool mining
+
+A pool, or any outside miner, can build on the node over the same local RPC:
+
+```bash
+canary rpc getblocktemplate canary1… --datadir .canary
+canary rpc submitblock <block hex> --datadir .canary
+```
+
+Pool software should POST JSON-RPC to `127.0.0.1:18621` with the cookie instead: a full block can be 8 MB of hex, longer than one command-line argument allows.
+
+`getblocktemplate [payout]` returns the next block with an empty proof: `height`, `previousblockhash`, `time`, `dimension`, `f_millis`, `lottery_target`, `coinbase_value` (feathers), the included `transactions`, and the whole `block` as hex. With no address it pays the node's mining payout. Each call takes a fresh coinbase extra, so two templates never share a nonce space. The call is refused with no connected peer, and while a peer reports a higher chain.
+
+To solve it, decode `block`, then for each nonce set `header.nonce`, clear `header.vector`, and run `find_vector` on the lattice seed (`Header::attempt` does this). A ticket whose block hash is below `lottery_target` is a block. A pool can count tickets against an easier target of its own as shares.
+
+`submitblock <hex>` checks the block in full and returns `result` (`extended`, `reorg`, `side`, `duplicate`, or `orphan`), `hash`, `height`, and the current `tip`. A block that fails a check returns an error that starts with `rejected:`. Accepted blocks are announced to peers.
+
 ## Economics, in short
 
 - Target spacing is 2 minutes on mainnet and 8 seconds of header time on devnet.

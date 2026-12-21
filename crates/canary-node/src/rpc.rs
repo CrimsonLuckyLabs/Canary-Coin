@@ -61,12 +61,65 @@ pub fn request(
     serde_json::from_str(&buf[json_at..]).map_err(|e| e.to_string())
 }
 
+/// Largest request body. A full block is at most 4,000,000 bytes, which is
+/// 8,000,000 hex characters in `submitblock`, plus the JSON around it.
+const MAX_BODY: usize = 9 * 1024 * 1024;
+const MAX_HEAD: usize = 16 * 1024;
+
+/// Reads the head, then the body up to `Content-Length`. A request without
+/// that header is whatever arrived with the head. The body of a caller
+/// without valid credentials is not read.
+fn read_request(shared: &Shared, stream: &mut TcpStream) -> Result<(String, String), String> {
+    let mut buf = Vec::with_capacity(64 * 1024);
+    let mut chunk = vec![0u8; 64 * 1024];
+    let split = loop {
+        let n = stream.read(&mut chunk).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break Some(at);
+        }
+        if buf.len() > MAX_HEAD {
+            return Err("request head too large".into());
+        }
+    };
+    let Some(at) = split else {
+        return Ok((String::new(), String::new()));
+    };
+    let head = String::from_utf8_lossy(&buf[..at]).to_string();
+    if !head.starts_with("OPTIONS") && !authorized(shared, &head) {
+        return Ok((head, String::new()));
+    }
+    let mut body = buf.split_off(at + 4);
+    let length = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().ok())
+            .flatten()
+    });
+    if let Some(length) = length {
+        if length > MAX_BODY {
+            return Err("request body too large".into());
+        }
+        while body.len() < length {
+            let n = stream.read(&mut chunk).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(length);
+    }
+    Ok((head, String::from_utf8_lossy(&body).to_string()))
+}
+
 fn handle_conn(shared: Arc<Shared>, mut stream: TcpStream) -> Result<(), String> {
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-    let mut buf = vec![0u8; 64 * 1024];
-    let n = stream.read(&mut buf).map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&buf[..n]);
-    let (head, body) = text.split_once("\r\n\r\n").unwrap_or(("", ""));
+    let (head, body) = read_request(&shared, &mut stream)?;
+    let (head, body) = (head.as_str(), body.as_str());
     if head.starts_with("OPTIONS") {
         let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: content-type, authorization\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         stream.write_all(resp.as_bytes()).ok();
@@ -435,6 +488,49 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
             Ok(json!(ok))
         }
         "getmininginfo" => mining_info(shared),
+        "getblocktemplate" => {
+            let block = shared.pool_template(&opt(0))?;
+            let h = &block.header;
+            let height = shared
+                .chain
+                .lock()
+                .unwrap()
+                .height_of_hash(&h.prev)
+                .map(|parent| parent.saturating_add(1));
+            Ok(json!({
+                "height": height,
+                "previousblockhash": hex::encode(h.prev.0),
+                "time": h.time,
+                "dimension": h.dimension,
+                "f_millis": h.f_millis,
+                "lottery_target": hex::encode(h.lottery_target.0),
+                "coinbase_value": block.txs[0].outputs[0].value,
+                "tx_count": h.tx_count,
+                "transactions": block
+                    .txs
+                    .iter()
+                    .skip(1)
+                    .map(|tx| hex::encode(tx.txid().0))
+                    .collect::<Vec<_>>(),
+                "block": hex::encode(block.encode()),
+            }))
+        }
+        "submitblock" => {
+            let bytes = hex::decode(p(0).as_str().unwrap_or("").trim())
+                .map_err(|e| format!("block hex: {e}"))?;
+            let block = Block::decode(&bytes).map_err(|e| format!("block decode: {e}"))?;
+            let hash = block.hash();
+            let result = shared
+                .accept_block(block)
+                .map_err(|e| format!("rejected: {e}"))?;
+            let chain = shared.chain.lock().unwrap();
+            Ok(json!({
+                "result": format!("{result:?}").to_lowercase(),
+                "hash": hex::encode(hash.0),
+                "height": chain.height_of_hash(&hash),
+                "tip": hex::encode(chain.tip().0),
+            }))
+        }
         "getpeerinfo" => Ok(json!(shared.peers.lock().unwrap().clone())),
         "addnode" => {
             let seed = text(0)?;
