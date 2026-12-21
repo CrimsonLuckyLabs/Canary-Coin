@@ -694,6 +694,46 @@ impl Shared {
         Ok(id)
     }
 
+    /// Next block for an outside miner or pool, with the proof left empty.
+    /// `payout` is a receive address on this network; empty uses the node's
+    /// mining payout. Each call takes a fresh coinbase extra, so two
+    /// templates never share a nonce space. Refused with no peer, or while a
+    /// peer reports a higher chain, so a pool does not mine a stale tip.
+    fn pool_template(&self, payout: &str) -> Result<Block, String> {
+        let script = if payout.trim().is_empty() {
+            self.payout
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or("no payout address: pass one, or start the node with --payout")?
+        } else {
+            let hrp = canary_crypto::address_hrp(payout.trim()).map_err(|e| e.to_string())?;
+            if hrp != self.params.hrp {
+                return Err("that address is for a different Canary network".into());
+            }
+            script_from_address(payout.trim()).map_err(|e| e.to_string())?
+        };
+        if self.peer_count_now() == 0 {
+            return Err(
+                "no peers connected; a block found now may land on an isolated fork".into(),
+            );
+        }
+        let chain = self.chain.lock().unwrap();
+        let peer_height = self.best_peer_height.load(Ordering::Relaxed);
+        if peer_height > chain.height() {
+            return Err(format!(
+                "node is syncing: local height {}, peer height {peer_height}",
+                chain.height()
+            ));
+        }
+        let txs = self.mempool.lock().unwrap().candidates(&chain);
+        let extra = self.extra.fetch_add(1, Ordering::Relaxed);
+        let time = canary_miner::stamp(&chain);
+        chain
+            .template(script, extra, time, txs)
+            .map_err(|e| e.to_string())
+    }
+
     fn touch(&self) {
         *self.last_activity.lock().unwrap() = Instant::now();
     }
@@ -2066,5 +2106,114 @@ mod tests {
             .contains("connecting"));
         drop(node);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pool_template_sealed_outside_the_node_extends_the_chain() {
+        use serde_json::json;
+        let root = std::env::temp_dir().join(format!("canary-pool-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = |name: &str| NodeConfig {
+            datadir: root.join(name),
+            rpc_port: 0,
+            params: NetworkParams::devnet(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        };
+        let a = Node::start(mk("a")).unwrap();
+        a.create_wallet("pool-password").unwrap();
+        let payout = a.new_address().unwrap();
+
+        let lonely = a.rpc("getblocktemplate", json!([payout])).unwrap();
+        assert!(
+            lonely["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("no peers"),
+            "{lonely}"
+        );
+
+        let b = Node::start(mk("b")).unwrap();
+        b.dial(a.listen());
+        wait_until("peers", || a.peer_count() >= 1 && b.peer_count() >= 1).unwrap();
+
+        let no_payout = a.rpc("getblocktemplate", json!([])).unwrap();
+        assert!(
+            no_payout["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("no payout address"),
+            "{no_payout}"
+        );
+        let other_net = payout.replacen("dcanary1", "canary1", 1);
+        let refused = a.rpc("getblocktemplate", json!([other_net])).unwrap();
+        assert!(refused["error"].is_object(), "{refused}");
+
+        let reply = a.rpc("getblocktemplate", json!([payout])).unwrap();
+        let template = &reply["result"];
+        assert_eq!(template["height"], 1, "{reply}");
+        assert!(template["coinbase_value"].as_u64().unwrap() > 0);
+        let raw = hex::decode(template["block"].as_str().unwrap()).unwrap();
+        let mut block = Block::decode(&raw).unwrap();
+        assert!(block.header.vector.is_empty());
+        let again = a.rpc("getblocktemplate", json!([payout])).unwrap();
+        assert_ne!(
+            again["result"]["block"], template["block"],
+            "each template takes a fresh coinbase extra"
+        );
+
+        let unsealed = a
+            .rpc("submitblock", json!([hex::encode(block.encode())]))
+            .unwrap();
+        assert!(
+            unsealed["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("rejected"),
+            "{unsealed}"
+        );
+        assert_eq!(a.height(), 0);
+
+        // The pool's side: search nonces on the template, outside the node.
+        loop {
+            let start = block.header.nonce;
+            if block.header.try_seal(1_000) {
+                break;
+            }
+            block.header.nonce = start + 1_000;
+        }
+        let sealed = hex::encode(block.encode());
+        let accepted = a.rpc("submitblock", json!([sealed])).unwrap();
+        assert_eq!(accepted["result"]["result"], "extended", "{accepted}");
+        assert_eq!(accepted["result"]["height"], 1);
+        assert_eq!(a.height(), 1);
+        wait_until("peer receives the pool block", || b.height() >= 1).unwrap();
+
+        let duplicate = a.rpc("submitblock", json!([sealed])).unwrap();
+        assert_eq!(duplicate["result"]["result"], "duplicate", "{duplicate}");
+        let garbage = a.rpc("submitblock", json!(["00ff"])).unwrap();
+        assert!(garbage["error"].is_object(), "{garbage}");
+        // A body far past one 64 KB read still arrives whole.
+        let big = a
+            .rpc("submitblock", json!(["00".repeat(1_000_000)]))
+            .unwrap();
+        assert!(
+            big["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("block decode"),
+            "{big}"
+        );
+
+        drop(a);
+        drop(b);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
