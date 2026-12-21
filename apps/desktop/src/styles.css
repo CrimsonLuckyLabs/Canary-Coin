@@ -128,15 +128,15 @@ h1 {
 }
 
 .mark {
-  background: #fed304;
-  border: 2px solid #111111;
+  background: transparent;
   overflow: hidden;
 }
 
 .bird {
-  width: 44px;
-  height: 49px;
+  width: 52px;
+  height: 52px;
   display: block;
+  object-fit: contain;
 }
 
 .icon-btn,
