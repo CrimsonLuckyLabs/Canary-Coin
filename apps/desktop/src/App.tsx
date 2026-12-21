@@ -733,7 +733,7 @@ export default function App() {
           </button>
         ) : (
           <div className="mark" title="Canary">
-            <Bird />
+            <img className="bird" src="/logo.png" alt="" aria-hidden="true" />
           </div>
         )}
         <div className="topbar-copy">
@@ -1641,23 +1641,6 @@ function backTarget(screen: Screen): Screen | null {
     default:
       return null;
   }
-}
-
-/** The bird drawn in apps/site/index.html. Same shapes and colours. */
-function Bird() {
-  return (
-    <svg className="bird" viewBox="0 0 180 200" aria-hidden="true">
-      <ellipse cx="92" cy="186" rx="36" ry="8" fill="#1a1c12" opacity="0.4" />
-      <path d="M74 150v28M62 178h22M112 152v26M100 178h22" stroke="#e07a1f" strokeWidth="4" strokeLinecap="round" />
-      <ellipse cx="96" cy="118" rx="46" ry="38" fill="#FDD303" stroke="#14160c" strokeWidth="5" />
-      <path d="M68 114q26 20 48 2" fill="none" stroke="#14160c" strokeWidth="4" strokeLinecap="round" />
-      <circle cx="62" cy="78" r="28" fill="#FDD303" stroke="#14160c" strokeWidth="5" />
-      <path d="M40 76 L16 84 L40 92 Z" fill="#e07a1f" stroke="#14160c" strokeWidth="3" strokeLinejoin="round" />
-      <circle cx="52" cy="72" r="5.5" fill="#14160c" />
-      <circle cx="54" cy="70" r="1.8" fill="#fff" />
-      <path d="M44 90q12 10 22 0" fill="none" stroke="#14160c" strokeWidth="3" strokeLinecap="round" />
-    </svg>
-  );
 }
 
 function Pill({ title, hint, onClick }: { title: string; hint?: string; onClick: () => void }) {
