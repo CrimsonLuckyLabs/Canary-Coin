@@ -1033,8 +1033,12 @@ function placeForm() {
   const headerSlot = document.querySelector("#header-search");
   const searchSlot = document.querySelector("#search-slot");
   if (!form || !headerSlot || !searchSlot) return;
-  if (isDesktop()) headerSlot.append(form);
-  else searchSlot.append(form);
+  const target = isDesktop() ? headerSlot : searchSlot;
+  if (form.parentElement === target) return;
+  const input = document.querySelector("#ex-q");
+  const restoreFocus = Boolean(input && document.activeElement === input);
+  target.append(form);
+  if (restoreFocus && input) input.focus({ preventScroll: true });
 }
 
 function syncFolds() {
@@ -1118,7 +1122,6 @@ function onViewport() {
 }
 
 desktopQuery.addEventListener("change", onViewport);
-window.addEventListener("resize", onViewport);
 onViewport();
 
 fetch("version.json", { cache: "no-store" })
