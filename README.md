@@ -1,5 +1,7 @@
 # Canary
 
+![Canary logo](apps/site/logo.png)
+
 Canary is a post-quantum proof-of-work cryptocurrency. The ticker is **CANARY**. The base unit is a **feather**: 1 CANARY = 100,000,000 feathers. Amounts are stored as `u64` feathers.
 
 Signatures start on Falcon-512. If that scheme ever weakens, the network can move up a key ladder: ML-DSA-65, Falcon-1024, then SLH-DSA-SHAKE-128s. Blocks are found with lattice proof of work. There is no premine.
