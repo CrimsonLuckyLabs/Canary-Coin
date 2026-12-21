@@ -746,6 +746,35 @@ function hashQuery() {
   }
 }
 
+const SECTION_IDS = ["explorer", "ladder", "blocks", "mempool", "address", "pool", "about", "specs", "start"];
+
+function sectionHash() {
+  const raw = location.hash.startsWith("#") ? location.hash.slice(1) : "";
+  if (!raw) return "";
+  try {
+    const id = decodeURIComponent(raw).trim();
+    return SECTION_IDS.indexOf(id) !== -1 ? id : "";
+  } catch {
+    return "";
+  }
+}
+
+function markNav() {
+  const current = sectionHash() || (hashQuery() ? "address" : "explorer");
+  document.querySelectorAll(".desk-nav a, .sheet-nav a").forEach((link) => {
+    const href = link.getAttribute("href") || "";
+    const id = href.startsWith("#") ? href.slice(1) : "";
+    link.classList.toggle("is-active", id === current);
+  });
+}
+
+function scrollToSection() {
+  const id = sectionHash();
+  if (!id) return;
+  const node = document.getElementById(id);
+  if (node) node.scrollIntoView();
+}
+
 function syncFromHash() {
   const q = hashQuery();
   if (q === activeQuery) return;
@@ -949,6 +978,8 @@ async function load() {
     if (!hashReady) {
       hashReady = true;
       syncFromHash();
+      scrollToSection();
+      markNav();
     }
     await refreshLookup();
     await refreshMempool();
@@ -985,6 +1016,11 @@ document.addEventListener("visibilitychange", () => {
 window.addEventListener("popstate", () => {
   syncFromHash();
   refreshLookup();
+  markNav();
+});
+
+window.addEventListener("hashchange", () => {
+  markNav();
 });
 
 function copyButton(value, label) {
@@ -1123,6 +1159,8 @@ function onViewport() {
 
 desktopQuery.addEventListener("change", onViewport);
 onViewport();
+markNav();
+if (sectionHash()) scrollToSection();
 
 fetch("version.json", { cache: "no-store" })
   .then((response) => (response.ok ? response.json() : null))
