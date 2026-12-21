@@ -11,13 +11,6 @@ permissions:
 jobs:
   macos-arm64:
     runs-on: macos-15
-    env:
-      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-      APPLE_ID: ${{ secrets.APPLE_ID }}
-      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -29,6 +22,32 @@ jobs:
       - name: Install the UI
         working-directory: apps/desktop
         run: npm ci
+      - name: Configure optional macOS signing
+        env:
+          RAW_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          RAW_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          RAW_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          RAW_APPLE_ID: ${{ secrets.APPLE_ID }}
+          RAW_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          RAW_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          export_if_set() {
+            name="$1"
+            value="$2"
+            if [ -n "$value" ]; then
+              {
+                echo "${name}<<'EOF'"
+                printf '%s\n' "$value"
+                echo "EOF"
+              } >> "$GITHUB_ENV"
+            fi
+          }
+          export_if_set APPLE_CERTIFICATE "$RAW_APPLE_CERTIFICATE"
+          export_if_set APPLE_CERTIFICATE_PASSWORD "$RAW_APPLE_CERTIFICATE_PASSWORD"
+          export_if_set APPLE_SIGNING_IDENTITY "$RAW_APPLE_SIGNING_IDENTITY"
+          export_if_set APPLE_ID "$RAW_APPLE_ID"
+          export_if_set APPLE_PASSWORD "$RAW_APPLE_PASSWORD"
+          export_if_set APPLE_TEAM_ID "$RAW_APPLE_TEAM_ID"
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -55,13 +74,6 @@ jobs:
   macos-x64:
     # macos-13 was retired on 2025-12-04. macos-15-intel is the hosted x86_64 image.
     runs-on: macos-15-intel
-    env:
-      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-      APPLE_ID: ${{ secrets.APPLE_ID }}
-      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -73,6 +85,32 @@ jobs:
       - name: Install the UI
         working-directory: apps/desktop
         run: npm ci
+      - name: Configure optional macOS signing
+        env:
+          RAW_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          RAW_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          RAW_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          RAW_APPLE_ID: ${{ secrets.APPLE_ID }}
+          RAW_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          RAW_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          export_if_set() {
+            name="$1"
+            value="$2"
+            if [ -n "$value" ]; then
+              {
+                echo "${name}<<'EOF'"
+                printf '%s\n' "$value"
+                echo "EOF"
+              } >> "$GITHUB_ENV"
+            fi
+          }
+          export_if_set APPLE_CERTIFICATE "$RAW_APPLE_CERTIFICATE"
+          export_if_set APPLE_CERTIFICATE_PASSWORD "$RAW_APPLE_CERTIFICATE_PASSWORD"
+          export_if_set APPLE_SIGNING_IDENTITY "$RAW_APPLE_SIGNING_IDENTITY"
+          export_if_set APPLE_ID "$RAW_APPLE_ID"
+          export_if_set APPLE_PASSWORD "$RAW_APPLE_PASSWORD"
+          export_if_set APPLE_TEAM_ID "$RAW_APPLE_TEAM_ID"
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
