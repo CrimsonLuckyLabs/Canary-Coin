@@ -3,14 +3,15 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Canary</title>
-  <meta name="description" content="Canary ($CANARY) is a post-quantum cryptocurrency. Blocks are found with lattice proof of work.">
+  <title>Canary · $CANARY explorer</title>
+  <meta name="description" content="Canary ($CANARY) is a post-quantum proof-of-work cryptocurrency. Live mainnet explorer: height, supply, lattice difficulty, quantum ladder, blocks, and mempool.">
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="styles.css">
   <script src="explorer.js" defer></script>
 </head>
 <body>
-  <main>
-    <header class="top">
+  <header class="site-header" id="site-header">
+    <a class="brand" href="#explorer">
       <span class="badge" aria-hidden="true">
         <svg viewBox="6 44 154 156">
           <ellipse cx="92" cy="186" rx="36" ry="8" fill="#1a1c12" opacity="0.35"/>
@@ -24,70 +25,246 @@
           <path d="M44 90q12 10 22 0" fill="none" stroke="#14160c" stroke-width="3" stroke-linecap="round"/>
         </svg>
       </span>
-      <div>
-        <p class="mark">Canary</p>
-        <h1>$CANARY</h1>
-      </div>
-    </header>
-    <p class="lede">A post-quantum cryptocurrency. Blocks are found with lattice proof of work. There is no premine.</p>
+      <span class="brand-text">
+        <span class="mark">Canary</span>
+        <strong>$CANARY</strong>
+      </span>
+    </a>
 
-    <p id="ex-note">Loading mainnet…</p>
-    <div id="ex-live" hidden>
-      <section class="hero">
-        <p class="eyebrow">Circulating</p>
-        <p class="balance" id="ex-circ"></p>
-        <p class="hero-foot" id="ex-height"></p>
-        <div class="meter" id="ex-meter"></div>
-        <div class="legend" id="ex-legend"></div>
-      </section>
+    <p class="live-pill" id="hdr-live" title="Mainnet explorer status">
+      <span class="live-dot" id="hdr-dot" aria-hidden="true"></span>
+      <span id="hdr-height">Loading</span>
+      <span class="live-sep" aria-hidden="true">·</span>
+      <span id="hdr-status">ladder</span>
+    </p>
 
-      <section class="hero dial-card">
-        <div id="ex-dial"></div>
-        <p class="hero-foot" id="ex-ladder-detail"></p>
-      </section>
-
-      <section class="hero">
-        <div class="stat-pair">
-          <div>
-            <p class="eyebrow">Difficulty</p>
-            <p class="odds" id="ex-odds"></p>
-          </div>
-          <div>
-            <p class="eyebrow">Hashrate</p>
-            <p class="odds" id="ex-power">—</p>
-          </div>
-        </div>
-        <p class="stat-basis" id="ex-power-basis"></p>
-        <svg id="ex-chart" viewBox="0 0 320 86" role="img" aria-label="Mining difficulty"></svg>
-      </section>
-
-      <h2>Blocks</h2>
-      <div class="rail" id="ex-blocks"></div>
-
-      <h2>Mempool</h2>
-      <div id="ex-mempool"><p class="pool-note">Loading…</p></div>
-
-      <h2>Honeypots</h2>
-      <div class="grid" id="ex-pots"></div>
-
-      <h2>Largest balances</h2>
-      <div class="pills" id="ex-rich"></div>
-
-      <h2>Address</h2>
+    <div class="header-search" id="header-search">
       <form id="ex-form" class="lookup">
         <input id="ex-q" name="q" placeholder="canary1…" autocomplete="off" spellcheck="false" aria-label="Address">
         <button type="submit" aria-label="Look up">→</button>
       </form>
-      <div id="ex-addr"></div>
     </div>
+
+    <nav class="desk-nav" aria-label="Page">
+      <a href="#explorer">Explorer</a>
+      <a href="#ladder">Ladder</a>
+      <a href="#blocks">Blocks</a>
+      <a href="#about">About</a>
+      <a href="#start">Start</a>
+    </nav>
+
+    <div class="header-actions">
+      <button type="button" class="icon-btn" id="btn-search" aria-expanded="false" aria-controls="search-sheet">Search</button>
+      <button type="button" class="icon-btn" id="btn-menu" aria-expanded="false" aria-controls="menu-sheet">Menu</button>
+    </div>
+  </header>
+
+  <div class="sheet-backdrop" id="sheet-backdrop" hidden></div>
+
+  <div class="sheet" id="search-sheet" hidden role="dialog" aria-modal="true" aria-labelledby="search-sheet-title">
+    <div class="sheet-bar">
+      <p id="search-sheet-title">Address lookup</p>
+      <button type="button" class="icon-btn" data-close-sheet>Close</button>
+    </div>
+    <div class="sheet-body" id="search-slot"></div>
+    <p class="sheet-hint">Mainnet addresses start with <span class="mono-inline">canary1</span>.</p>
+  </div>
+
+  <div class="sheet" id="menu-sheet" hidden role="dialog" aria-modal="true" aria-labelledby="menu-sheet-title">
+    <div class="sheet-bar">
+      <p id="menu-sheet-title">Canary</p>
+      <button type="button" class="icon-btn" data-close-sheet>Close</button>
+    </div>
+    <nav class="sheet-nav" aria-label="Sections">
+      <a href="#explorer">Live explorer</a>
+      <a href="#ladder">Quantum ladder</a>
+      <a href="#blocks">Recent blocks</a>
+      <a href="#mempool">Mempool</a>
+      <a href="#address">Address</a>
+      <a href="#about">What Canary is</a>
+      <a href="#specs">Protocol specs</a>
+      <a href="#start">Run a node / mine</a>
+    </nav>
+  </div>
+
+  <main>
+    <p class="lede" id="explorer">A post-quantum cryptocurrency. Blocks are found with lattice proof of work. There is no premine. Live mainnet telemetry is below.</p>
+
+    <p id="ex-note">Loading mainnet…</p>
+    <div id="ex-live" hidden>
+      <section class="kpi-grid" aria-label="Mainnet telemetry">
+        <article class="kpi">
+          <p class="eyebrow">Height</p>
+          <p class="kpi-value" id="kpi-height">—</p>
+          <p class="kpi-foot" id="kpi-height-foot"></p>
+        </article>
+        <article class="kpi">
+          <p class="eyebrow">Circulating</p>
+          <p class="kpi-value" id="ex-circ">—</p>
+          <p class="kpi-foot" id="ex-height"></p>
+        </article>
+        <article class="kpi">
+          <p class="eyebrow">Hashrate</p>
+          <p class="kpi-value" id="ex-power">—</p>
+          <p class="kpi-foot" id="ex-power-basis"></p>
+        </article>
+        <article class="kpi">
+          <p class="eyebrow">Difficulty</p>
+          <p class="kpi-value" id="ex-odds">—</p>
+          <p class="kpi-foot">Lottery odds for the next target</p>
+        </article>
+        <article class="kpi">
+          <p class="eyebrow">Ladder</p>
+          <p class="kpi-value" id="kpi-ladder">—</p>
+          <p class="kpi-foot" id="kpi-ladder-foot"></p>
+        </article>
+        <article class="kpi">
+          <p class="eyebrow">Supply</p>
+          <p class="kpi-value kpi-supply" id="kpi-supply">—</p>
+          <p class="kpi-foot" id="kpi-supply-foot">Circulating · maturing · ladder · burned</p>
+        </article>
+      </section>
+
+      <section class="hero supply-card">
+        <p class="eyebrow">Circulating</p>
+        <p class="balance" id="ex-circ-hero"></p>
+        <p class="hero-foot" id="ex-tip"></p>
+        <div class="meter" id="ex-meter"></div>
+        <div class="legend" id="ex-legend"></div>
+      </section>
+
+      <div class="split">
+        <section class="hero chart-card">
+          <p class="eyebrow">Difficulty</p>
+          <p class="odds" id="ex-odds-hero"></p>
+          <p class="stat-basis">ASERT retarget · 8-hour half-life · 2-minute target</p>
+          <svg id="ex-chart" viewBox="0 0 320 86" role="img" aria-label="Mining difficulty"></svg>
+        </section>
+
+        <section class="hero dial-card" id="ladder">
+          <p class="eyebrow">Quantum ladder</p>
+          <div id="ex-dial"></div>
+          <p class="hero-foot" id="ex-ladder-detail"></p>
+          <ol class="rungs" id="ex-rungs">
+            <li data-scheme="falcon-512"><span>1</span> Falcon-512</li>
+            <li data-scheme="ml-dsa-65"><span>2</span> ML-DSA-65</li>
+            <li data-scheme="falcon-1024"><span>3</span> Falcon-1024</li>
+            <li data-scheme="slh-dsa-shake-128s"><span>4</span> SLH-DSA-SHAKE-128s</li>
+          </ol>
+        </section>
+      </div>
+
+      <div class="section-head" id="blocks">
+        <h2>Recent blocks</h2>
+        <p class="hint hint-mobile">Swipe sideways on a phone. Newest first.</p>
+      </div>
+      <div class="rail" id="ex-blocks"></div>
+
+      <div class="section-head">
+        <h2>Honeypots</h2>
+        <p class="hint">10% of each block subsidy after genesis, paid to the active scheme’s honeypot key.</p>
+      </div>
+      <div class="rail pots-rail" id="ex-pots"></div>
+
+      <div class="split lower">
+        <section id="mempool">
+          <div class="section-head">
+            <h2>Mempool</h2>
+          </div>
+          <div id="ex-mempool"><p class="pool-note">Loading…</p></div>
+        </section>
+        <section>
+          <div class="section-head">
+            <h2>Largest balances</h2>
+          </div>
+          <div class="pills" id="ex-rich"></div>
+        </section>
+      </div>
+
+      <section class="lookup-panel" id="address">
+        <div class="section-head">
+          <h2>Address</h2>
+          <p class="hint">Look up a <span class="mono-inline">canary1…</span> address. Results stay on this page.</p>
+        </div>
+        <div id="page-search-slot">
+          <button type="button" class="more" id="btn-search-page">Look up an address</button>
+        </div>
+        <div id="ex-addr"></div>
+      </section>
+    </div>
+
+    <section class="about" id="about">
+      <h2 class="about-kicker">About Canary</h2>
+
+      <details class="fold" open>
+        <summary>What Canary is</summary>
+        <div class="fold-body">
+          <p>Canary is a post-quantum proof-of-work cryptocurrency. The ticker is <strong>$CANARY</strong>. One CANARY is 100,000,000 feathers.</p>
+          <p>Blocks are found with lattice proof of work: each nonce builds a fresh q-ary lattice, and a block is valid only with a short vector that also meets the lottery target. Signatures start on Falcon-512, a lattice signature scheme, so a later break of classical elliptic-curve crypto does not by itself empty a Canary wallet.</p>
+          <p>There is no premine. Height 0 burns the genesis subsidy. From height 1, newly issued coins go to the miner, the active honeypot, and the unspendable ladder treasury.</p>
+        </div>
+      </details>
+
+      <details class="fold">
+        <summary>How the Quantum Canary works</summary>
+        <div class="fold-body">
+          <p>The signature ladder is the network’s canary. Schemes run in this order: Falcon-512, then ML-DSA-65, then Falcon-1024, then SLH-DSA-SHAKE-128s.</p>
+          <p>Each scheme has an on-chain honeypot. After genesis, 10% of the combined subsidy is paid to the honeypot of the scheme that is active for that block. A valid honeypot spend trips that scheme red from the next block. The lattice gauge can also turn amber or red from a public solved-dimension record. Those SVP-challenge ratios are a policy warning, not a proof that Falcon is broken.</p>
+          <p>Red opens a migration window of 10,080 mainnet blocks. During the window the current scheme and the SLH-DSA backup can both spend. After the deadline the current scheme is disabled and the next rung becomes active. SLH-DSA is the last rung: spending its honeypot stops SLH-DSA spends, including backups. The 5% ladder output cannot be spent.</p>
+          <p>Live ladder status, solved dimension, and honeypot balances are in the explorer above.</p>
+        </div>
+      </details>
+
+      <details class="fold" id="specs">
+        <summary>Protocol specs</summary>
+        <div class="fold-body">
+          <dl class="specs">
+            <div><dt>Ticker / unit</dt><dd>$CANARY · 1 CANARY = 100,000,000 feathers</dd></div>
+            <div><dt>Proof of work</dt><dd>Lattice PoW, mainnet dimension 16, f = 1600. Launch lottery 1 in 2,791.</dd></div>
+            <div><dt>Block target</dt><dd>2 minutes on mainnet. ASERT difficulty, 8-hour half-life, anchored at height 1.</dd></div>
+            <div><dt>Maturity</dt><dd>Coinbase outputs mature after 100 blocks.</dd></div>
+            <div><dt>Launch subsidy</dt><dd>10 CANARY main subsidy plus a 0.3 CANARY tail at every height. Main subsidy halves every 1,050,000 blocks by integer right shift.</dd></div>
+            <div><dt>Main supply sum</dt><dd>20,999,999.8635 CANARY across every halving era. The tail is separate and uncapped.</dd></div>
+            <div><dt>Split from height 1</dt><dd>85% miner (plus fees) · 10% active honeypot · 5% ladder treasury. Height 0 burns 10.3 CANARY.</dd></div>
+            <div><dt>Premine</dt><dd>None. Genesis pays a Null output that cannot be spent.</dd></div>
+            <div><dt>Addresses</dt><dd>Bech32m, human-readable part <span class="mono-inline">canary</span>, so mainnet addresses start with <span class="mono-inline">canary1</span>.</dd></div>
+            <div><dt>P2P / RPC</dt><dd>Mainnet P2P port 18620. RPC stays on 127.0.0.1:18621. Do not publish RPC.</dd></div>
+            <div><dt>Public seeds</dt><dd class="mono-wrap">iriguchi.proxy.rlwy.net:29867<br>reseau.proxy.rlwy.net:32116</dd></div>
+            <div><dt>Genesis</dt><dd class="mono-wrap">2e3eda3849a528b9496cb3d9c258523dade38bbb1ee1a3e741e959c85d3bb1db</dd></div>
+          </dl>
+        </div>
+      </details>
+
+      <details class="fold" id="start">
+        <summary>Run a node / mine Canary</summary>
+        <div class="fold-body">
+          <p>Source, CLI, and the desktop app live in the Canary repository. Prebuilt installers, when published, are on the GitHub Releases page listed in this site’s <span class="mono-inline">version.json</span>. Mac and Windows installers are unsigned unless release signing secrets are configured.</p>
+          <p class="get-links">
+            <a id="repo-link" href="https://github.com/CrimsonLuckyLabs/canary">GitHub repository</a>
+            <a id="dl-link" href="https://github.com/CrimsonLuckyLabs/canary/releases">GitHub Releases</a>
+          </p>
+          <p class="ver-line" id="ver-line"></p>
+          <p>Desktop app from source:</p>
+          <pre class="cmd">cd apps/desktop
+npm ci
+npm run dev</pre>
+          <p>The Tauri shell starts a mainnet node on 127.0.0.1:18621. Create a wallet, write down the 24 words, then receive, send, or mine.</p>
+          <p>CLI node and miner:</p>
+          <pre class="cmd">cargo build --release -p canary-cli
+canary node --network mainnet --datadir .canary --listen-public
+canary node --mine --threads 3 --eco --payout &lt;address&gt; --datadir .canary</pre>
+          <p>With no <span class="mono-inline">--seed</span> and no seed file, a mainnet node dials the two public seeds above. If mining is on with 0 connected peers, newly found blocks may end up on an isolated fork.</p>
+        </div>
+      </details>
+    </section>
 
     <section class="quiet">
       <h2>Status</h2>
-      <p>Built for mainnet. The genesis headline and the four honeypot public keys are set in this build. This software has not been audited.</p>
+      <p>Built for mainnet. The genesis headline and the four honeypot public keys are set in this build. This software has not been audited. It is experimental.</p>
     </section>
     <section class="quiet">
       <h2>Downloads</h2>
-      <p>Mac and Windows installers are unsigned. They are not published on this page.</p>
+      <p>Mac and Windows installers are unsigned. Use the Releases link above when a build is published. This page does not host installer files.</p>
     </section>
   </main>
 </body>

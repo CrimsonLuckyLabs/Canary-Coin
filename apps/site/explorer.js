@@ -277,12 +277,65 @@ function chainSignature(data) {
   return JSON.stringify(rest);
 }
 
+function schemeLabel(scheme) {
+  if (scheme === "falcon-512") return "Falcon-512";
+  if (scheme === "ml-dsa-65") return "ML-DSA-65";
+  if (scheme === "falcon-1024") return "Falcon-1024";
+  if (scheme === "slh-dsa-shake-128s") return "SLH-DSA-SHAKE-128s";
+  return scheme || "";
+}
+
+function setText(selector, value) {
+  const node = document.querySelector(selector);
+  if (node) node.textContent = value;
+}
+
+function paintChrome(data) {
+  const status = ladderName(data.ladder && data.ladder.status);
+  setText("#kpi-height", data.height == null ? "—" : group(data.height));
+  setText("#kpi-height-foot", (data.network || "mainnet") + " · maturity " + data.maturity);
+  setText("#ex-circ-hero", data.supply && data.supply.circulating ? data.supply.circulating : "");
+  const tip = data.tip ? "tip " + shortHash(data.tip) : "";
+  setText("#ex-tip", tip);
+  const tipNode = document.querySelector("#ex-tip");
+  if (tipNode && data.tip) tipNode.title = data.tip;
+  setText("#kpi-ladder", status);
+  const ladderKpi = document.querySelector("#kpi-ladder");
+  if (ladderKpi) {
+    ladderKpi.classList.remove("green", "amber", "red");
+    ladderKpi.classList.add((data.ladder && data.ladder.status) || "green");
+  }
+  setText(
+    "#kpi-ladder-foot",
+    schemeLabel(data.ladder && data.ladder.active) +
+      " · dim " +
+      (data.ladder && data.ladder.max_solved_dimension != null ? data.ladder.max_solved_dimension : "—")
+  );
+  const supply = data.supply || {};
+  setText("#kpi-supply", supply.circulating || "—");
+  setText(
+    "#kpi-supply-foot",
+    ["maturing " + (supply.immature || "—"), "ladder " + (supply.ladder || "—"), "burned " + (supply.burned || "—")].join(" · ")
+  );
+  setText("#hdr-height", "h " + (data.height == null ? "—" : group(data.height)));
+  setText("#hdr-status", status);
+  const dot = document.querySelector("#hdr-dot");
+  if (dot) {
+    dot.classList.add("is-live");
+    dot.classList.remove("is-error");
+  }
+  document.querySelectorAll("#ex-rungs [data-scheme]").forEach((item) => {
+    item.classList.toggle("is-active", item.dataset.scheme === (data.ladder && data.ladder.active));
+  });
+}
+
 function show(data) {
   note.hidden = true;
   live.hidden = false;
   document.querySelector("#ex-circ").textContent = data.supply.circulating;
   document.querySelector("#ex-height").textContent =
     data.network + " · height " + data.height + " · maturity " + data.maturity;
+  paintChrome(data);
   drawMeter(data);
   drawDial(data.ladder.status);
   let detail = data.ladder.active + " · dimension " + data.ladder.max_solved_dimension;
@@ -292,7 +345,9 @@ function show(data) {
 
   const points = data.difficulty || [];
   const latest = points[points.length - 1];
-  document.querySelector("#ex-odds").textContent = latest ? "1 in " + group(latest.one_in) : "";
+  const oddsText = latest ? "1 in " + group(latest.one_in) : "";
+  document.querySelector("#ex-odds").textContent = oddsText;
+  setText("#ex-odds-hero", oddsText);
   drawChart(points);
 
   const odds = (data.recent || []).map((block) => Number(block.one_in));
@@ -334,6 +389,7 @@ function show(data) {
     key.textContent = shortKey(pot.fingerprint);
     key.title = pot.fingerprint;
     card.append(name, amount, bar, key);
+    if (pot.fingerprint) card.append(copyButton(pot.fingerprint, "Copy fingerprint"));
     pots.append(card);
   });
 
@@ -359,7 +415,7 @@ function show(data) {
       addr.setAttribute("aria-label", "Address " + shortHash(item.address));
       const amount = document.createElement("strong");
       amount.textContent = item.amount;
-      row.append(rank, addr, amount);
+      row.append(rank, addr, copyButton(item.address, "Copy"), amount);
       rich.append(row);
     });
   }
@@ -501,7 +557,10 @@ function paintAddress(fromClick) {
     let extra = data.outputs + (data.outputs === 1 ? " output" : " outputs");
     if (data.spendable_feathers !== data.feathers) extra += " · spendable " + data.spendable;
     foot.textContent = extra;
-    card.append(eye, amount, who, foot);
+    const row = document.createElement("div");
+    row.className = "addr-row";
+    row.append(who, copyButton(data.address, "Copy"));
+    card.append(eye, amount, row, foot);
     out.append(card);
     if (!Object.prototype.hasOwnProperty.call(data, "activity") && rows.length === 0) {
       const missing = document.createElement("p");
@@ -672,11 +731,16 @@ function blankAddress(q, data) {
   };
 }
 
+function looksLikeAddress(value) {
+  return /^(canary1|dcanary1|tcanary1)[0-9a-z]+$/i.test(value || "");
+}
+
 function hashQuery() {
   const raw = location.hash.startsWith("#") ? location.hash.slice(1) : "";
   if (!raw) return "";
   try {
-    return decodeURIComponent(raw).trim();
+    const q = decodeURIComponent(raw).trim();
+    return looksLikeAddress(q) ? q : "";
   } catch {
     return "";
   }
@@ -703,7 +767,12 @@ function selectAddress(q, fromClick) {
   return loadAddress(q, lookupSerial, fromClick);
 }
 
-document.querySelector("#ex-live").addEventListener("click", (event) => {
+document.addEventListener("click", (event) => {
+  const copy = event.target.closest("[data-copy]");
+  if (copy && copy.dataset.copy) {
+    copyText(copy.dataset.copy, copy);
+    return;
+  }
   const more = event.target.closest("[data-more]");
   if (more) {
     if (more.dataset.more === "pool") loadMorePool();
@@ -712,6 +781,7 @@ document.querySelector("#ex-live").addEventListener("click", (event) => {
   }
   const button = event.target.closest("[data-address]");
   if (!button || !button.dataset.address) return;
+  closeSheets();
   selectAddress(button.dataset.address, true);
 });
 
@@ -719,6 +789,7 @@ document.querySelector("#ex-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const q = document.querySelector("#ex-q").value.trim();
   if (!q) return;
+  closeSheets();
   selectAddress(q, true);
 });
 
@@ -885,6 +956,13 @@ async function load() {
     if (live.hidden) {
       note.textContent = err instanceof Error ? err.message : "The explorer is not connected to a node.";
     }
+    setText("#hdr-height", live.hidden ? "Offline" : document.querySelector("#hdr-height").textContent);
+    setText("#hdr-status", live.hidden ? "no node" : document.querySelector("#hdr-status").textContent);
+    const dot = document.querySelector("#hdr-dot");
+    if (dot && live.hidden) {
+      dot.classList.add("is-error");
+      dot.classList.remove("is-live");
+    }
   } finally {
     loading = false;
   }
@@ -908,5 +986,155 @@ window.addEventListener("popstate", () => {
   syncFromHash();
   refreshLookup();
 });
+
+function copyButton(value, label) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "copy";
+  button.dataset.copy = value;
+  button.textContent = "Copy";
+  button.setAttribute("aria-label", label || "Copy");
+  return button;
+}
+
+async function copyText(value, button) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(value);
+    } else {
+      const area = document.createElement("textarea");
+      area.value = value;
+      document.body.append(area);
+      area.select();
+      document.execCommand("copy");
+      area.remove();
+    }
+    if (button) {
+      button.textContent = "Copied";
+      window.setTimeout(() => {
+        if (button.isConnected) button.textContent = "Copy";
+      }, 1200);
+    }
+  } catch {
+    if (button) button.textContent = "Copy";
+  }
+}
+
+const desktopQuery = window.matchMedia("(min-width: 960px)");
+let openSheet = "";
+let lockedScrollY = 0;
+
+function isDesktop() {
+  return desktopQuery.matches;
+}
+
+function placeForm() {
+  const form = document.querySelector("#ex-form");
+  const headerSlot = document.querySelector("#header-search");
+  const searchSlot = document.querySelector("#search-slot");
+  if (!form || !headerSlot || !searchSlot) return;
+  if (isDesktop()) headerSlot.append(form);
+  else searchSlot.append(form);
+}
+
+function syncFolds() {
+  document.querySelectorAll("details.fold").forEach((fold, index) => {
+    if (isDesktop()) fold.open = true;
+    else if (!fold.dataset.user) fold.open = index === 0;
+  });
+}
+
+function closeSheets() {
+  const backdrop = document.querySelector("#sheet-backdrop");
+  const search = document.querySelector("#search-sheet");
+  const menu = document.querySelector("#menu-sheet");
+  const searchBtn = document.querySelector("#btn-search");
+  const menuBtn = document.querySelector("#btn-menu");
+  if (search) search.hidden = true;
+  if (menu) menu.hidden = true;
+  if (backdrop) backdrop.hidden = true;
+  if (searchBtn) searchBtn.setAttribute("aria-expanded", "false");
+  if (menuBtn) menuBtn.setAttribute("aria-expanded", "false");
+  const restore = document.body.classList.contains("sheet-open");
+  document.body.classList.remove("sheet-open");
+  document.documentElement.classList.remove("sheet-open");
+  openSheet = "";
+  if (restore) window.scrollTo(0, lockedScrollY);
+}
+
+function openSheetNamed(name) {
+  if (!document.body.classList.contains("sheet-open")) lockedScrollY = window.scrollY;
+  closeSheets();
+  const backdrop = document.querySelector("#sheet-backdrop");
+  const sheet = document.querySelector(name === "search" ? "#search-sheet" : "#menu-sheet");
+  const button = document.querySelector(name === "search" ? "#btn-search" : "#btn-menu");
+  if (!sheet || !backdrop) return;
+  placeForm();
+  sheet.hidden = false;
+  backdrop.hidden = false;
+  if (button) button.setAttribute("aria-expanded", "true");
+  document.documentElement.classList.add("sheet-open");
+  document.body.classList.add("sheet-open");
+  openSheet = name;
+  if (window.scrollY !== lockedScrollY) window.scrollTo(0, lockedScrollY);
+  if (name === "search") {
+    const input = document.querySelector("#ex-q");
+    if (input) input.focus({ preventScroll: true });
+  }
+}
+
+document.querySelector("#btn-search").addEventListener("click", () => {
+  if (openSheet === "search") closeSheets();
+  else openSheetNamed("search");
+});
+document.querySelector("#btn-menu").addEventListener("click", () => {
+  if (openSheet === "menu") closeSheets();
+  else openSheetNamed("menu");
+});
+document.querySelector("#btn-search-page").addEventListener("click", () => {
+  openSheetNamed("search");
+});
+document.querySelector("#sheet-backdrop").addEventListener("click", closeSheets);
+document.querySelectorAll("[data-close-sheet]").forEach((button) => {
+  button.addEventListener("click", closeSheets);
+});
+document.querySelector("#menu-sheet").addEventListener("click", (event) => {
+  const link = event.target.closest("a");
+  if (link) closeSheets();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") closeSheets();
+});
+document.querySelectorAll("details.fold").forEach((fold) => {
+  fold.addEventListener("toggle", () => {
+    if (!isDesktop()) fold.dataset.user = "1";
+  });
+});
+
+function onViewport() {
+  placeForm();
+  syncFolds();
+  if (isDesktop()) closeSheets();
+}
+
+desktopQuery.addEventListener("change", onViewport);
+window.addEventListener("resize", onViewport);
+onViewport();
+
+fetch("version.json", { cache: "no-store" })
+  .then((response) => (response.ok ? response.json() : null))
+  .then((info) => {
+    if (!info) return;
+    const link = document.querySelector("#dl-link");
+    if (link && info.download_url) link.href = info.download_url;
+    const line = document.querySelector("#ver-line");
+    if (line) {
+      const bits = [];
+      if (info.version) bits.push("Site build " + info.version);
+      if (info.summary) bits.push(info.summary);
+      line.textContent = bits.join(" · ");
+    }
+  })
+  .catch(() => {});
 
 load().finally(schedule);
