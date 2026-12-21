@@ -98,7 +98,8 @@ fn wall_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn lower_priority() {
+/// Lowers the calling thread's scheduling priority. Used by every miner thread.
+pub fn lower_priority() {
     #[cfg(target_os = "linux")]
     unsafe {
         let tid = libc::syscall(libc::SYS_gettid);

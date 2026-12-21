@@ -637,11 +637,13 @@ version = "0.2.0"
 dependencies = [
  "canary-consensus",
  "canary-crypto",
+ "canary-miner",
  "canary-node",
  "canary-primitives",
  "canary-wallet",
  "clap",
  "ctrlc",
+ "hex",
  "serde_json",
  "zeroize",
 ]
@@ -692,6 +694,14 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-single-instance",
  "ureq",
+]
+
+[[package]]
+name = "canary-ffi"
+version = "0.2.0"
+dependencies = [
+ "canary-consensus",
+ "canary-primitives",
 ]
 
 [[package]]

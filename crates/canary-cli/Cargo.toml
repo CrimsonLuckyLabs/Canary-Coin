@@ -16,6 +16,8 @@ canary-consensus = { workspace = true }
 canary-crypto = { workspace = true }
 canary-wallet = { workspace = true }
 canary-primitives = { workspace = true }
+canary-miner = { workspace = true }
+hex = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 serde_json = { workspace = true }
 zeroize = { workspace = true }

@@ -4,6 +4,7 @@
 //! `datadir/rpc.cookie` by default.
 //! `canary genesis` prints a genesis hash and does not start a network.
 //! `canary honeypot keygen` writes an encrypted secret file and prints public keys.
+//! `canary pool-mine` mines for a pool over Canary stratum. It needs no node.
 
 use canary_consensus::NetworkParams;
 use canary_crypto::{seal_honeypot_keys, KdfParams};
@@ -17,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use zeroize::Zeroizing;
+
+mod pool;
 
 #[derive(Parser)]
 #[command(name = "canary", about = "Canary node, wallet, and miner")]
@@ -125,6 +128,24 @@ enum Command {
         max_peers: usize,
         #[arg(long, default_value_t = 8)]
         max_peers_per_ip: usize,
+    },
+    /// Mine for a pool. Needs no local node: the pool sends the work.
+    PoolMine {
+        /// Pool stratum address, host:port.
+        #[arg(long)]
+        pool: String,
+        /// Your payout address, optionally followed by .worker
+        #[arg(long)]
+        user: String,
+        /// Sent with the login. Most pools ignore it.
+        #[arg(long, default_value = "x")]
+        password: String,
+        /// Miner threads. Zero uses physical cores minus one.
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Cap each thread at about a quarter of a core.
+        #[arg(long)]
+        eco: bool,
     },
     /// Wallet commands. Talk to a running node when one is up.
     Wallet {
@@ -347,6 +368,28 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("genesis: {}", genesis.hash());
             println!("launchable: {}", params.launchable);
             Ok(())
+        }
+        Command::PoolMine {
+            pool,
+            user,
+            password,
+            threads,
+            eco,
+        } => {
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = stop.clone();
+            ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed))
+                .map_err(|e| e.to_string())?;
+            pool::run(
+                pool::PoolMineArgs {
+                    pool,
+                    user,
+                    password,
+                    threads,
+                    eco,
+                },
+                stop,
+            )
         }
         Command::Honeypot { command } => match command {
             HoneypotCommand::Keygen {
@@ -1092,6 +1135,13 @@ pub fn parse_cli_for_tests(args: &[&str]) -> Result<String, String> {
         Command::Devnet => "devnet".into(),
         Command::Genesis { .. } => "genesis".into(),
         Command::Honeypot { .. } => "honeypot".into(),
+        Command::PoolMine {
+            pool,
+            user,
+            threads,
+            eco,
+            ..
+        } => format!("pool-mine pool={pool} user={user} threads={threads} eco={eco}"),
     })
 }
 

@@ -12,6 +12,7 @@ members = [
     "crates/canary-miner",
     "crates/canary-node",
     "crates/canary-cli",
+    "crates/canary-ffi",
     "apps/desktop/src-tauri",
 ]
 

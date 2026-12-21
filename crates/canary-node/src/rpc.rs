@@ -488,6 +488,26 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
             Ok(json!(ok))
         }
         "getmininginfo" => mining_info(shared),
+        "validateaddress" => {
+            let address = text(0)?;
+            let address = address.trim();
+            let checked = canary_crypto::address_hrp(address)
+                .map_err(|e| e.to_string())
+                .and_then(|hrp| {
+                    canary_wallet::script_from_address(address)
+                        .map(|_| hrp)
+                        .map_err(|e| e.to_string())
+                });
+            Ok(match checked {
+                Ok(hrp) if hrp == shared.params.hrp => json!({"isvalid": true, "address": address}),
+                Ok(hrp) => json!({
+                    "isvalid": false,
+                    "address": address,
+                    "error": format!("address is for another network ({hrp})"),
+                }),
+                Err(err) => json!({"isvalid": false, "address": address, "error": err}),
+            })
+        }
         "getblocktemplate" => {
             let block = shared.pool_template(&opt(0))?;
             let h = &block.header;

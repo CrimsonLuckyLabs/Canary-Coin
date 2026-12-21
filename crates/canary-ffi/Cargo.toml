@@ -1,0 +1,16 @@
+[package]
+name = "canary-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "C ABI for pool servers: header from a template, one proof-of-work attempt, and sealing a block for a nonce."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+canary-consensus = { workspace = true }
+
+[dev-dependencies]
+canary-primitives = { workspace = true }
