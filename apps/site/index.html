@@ -16,8 +16,8 @@
   <meta name="twitter:title" content="Canary · $CANARY explorer">
   <meta name="twitter:description" content="Canary ($CANARY) is a post-quantum proof-of-work cryptocurrency. Live mainnet explorer: height, supply, lattice difficulty, quantum ladder, blocks, mempool, and community pool mining.">
   <meta name="twitter:image" content="og.png">
-  <link rel="stylesheet" href="styles.css?v=4">
-  <script src="explorer.js?v=4" defer></script>
+  <link rel="stylesheet" href="styles.css?v=7">
+  <script src="explorer.js?v=7" defer></script>
 </head>
 <body>
   <header class="site-header" id="site-header">
@@ -40,7 +40,7 @@
 
     <div class="header-search" id="header-search">
       <form id="ex-form" class="lookup">
-        <input id="ex-q" name="q" type="text" inputmode="text" enterkeyhint="search" placeholder="canary1…" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="Address">
+        <input id="ex-q" name="q" type="text" inputmode="text" enterkeyhint="search" placeholder="Address, txid, or block" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="Address, transaction ID, or block">
         <button type="submit" aria-label="Look up">→</button>
       </form>
     </div>
@@ -64,11 +64,11 @@
 
   <div class="sheet" id="search-sheet" hidden role="dialog" aria-modal="true" aria-labelledby="search-sheet-title">
     <div class="sheet-bar">
-      <p id="search-sheet-title">Address lookup</p>
+      <p id="search-sheet-title">Lookup</p>
       <button type="button" class="icon-btn" data-close-sheet>Close</button>
     </div>
     <div class="sheet-body" id="search-slot"></div>
-    <p class="sheet-hint">Mainnet addresses start with <span class="mono-inline">canary1</span>.</p>
+    <p class="sheet-hint">Search a <span class="mono-inline">canary1…</span> address, a 64-character transaction ID, or a block height or hash.</p>
   </div>
 
   <div class="sheet" id="menu-sheet" hidden role="dialog" aria-modal="true" aria-labelledby="menu-sheet-title">
@@ -81,7 +81,7 @@
       <a href="#ladder">Quantum ladder</a>
       <a href="#blocks">Recent blocks</a>
       <a href="#mempool">Mempool</a>
-      <a href="#address">Address</a>
+      <a href="#address">Lookup</a>
       <a href="#pool">Community pool</a>
       <a href="#about">What Canary is</a>
       <a href="#specs">Protocol specs</a>
@@ -171,7 +171,7 @@
 
       <div class="section-head" id="blocks">
         <h2>Recent blocks</h2>
-        <p class="hint hint-mobile">Swipe sideways on a phone. Newest first.</p>
+        <p class="hint hint-mobile">Swipe sideways on a phone. Newest first. Tap a block to inspect it.</p>
       </div>
       <div class="rail" id="ex-blocks"></div>
 
@@ -185,6 +185,7 @@
         <section id="mempool">
           <div class="section-head">
             <h2>Mempool</h2>
+            <p class="hint">Tap a transaction to inspect it.</p>
           </div>
           <div id="ex-mempool"><p class="pool-note">Loading…</p></div>
         </section>
@@ -198,11 +199,11 @@
 
       <section class="lookup-panel" id="address">
         <div class="section-head">
-          <h2>Address</h2>
-          <p class="hint">Look up a <span class="mono-inline">canary1…</span> address. Results stay on this page.</p>
+          <h2>Lookup</h2>
+          <p class="hint">Look up an address, transaction ID, or block. Results stay on this page.</p>
         </div>
         <div id="page-search-slot">
-          <button type="button" class="more" id="btn-search-page">Look up an address</button>
+          <button type="button" class="more" id="btn-search-page">Look up an address, txid, or block</button>
         </div>
         <div id="ex-addr"></div>
       </section>
