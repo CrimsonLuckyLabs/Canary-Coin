@@ -5,6 +5,116 @@ function group(value) {
   return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 }
 
+const FEATHERS_PER_CANARY = 100000000n;
+const COMPACT_HUNDREDTHS = 1000000n;
+
+function asFeathers(feathers, amount) {
+  if (feathers != null && feathers !== "") {
+    try {
+      return BigInt(feathers);
+    } catch {
+      /* fall through to the formatted amount */
+    }
+  }
+  if (amount == null || amount === "") return null;
+  const text = String(amount).trim().replace(/,/g, "");
+  const match = text.match(/^(-?)(\d+)(?:\.(\d+))?(?:\s*CANARY)?$/i);
+  if (!match) return null;
+  const sign = match[1] ? -1n : 1n;
+  const whole = BigInt(match[2]);
+  const frac = (match[3] || "").padEnd(8, "0").slice(0, 8);
+  return sign * (whole * FEATHERS_PER_CANARY + BigInt(frac || "0"));
+}
+
+function splitCanary(feathers) {
+  const neg = feathers < 0n;
+  const abs = neg ? -feathers : feathers;
+  return {
+    neg,
+    whole: abs / FEATHERS_PER_CANARY,
+    frac: abs % FEATHERS_PER_CANARY,
+    abs,
+  };
+}
+
+function exactNumber(feathers) {
+  const parts = splitCanary(feathers);
+  let text = group(parts.whole.toString());
+  if (parts.frac !== 0n) {
+    let frac = parts.frac.toString().padStart(8, "0");
+    while (frac.endsWith("0")) frac = frac.slice(0, -1);
+    text += "." + frac;
+  }
+  return (parts.neg ? "-" : "") + text;
+}
+
+function compactNumber(feathers) {
+  const parts = splitCanary(feathers);
+  const rounded = (parts.abs + COMPACT_HUNDREDTHS / 2n) / COMPACT_HUNDREDTHS;
+  if (parts.abs > 0n && rounded === 0n) return exactNumber(feathers);
+  const whole = rounded / 100n;
+  const frac = rounded % 100n;
+  const fracText = frac < 10n ? "0" + frac.toString() : frac.toString();
+  return (parts.neg ? "-" : "") + group(whole.toString()) + "." + fracText;
+}
+
+function exactLabel(feathers) {
+  return exactNumber(feathers) + " CANARY";
+}
+
+function compactLabel(feathers) {
+  return compactNumber(feathers) + " CANARY";
+}
+
+function paintAmount(node, feathers, amount, mode) {
+  if (!node) return;
+  const value = asFeathers(feathers, amount);
+  if (value == null) {
+    node.textContent = amount || "—";
+    node.removeAttribute("title");
+    return;
+  }
+  const exact = exactLabel(value);
+  node.title = exact;
+  if (mode === "exact") {
+    node.replaceChildren();
+    node.textContent = exact;
+    return;
+  }
+  if (mode === "exact-number") {
+    node.replaceChildren();
+    node.textContent = exactNumber(value);
+    return;
+  }
+  node.replaceChildren();
+  const amt = document.createElement("span");
+  amt.className = "amt";
+  if (mode === "compact-label") amt.textContent = compactLabel(value);
+  else if (mode === "exact-hero") amt.textContent = exactNumber(value);
+  else amt.textContent = compactNumber(value);
+  node.append(amt);
+  if (mode !== "compact-label" && mode !== "compact-number") {
+    const unit = document.createElement("span");
+    unit.className = "unit";
+    unit.textContent = "CANARY";
+    node.append(unit);
+  }
+}
+
+function paintCompactAmount(node, feathers, amount) {
+  paintAmount(node, feathers, amount, "compact-label");
+}
+
+function paintExactAmount(node, feathers, amount) {
+  paintAmount(node, feathers, amount, "exact");
+}
+
+function amountLabel(feathers, amount, compact) {
+  const value = asFeathers(feathers, amount);
+  if (value == null) return amount || "—";
+  return compact ? compactLabel(value) : exactLabel(value);
+}
+
 function shortHash(hash) {
   if (!hash || hash.length < 16) return hash || "";
   return hash.slice(0, 6) + "…" + hash.slice(-4);
@@ -65,7 +175,7 @@ function drawMeter(data) {
   meter.replaceChildren();
   meter.setAttribute(
     "aria-label",
-    parts.map((part) => part[0] + " " + part[2]).join(", ")
+    parts.map((part) => part[0] + " " + amountLabel(part[1], part[2], false)).join(", ")
   );
   parts.forEach((part) => {
     if (!part[1]) return;
@@ -85,7 +195,7 @@ function drawMeter(data) {
     const name = document.createElement("b");
     name.textContent = part[0];
     const amount = document.createElement("em");
-    amount.textContent = part[2];
+    paintCompactAmount(amount, part[1], part[2]);
     text.append(name, amount);
     item.append(swatch, text);
     legend.append(item);
@@ -294,7 +404,13 @@ function paintChrome(data) {
   const status = ladderName(data.ladder && data.ladder.status);
   setText("#kpi-height", data.height == null ? "—" : group(data.height));
   setText("#kpi-height-foot", (data.network || "mainnet") + " · maturity " + data.maturity);
-  setText("#ex-circ-hero", data.supply && data.supply.circulating ? data.supply.circulating : "");
+  const supply = data.supply || {};
+  paintAmount(
+    document.querySelector("#ex-circ-hero"),
+    supply.circulating_feathers,
+    supply.circulating,
+    "hero"
+  );
   const tip = data.tip ? "tip " + shortHash(data.tip) : "";
   setText("#ex-tip", tip);
   const tipNode = document.querySelector("#ex-tip");
@@ -311,12 +427,10 @@ function paintChrome(data) {
       " · dim " +
       (data.ladder && data.ladder.max_solved_dimension != null ? data.ladder.max_solved_dimension : "—")
   );
-  const supply = data.supply || {};
-  setText("#kpi-supply", supply.circulating || "—");
-  setText(
-    "#kpi-supply-foot",
-    ["maturing " + (supply.immature || "—"), "ladder " + (supply.ladder || "—"), "burned " + (supply.burned || "—")].join(" · ")
-  );
+  paintAmount(document.querySelector("#kpi-supply"), supply.circulating_feathers, supply.circulating, "hero");
+  paintAmount(document.querySelector("#kpi-maturing"), supply.immature_feathers, supply.immature, "compact-number");
+  paintAmount(document.querySelector("#kpi-ladder-supply"), supply.ladder_feathers, supply.ladder, "compact-number");
+  paintAmount(document.querySelector("#kpi-burned"), supply.burned_feathers, supply.burned, "compact-number");
   setText("#hdr-height", "h " + (data.height == null ? "—" : group(data.height)));
   setText("#hdr-status", status);
   const dot = document.querySelector("#hdr-dot");
@@ -332,9 +446,14 @@ function paintChrome(data) {
 function show(data) {
   note.hidden = true;
   live.hidden = false;
-  document.querySelector("#ex-circ").textContent = data.supply.circulating;
+  paintAmount(
+    document.querySelector("#ex-circ"),
+    data.supply && data.supply.circulating_feathers,
+    data.supply && data.supply.circulating,
+    "hero"
+  );
   document.querySelector("#ex-height").textContent =
-    data.network + " · height " + data.height + " · maturity " + data.maturity;
+    data.network + " · height " + group(data.height) + " · maturity " + data.maturity;
   paintChrome(data);
   drawMeter(data);
   drawDial(data.ladder.status);
@@ -382,7 +501,7 @@ function show(data) {
     const name = document.createElement("span");
     name.textContent = pot.scheme;
     const amount = document.createElement("strong");
-    amount.textContent = pot.amount;
+    paintCompactAmount(amount, pot.feathers, pot.amount);
     const bar = document.createElement("i");
     bar.style.width = Math.round((pot.feathers / potTotal) * 100) + "%";
     const key = document.createElement("em");
@@ -414,7 +533,7 @@ function show(data) {
       addr.title = item.address;
       addr.setAttribute("aria-label", "Address " + shortHash(item.address));
       const amount = document.createElement("strong");
-      amount.textContent = item.amount;
+      paintCompactAmount(amount, item.feathers, item.amount);
       row.append(rank, addr, copyButton(item.address, "Copy"), amount);
       rich.append(row);
     });
@@ -499,13 +618,13 @@ function paintMove(row) {
   kind.className = moveClass(row);
   kind.textContent = moveLabel(row);
   const amount = document.createElement("strong");
-  amount.textContent = row.amount;
+  paintExactAmount(amount, row.feathers, row.amount);
   const meta = document.createElement("em");
   const bits = [];
   if (row.pending) bits.push("pending");
   else if (row.height != null) bits.push("height " + row.height);
   if (row.time_ms) bits.push(new Date(row.time_ms).toISOString().slice(5, 16).replace("T", " "));
-  if (row.fee) bits.push("fee " + row.fee);
+  if (row.fee) bits.push("fee " + amountLabel(row.fee_feathers, row.fee, false));
   if (row.txid) bits.push(shortHash(row.txid));
   meta.textContent = bits.join(" · ");
   if (row.counterparty) {
@@ -548,14 +667,16 @@ function paintAddress(fromClick) {
     eye.textContent = "Address";
     const amount = document.createElement("p");
     amount.className = "balance balance-sm";
-    amount.textContent = data.amount;
+    paintAmount(amount, data.feathers, data.amount, "exact-hero");
     const who = document.createElement("p");
     who.className = "mono";
     who.textContent = data.address;
     const foot = document.createElement("p");
     foot.className = "hero-foot";
     let extra = data.outputs + (data.outputs === 1 ? " output" : " outputs");
-    if (data.spendable_feathers !== data.feathers) extra += " · spendable " + data.spendable;
+    if (data.spendable_feathers !== data.feathers) {
+      extra += " · spendable " + amountLabel(data.spendable_feathers, data.spendable, false);
+    }
     foot.textContent = extra;
     const row = document.createElement("div");
     row.className = "addr-row";
@@ -602,7 +723,13 @@ function paintTx(tx) {
   id.textContent = shortHash(tx.txid);
   id.title = tx.txid;
   const fee = document.createElement("strong");
-  fee.textContent = tx.fee ? "fee " + tx.fee : "no fee";
+  if (tx.fee) {
+    fee.textContent = "fee " + amountLabel(tx.fee_feathers, tx.fee, false);
+    const feeValue = asFeathers(tx.fee_feathers, tx.fee);
+    if (feeValue != null) fee.title = exactLabel(feeValue);
+  } else {
+    fee.textContent = "no fee";
+  }
   const meta = document.createElement("em");
   const outs = tx.outputs || [];
   meta.textContent = tx.inputs + (tx.inputs === 1 ? " input" : " inputs") + " · " + outs.length + (outs.length === 1 ? " output" : " outputs");
@@ -610,7 +737,7 @@ function paintTx(tx) {
     meta.append(document.createTextNode(" · "));
     if (output.address) meta.append(partyButton(output.address, ""));
     else meta.append(document.createTextNode(output.kind || "output"));
-    meta.append(document.createTextNode(" " + output.amount));
+    meta.append(document.createTextNode(" " + amountLabel(output.feathers, output.amount, false)));
   });
   card.append(id, fee, meta);
   return card;
