@@ -143,16 +143,3 @@ The header also commits to the UTXO set after the block. Load checks the witness
 | Mainnet | `0x43414E59` | `CANY` |
 
 Mainnet P2P uses port 18620. RPC remains on `127.0.0.1:18621`.
-
-## Not implemented
-
-The following are not implemented in this repository:
-
-- STARK aggregation (`aux` must be zero)
-- Commit-reveal of record canary vectors
-- Witness pruning (the depth constant exists; deletion is disabled)
-- Public checkpoints (`checkpoints` is empty)
-- A spendable ladder / treasury output
-- Relative locktime
-- Signed gossipsub peer scores
-- Wallet issuance of vault addresses (`new_address` issues standard addresses only)
