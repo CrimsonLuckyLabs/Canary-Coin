@@ -2329,6 +2329,54 @@ mod tests {
     }
 
     #[test]
+    fn getblock_gives_raw_bytes_for_an_indexer() {
+        use serde_json::json;
+        let root = std::env::temp_dir().join(format!("canary-rawblock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let node = Node::start(NodeConfig {
+            datadir: root.clone(),
+            rpc_port: 0,
+            params: NetworkParams::devnet(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        })
+        .unwrap();
+        let reply = node.rpc("getblockhash", json!([0])).unwrap();
+        let hash = reply["result"].as_str().unwrap().to_string();
+
+        for verbosity in [json!(0), json!(false)] {
+            let raw = node.rpc("getblock", json!([hash, verbosity])).unwrap();
+            let bytes = hex::decode(raw["result"].as_str().unwrap()).unwrap();
+            let block = Block::decode(&bytes).unwrap();
+            assert_eq!(hex::encode(block.hash().0), hash);
+
+            let raw = node
+                .rpc("getblockheader", json!([hash, verbosity]))
+                .unwrap();
+            let bytes = hex::decode(raw["result"].as_str().unwrap()).unwrap();
+            let header = Block::decode_header(&bytes).unwrap();
+            assert_eq!(hex::encode(header.hash().0), hash);
+        }
+
+        // The JSON forms are unchanged.
+        let json_block = node.rpc("getblock", json!([hash])).unwrap();
+        assert_eq!(json_block["result"]["hash"], hash.as_str());
+        assert!(json_block["result"]["tx"].is_array(), "{json_block}");
+        let verbose = node.rpc("getblock", json!([hash, 1])).unwrap();
+        assert_eq!(verbose["result"]["hash"], hash.as_str());
+
+        drop(node);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_pool_template_sealed_outside_the_node_extends_the_chain() {
         use serde_json::json;
         let root = std::env::temp_dir().join(format!("canary-pool-{}", std::process::id()));

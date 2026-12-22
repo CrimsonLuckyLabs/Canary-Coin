@@ -210,6 +210,17 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
             let hash = parse_hash(p(0).as_str().unwrap_or(""))?;
             let chain = shared.chain.lock().unwrap();
             let block = chain.block(&hash).ok_or("unknown block")?;
+            // `false` or `0` as the second parameter gives the encoded bytes as hex,
+            // like bitcoind: the whole block for getblock, the header for getblockheader.
+            let raw = matches!(p(1), Value::Bool(false)) || p(1).as_u64() == Some(0);
+            if raw {
+                let bytes = if method == "getblock" {
+                    block.encode()
+                } else {
+                    block.encode_header()
+                };
+                return Ok(json!(hex::encode(bytes)));
+            }
             let mut value = header_json(block, chain.height_of_hash(&hash));
             if method == "getblock" {
                 value["tx"] = json!(block
