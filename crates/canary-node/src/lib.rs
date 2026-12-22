@@ -48,9 +48,11 @@ pub struct NodeConfig {
     /// address exists.
     pub public_addr: Option<String>,
     /// Connected peer cap. Zero selects the desktop default of 16.
-    /// Public seeds typically set 128 or higher.
+    /// Public seeds typically set 256 or higher.
     pub max_peers: usize,
     /// Inbound connections allowed from one remote IP. Zero selects 8.
+    /// A seed behind a TCP proxy that hides client IPs can raise this to
+    /// `max_peers`.
     pub max_peers_per_ip: usize,
 }
 

@@ -89,10 +89,12 @@ enum Command {
         #[arg(long)]
         explorer: Option<String>,
         /// Connected peer cap. Desktop and home nodes default to 16.
-        /// A public seed can raise this, for example `--max-peers 128`.
+        /// A public seed can raise this, for example `--max-peers 256`.
         #[arg(long, default_value_t = 16)]
         max_peers: usize,
-        /// Inbound connections allowed from one remote IP.
+        /// Inbound connections allowed from one remote IP. Defaults to 8.
+        /// A seed behind a TCP proxy that hides client IPs can raise this
+        /// to `--max-peers`.
         #[arg(long, default_value_t = 8)]
         max_peers_per_ip: usize,
     },
@@ -126,6 +128,7 @@ enum Command {
         explorer: Option<String>,
         #[arg(long, default_value_t = 16)]
         max_peers: usize,
+        /// Inbound connections allowed from one remote IP. Defaults to 8.
         #[arg(long, default_value_t = 8)]
         max_peers_per_ip: usize,
     },

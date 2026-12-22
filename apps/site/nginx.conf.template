@@ -1,9 +1,10 @@
-worker_processes 1;
+worker_processes auto;
+worker_rlimit_nofile 8192;
 error_log /var/log/nginx/error.log warn;
 pid /tmp/nginx.pid;
 
 events {
-  worker_connections 128;
+  worker_connections 2048;
 }
 
 http {
@@ -12,11 +13,44 @@ http {
   access_log off;
   sendfile on;
 
+  # Railway's HTTP edge overwrites X-Real-IP with the client address.
+  # Fall back to the socket peer when that header is absent.
+  map $http_x_real_ip $api_limit_key {
+    ""      $binary_remote_addr;
+    default $http_x_real_ip;
+  }
+
+  proxy_cache_path /tmp/nginx-cache levels=1:2 keys_zone=canary_explorer:10m
+                   max_size=32m inactive=60s use_temp_path=off;
+
+  # A browsing tab polls /api/explorer and /api/mempool every 10s and may
+  # open a few detail lookups. 20 r/s with a burst of 40 leaves that traffic
+  # alone and still returns 429 to a flood.
+  limit_req_zone $api_limit_key zone=api_per_ip:10m rate=20r/s;
+  limit_req_status 429;
+
   server {
     listen __PORT__;
     server_name _;
     root /usr/share/nginx/html;
     include /tmp/explorer-api.snippet;
+
+    location = /version.json {
+      add_header Cache-Control "no-cache" always;
+    }
+
+    location = /index.html {
+      add_header Cache-Control "no-cache" always;
+    }
+
+    location ~* \.(?:css|js)$ {
+      add_header Cache-Control "public, max-age=31536000, immutable" always;
+    }
+
+    location ~* \.(?:png|ico|jpg|jpeg|gif|webp|svg)$ {
+      add_header Cache-Control "public, max-age=86400" always;
+    }
+
     location / {
       try_files $uri $uri/ /index.html;
       add_header Cache-Control "no-cache" always;
