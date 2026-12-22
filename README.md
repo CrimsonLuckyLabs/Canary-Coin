@@ -126,6 +126,10 @@ canary mine-stop --datadir .canary
 canary rpc getblockcount --datadir .canary
 ```
 
+### Indexers
+
+`getblock <hash> 0` (or `false`) returns the whole block as hex, in the same encoding `submitblock` takes. `getblockheader <hash> 0` returns the header as hex, proof vector included. With no second parameter, or any other value, both return JSON as before. An address indexer can read each block in one call this way, instead of one `getrawtransaction` per transaction.
+
 ### Pool mining
 
 A pool, or any outside miner, can build on the node over the same local RPC:
