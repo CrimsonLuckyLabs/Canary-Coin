@@ -555,13 +555,16 @@ let txState = null;
 let blockState = null;
 let timer = 0;
 let loading = false;
-let hashReady = false;
+let routeReady = false;
 
 const PAGE = 20;
 const MAX_OFFSET = PAGE * 20;
 let addrState = null;
-let poolState = { first: [], extra: [], hasMore: false, next: 0, done: false, sig: "" };
+let poolState = { first: [], extra: [], hasMore: false, next: 0, done: false, sig: "", ready: false };
 let paging = "";
+const OFFLINE_AFTER_MISSES = 3;
+let explorerMisses = 0;
+let mempoolMisses = 0;
 
 function moveKey(row) {
   return [row.kind, row.pending ? 1 : 0, row.txid || "", row.height == null ? "" : row.height, row.amount || ""].join("|");
@@ -586,11 +589,6 @@ function keepPlace(draw) {
   if (window.scrollY !== y) window.scrollTo(0, y);
 }
 
-function revealLookup() {
-  const panel = document.querySelector("#address");
-  if (panel) panel.scrollIntoView({ block: "start" });
-}
-
 function pageHasMore(data) {
   return data.has_more === true && typeof data.offset === "number" && data.offset < MAX_OFFSET;
 }
@@ -610,65 +608,76 @@ function moveClass(row) {
   return "kind kind-received";
 }
 
+function routeHash(kind, q) {
+  if (kind === "tx") return "#tx/" + encodeURIComponent(q);
+  if (kind === "block") return "#block/" + encodeURIComponent(q);
+  return "#" + encodeURIComponent(q);
+}
+
+function hashLink(kind, value, label) {
+  const link = document.createElement("a");
+  link.className = "hash-link";
+  link.href = routeHash(kind, value);
+  link.textContent = label == null ? shortHash(value) : label;
+  link.title = String(value);
+  return link;
+}
+
 function partyButton(address, prefix) {
   const wrap = document.createElement("span");
   wrap.append(document.createTextNode(prefix));
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = "addr";
-  button.dataset.address = address;
-  button.textContent = shortHash(address);
-  button.title = address;
-  wrap.append(button);
+  wrap.append(hashLink("address", address));
   return wrap;
 }
 
 function paintMove(row) {
   const card = document.createElement("article");
   card.className = "move";
+  if (row.txid) {
+    card.dataset.txid = row.txid;
+    card.tabIndex = 0;
+    card.setAttribute("role", "button");
+    card.setAttribute("aria-label", "Transaction " + shortHash(row.txid));
+    card.classList.add("move-tx");
+  }
   const kind = document.createElement("b");
   kind.className = moveClass(row);
   kind.textContent = moveLabel(row);
   const amount = document.createElement("strong");
-  paintExactAmount(amount, row.feathers, row.amount);
+  paintCompactAmount(amount, row.feathers, row.amount);
+  const value = asFeathers(row.feathers, row.amount);
+  if (value != null) amount.title = exactLabel(value);
   const meta = document.createElement("em");
-  const bits = [];
-  if (row.pending) bits.push("pending");
-  else if (row.height != null) bits.push("height " + row.height);
-  if (row.time_ms) bits.push(new Date(row.time_ms).toISOString().slice(5, 16).replace("T", " "));
-  if (row.fee) bits.push("fee " + amountLabel(row.fee_feathers, row.fee, false));
-  meta.textContent = bits.join(" · ");
+  let started = false;
+  function addSep() {
+    if (started) meta.append(document.createTextNode(" · "));
+    started = true;
+  }
+  if (row.pending) {
+    addSep();
+    meta.append(document.createTextNode("pending"));
+  } else if (row.height != null) {
+    addSep();
+    meta.append(hashLink("block", String(row.height), "height " + row.height));
+  }
+  if (row.time_ms) {
+    addSep();
+    meta.append(document.createTextNode(new Date(row.time_ms).toISOString().slice(5, 16).replace("T", " ")));
+  }
+  if (row.fee) {
+    addSep();
+    meta.append(document.createTextNode("fee " + amountLabel(row.fee_feathers, row.fee, true)));
+  }
   if (row.txid) {
-    if (bits.length) meta.append(document.createTextNode(" · "));
-    meta.append(txButton(row.txid));
+    addSep();
+    meta.append(hashLink("tx", row.txid));
   }
   if (row.counterparty) {
-    meta.append(document.createTextNode(" · "));
+    addSep();
     meta.append(partyButton(row.counterparty, row.kind === "sent" ? "to " : "from "));
   }
   card.append(kind, amount, meta);
   return card;
-}
-
-function txButton(txid) {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = "txid";
-  button.dataset.txid = txid;
-  button.textContent = shortHash(txid);
-  button.title = txid;
-  button.setAttribute("aria-label", "Transaction " + shortHash(txid));
-  return button;
-}
-
-function blockButton(label, value) {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = "txid";
-  button.dataset.block = String(value);
-  button.textContent = label;
-  button.title = String(value);
-  return button;
 }
 
 function addressRows() {
@@ -680,8 +689,56 @@ function poolRows() {
   return poolState.first.concat(poolState.extra);
 }
 
-function paintAddress(fromClick) {
-  const out = document.querySelector("#ex-addr");
+function detailRoot() {
+  return document.querySelector("#detail");
+}
+
+function showOverview() {
+  document.body.classList.remove("detail-view");
+  const overview = document.querySelector("#overview");
+  const detail = detailRoot();
+  if (overview) overview.hidden = false;
+  if (detail) {
+    detail.hidden = true;
+    detail.replaceChildren();
+  }
+  document.title = "Canary · $CANARY explorer";
+}
+
+function showDetail() {
+  document.body.classList.add("detail-view");
+  const overview = document.querySelector("#overview");
+  const detail = detailRoot();
+  if (overview) overview.hidden = true;
+  if (detail) detail.hidden = false;
+}
+
+function backLink() {
+  const link = document.createElement("a");
+  link.className = "detail-back";
+  link.href = "#explorer";
+  link.textContent = "← Back to Explorer";
+  return link;
+}
+
+function detailMessage(text, isError) {
+  const detail = detailRoot();
+  detail.replaceChildren();
+  detail.append(backLink());
+  const line = document.createElement("p");
+  line.className = isError ? "detail-error" : "detail-pending";
+  line.textContent = text;
+  detail.append(line);
+}
+
+function paintAmountChip(node, feathers, amount) {
+  paintCompactAmount(node, feathers, amount);
+  const value = asFeathers(feathers, amount);
+  if (value != null) node.title = exactLabel(value);
+}
+
+function paintAddress(fromNav) {
+  const out = detailRoot();
   if (!addrState) {
     out.replaceChildren();
     return;
@@ -689,36 +746,54 @@ function paintAddress(fromClick) {
   const data = addrState.hero;
   const rows = addressRows();
   const signature = [data.amount, data.spendable, data.outputs, addrState.hasMore, rows.map(moveKey).join(";")].join("\n");
-  if (signature === addrState.sig && out.querySelector(".hero")) {
-    if (fromClick) revealLookup();
-    return;
-  }
+  if (signature === addrState.sig && out.querySelector(".hero")) return;
   addrState.sig = signature;
   const draw = () => {
     out.replaceChildren();
+    out.append(backLink());
+    const head = document.createElement("div");
+    head.className = "detail-head";
+    const titles = document.createElement("div");
+    const kicker = document.createElement("p");
+    kicker.className = "detail-kicker";
+    kicker.textContent = "Address";
+    const title = document.createElement("h1");
+    title.textContent = "Address";
+    titles.append(kicker, title);
+    head.append(titles);
+    out.append(head);
+
     const card = document.createElement("section");
     card.className = "hero";
     const eye = document.createElement("p");
     eye.className = "eyebrow";
-    eye.textContent = "Address";
+    eye.textContent = "Balance";
     const amount = document.createElement("p");
     amount.className = "balance balance-sm";
-    paintAmount(amount, data.feathers, data.amount, "exact-hero");
+    paintAmount(amount, data.feathers, data.amount, "hero");
     const who = document.createElement("p");
-    who.className = "mono";
+    who.className = "mono hash-full";
     who.textContent = data.address;
     const foot = document.createElement("p");
     foot.className = "hero-foot";
     let extra = data.outputs + (data.outputs === 1 ? " output" : " outputs");
     if (data.spendable_feathers !== data.feathers) {
-      extra += " · spendable " + amountLabel(data.spendable_feathers, data.spendable, false);
+      extra += " · spendable " + amountLabel(data.spendable_feathers, data.spendable, true);
     }
     foot.textContent = extra;
     const row = document.createElement("div");
     row.className = "addr-row";
-    row.append(who, copyButton(data.address, "Copy"));
+    row.append(who, copyButton(data.address, "Copy address"));
     card.append(eye, amount, row, foot);
     out.append(card);
+
+    const activityHead = document.createElement("div");
+    activityHead.className = "section-head";
+    const activityTitle = document.createElement("h2");
+    activityTitle.textContent = "Activity";
+    activityHead.append(activityTitle);
+    out.append(activityHead);
+
     if (!Object.prototype.hasOwnProperty.call(data, "activity") && rows.length === 0) {
       const missing = document.createElement("p");
       missing.className = "moves-note";
@@ -732,20 +807,21 @@ function paintAddress(fromClick) {
     } else {
       const list = document.createElement("div");
       list.className = "moves";
-      rows.forEach((row) => list.append(paintMove(row)));
+      rows.forEach((item) => list.append(paintMove(item)));
       out.append(list);
       if (addrState.hasMore) out.append(moreButton("addr"));
       else if (data.truncated && typeof data.has_more !== "boolean") {
-        const note = document.createElement("p");
-        note.className = "moves-note";
-        note.textContent = "Latest " + rows.length + " movements.";
-        out.append(note);
+        const noteLine = document.createElement("p");
+        noteLine.className = "moves-note";
+        noteLine.textContent = "Latest " + rows.length + " movements.";
+        out.append(noteLine);
       }
     }
+    document.title = "Address · Canary explorer";
   };
-  if (fromClick) {
+  if (fromNav) {
     draw();
-    revealLookup();
+    window.scrollTo(0, 0);
   } else {
     keepPlace(draw);
   }
@@ -757,16 +833,15 @@ function paintTx(tx) {
   card.dataset.txid = tx.txid;
   card.tabIndex = 0;
   card.setAttribute("role", "button");
-  card.setAttribute("aria-label", "Inspect transaction " + shortHash(tx.txid));
+  card.setAttribute("aria-label", "Transaction " + shortHash(tx.txid));
   const id = document.createElement("b");
   id.className = "kind kind-pending";
   id.textContent = shortHash(tx.txid);
   id.title = tx.txid;
   const fee = document.createElement("strong");
   if (tx.fee) {
-    fee.textContent = "fee " + amountLabel(tx.fee_feathers, tx.fee, false);
-    const feeValue = asFeathers(tx.fee_feathers, tx.fee);
-    if (feeValue != null) fee.title = exactLabel(feeValue);
+    paintAmountChip(fee, tx.fee_feathers, tx.fee);
+    fee.prepend(document.createTextNode("fee "));
   } else {
     fee.textContent = "no fee";
   }
@@ -778,7 +853,7 @@ function paintTx(tx) {
     meta.append(document.createTextNode(" · "));
     if (output.address) meta.append(partyButton(output.address, ""));
     else meta.append(document.createTextNode(output.kind || "output"));
-    meta.append(document.createTextNode(" " + amountLabel(output.feathers, output.amount, false)));
+    meta.append(document.createTextNode(" " + amountLabel(output.feathers, output.amount, true)));
   });
   card.append(id, fee, meta);
   return card;
@@ -942,7 +1017,7 @@ function hashRoute() {
   }
 }
 
-const SECTION_IDS = ["explorer", "ladder", "blocks", "mempool", "address", "pool", "about", "specs", "start"];
+const SECTION_IDS = ["explorer", "ladder", "blocks", "mempool", "pool", "about", "specs", "start"];
 
 function sectionHash() {
   const raw = location.hash.startsWith("#") ? location.hash.slice(1) : "";
@@ -956,7 +1031,7 @@ function sectionHash() {
 }
 
 function markNav() {
-  const current = sectionHash() || (hashRoute() ? "address" : "explorer");
+  const current = sectionHash() || (hashRoute() ? "explorer" : "explorer");
   document.querySelectorAll(".desk-nav a, .sheet-nav a").forEach((link) => {
     const href = link.getAttribute("href") || "";
     const id = href.startsWith("#") ? href.slice(1) : "";
@@ -971,29 +1046,27 @@ function scrollToSection() {
   if (node) node.scrollIntoView();
 }
 
-function routeHash(kind, q) {
-  if (kind === "tx") return "#tx/" + encodeURIComponent(q);
-  if (kind === "block") return "#block/" + encodeURIComponent(q);
-  return "#" + encodeURIComponent(q);
-}
-
 function syncFromHash() {
   const route = hashRoute();
   const q = route ? route.q : "";
   const kind = route ? route.kind : "";
-  if (q === activeQuery && kind === activeKind) return;
+  if (q === activeQuery && kind === activeKind && ((route && detailRoot() && !detailRoot().hidden) || (!route && !document.body.classList.contains("detail-view")))) {
+    markNav();
+    return false;
+  }
   activeQuery = q;
   activeKind = kind;
   lookupSerial += 1;
   addrState = null;
   txState = null;
   blockState = null;
-  document.querySelector("#ex-q").value = q;
-  document.querySelector("#ex-addr").replaceChildren();
+  const input = document.querySelector("#ex-q");
+  if (input) input.value = q;
   markNav();
+  return true;
 }
 
-function selectLookup(kind, q, fromClick) {
+function selectLookup(kind, q, fromNav) {
   const next = routeHash(kind, q);
   if (location.hash !== next) history.pushState(null, "", next);
   activeQuery = q;
@@ -1002,14 +1075,37 @@ function selectLookup(kind, q, fromClick) {
   addrState = null;
   txState = null;
   blockState = null;
-  document.querySelector("#ex-q").value = q;
-  document.querySelector("#ex-addr").replaceChildren();
+  const input = document.querySelector("#ex-q");
+  if (input) input.value = q;
+  showDetail();
   markNav();
-  return loadLookup(kind, q, lookupSerial, fromClick);
+  return loadLookup(kind, q, lookupSerial, fromNav);
 }
 
-function selectAddress(q, fromClick) {
-  return selectLookup("address", q, fromClick);
+function selectAddress(q, fromNav) {
+  return selectLookup("address", q, fromNav);
+}
+
+function applyRoute(fromNav) {
+  const route = hashRoute();
+  const q = route ? route.q : "";
+  const kind = route ? route.kind : "";
+  if (route && q === activeQuery && kind === activeKind && document.body.classList.contains("detail-view")) {
+    markNav();
+    return Promise.resolve();
+  }
+  const changed = syncFromHash();
+  if (!route) {
+    showOverview();
+    if (fromNav || sectionHash()) scrollToSection();
+    refreshMempool();
+    return Promise.resolve();
+  }
+  showDetail();
+  if (!changed && ((route.kind === "address" && addrState) || (route.kind === "tx" && txState) || (route.kind === "block" && blockState))) {
+    return Promise.resolve();
+  }
+  return loadLookup(route.kind, route.q, lookupSerial, fromNav !== false);
 }
 
 document.addEventListener("click", (event) => {
@@ -1022,6 +1118,20 @@ document.addEventListener("click", (event) => {
   if (more) {
     if (more.dataset.more === "pool") loadMorePool();
     else loadMoreAddress();
+    return;
+  }
+  const hashNav = event.target.closest("a.hash-link, a.detail-back, a.detail-jump");
+  if (hashNav) {
+    closeSheets();
+    const href = hashNav.getAttribute("href") || "";
+    if (hashNav.classList.contains("detail-back")) return;
+    event.preventDefault();
+    const raw = href.startsWith("#") ? href.slice(1) : href;
+    let q = raw;
+    try { q = decodeURIComponent(raw); } catch { /* keep raw */ }
+    if (q.startsWith("tx/")) selectLookup("tx", q.slice(3), true);
+    else if (q.startsWith("block/")) selectLookup("block", q.slice(6), true);
+    else if (looksLikeAddress(q)) selectLookup("address", q, true);
     return;
   }
   const address = event.target.closest("[data-address]");
@@ -1059,38 +1169,23 @@ document.querySelector("#ex-form").addEventListener("submit", (event) => {
   submitQuery(q, true);
 });
 
-async function submitQuery(q, fromClick) {
+async function submitQuery(q, fromNav) {
   const guess = classifyQuery(q);
   if (!guess) return;
   if (guess.kind === "address" || guess.kind === "block") {
-    return selectLookup(guess.kind, guess.q, fromClick);
+    return selectLookup(guess.kind, guess.q, fromNav);
   }
   if (guess.kind === "tx") {
     const found = await probeTx(guess.q);
-    if (found === "tx") return selectLookup("tx", guess.q, fromClick);
+    if (found === "tx") return selectLookup("tx", guess.q, fromNav);
     if (found === "missing") {
       const block = await probeBlock(guess.q);
-      if (block) return selectLookup("block", guess.q, fromClick);
+      if (block) return selectLookup("block", guess.q, fromNav);
     }
-    return selectLookup("tx", guess.q, fromClick);
+    return selectLookup("tx", guess.q, fromNav);
   }
-  showLookupError("Enter a canary address, a 64-character transaction ID, or a block height or hash.");
-}
-
-function showLookupError(message) {
-  activeQuery = "";
-  activeKind = "";
-  lookupSerial += 1;
-  addrState = null;
-  txState = null;
-  blockState = null;
-  const out = document.querySelector("#ex-addr");
-  out.replaceChildren();
-  const line = document.createElement("p");
-  line.className = "hero-foot";
-  line.textContent = message;
-  out.append(line);
-  revealLookup();
+  showDetail();
+  detailMessage("Enter a canary address, a 64-character transaction ID, or a block height or hash.", true);
 }
 
 async function probeTx(q) {
@@ -1113,40 +1208,33 @@ async function probeBlock(q) {
   }
 }
 
-async function loadLookup(kind, q, serial, fromClick) {
-  if (kind === "tx") return loadTx(q, serial, fromClick);
-  if (kind === "block") return loadBlock(q, serial, fromClick);
-  return loadAddress(q, serial, fromClick);
+async function loadLookup(kind, q, serial, fromNav) {
+  if (kind === "tx") return loadTx(q, serial, fromNav);
+  if (kind === "block") return loadBlock(q, serial, fromNav);
+  return loadAddress(q, serial, fromNav);
 }
 
-async function loadAddress(q, serial, fromClick) {
-  const out = document.querySelector("#ex-addr");
+async function loadAddress(q, serial, fromNav) {
+  const out = detailRoot();
   const showPending = !out.querySelector(".hero");
-  let pending = null;
-  if (showPending) {
-    out.replaceChildren();
-    pending = document.createElement("p");
-    pending.className = "hero-foot";
-    pending.textContent = "Looking up…";
-    out.append(pending);
-  }
+  if (showPending) detailMessage("Looking up address…", false);
   try {
     const response = await fetch("/api/address?q=" + encodeURIComponent(q) + "&offset=0", { cache: "no-store" });
     const data = await response.json();
     if (serial !== lookupSerial) return;
     if (!response.ok) throw new Error(data.error || "Lookup failed.");
     blankAddress(q, data);
-    paintAddress(fromClick);
+    paintAddress(fromNav);
   } catch (err) {
     if (serial !== lookupSerial) return;
-    if (pending) pending.textContent = err instanceof Error ? err.message : "Lookup failed.";
+    detailMessage(err instanceof Error ? err.message : "Lookup failed.", true);
   }
 }
 
 async function loadMoreAddress() {
   if (!addrState || !addrState.hasMore || paging) return;
   paging = "addr";
-  const button = document.querySelector('#ex-addr [data-more="addr"]');
+  const button = document.querySelector('#detail [data-more="addr"]');
   if (button) {
     button.disabled = true;
     button.textContent = "Loading…";
@@ -1259,23 +1347,29 @@ function hashLine(value, copyLabel) {
   const wrap = document.createElement("div");
   wrap.className = "addr-row";
   const text = document.createElement("p");
-  text.className = "mono";
+  text.className = "mono hash-full";
   text.textContent = value;
   wrap.append(text, copyButton(value, copyLabel || "Copy"));
   return wrap;
 }
 
-function ioParty(row) {
+function amountNode(feathers, amount) {
+  const node = document.createElement("span");
+  if (feathers == null && (amount == null || amount === "")) {
+    node.textContent = "—";
+    return node;
+  }
+  paintAmountChip(node, feathers, amount);
+  return node;
+}
+
+function ioParty(row, full) {
   if (row.address) {
     const wrap = document.createElement("span");
     wrap.className = "io-party";
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "addr";
-    button.dataset.address = row.address;
-    button.textContent = shortHash(row.address);
-    button.title = row.address;
-    wrap.append(button, copyButton(row.address, "Copy address"));
+    const link = hashLink("address", row.address, full ? row.address : shortHash(row.address));
+    if (full) link.classList.add("hash-full");
+    wrap.append(link, copyButton(row.address, "Copy address"));
     return wrap;
   }
   const label = document.createElement("span");
@@ -1291,9 +1385,11 @@ function ioParty(row) {
 function paintIo(title, rows, input) {
   const section = document.createElement("section");
   section.className = "tx-io";
-  const head = document.createElement("p");
-  head.className = "eyebrow";
-  head.textContent = title;
+  const head = document.createElement("div");
+  head.className = "section-head";
+  const name = document.createElement("h2");
+  name.textContent = title + (rows.length ? " · " + rows.length : "");
+  head.append(name);
   section.append(head);
   if (!rows.length) {
     const empty = document.createElement("p");
@@ -1312,72 +1408,85 @@ function paintIo(title, rows, input) {
     const amount = document.createElement("strong");
     if (row.coinbase && !row.amount) amount.textContent = "coinbase";
     else if (!row.amount && row.feathers == null) amount.textContent = "unresolved";
-    else paintExactAmount(amount, row.feathers, row.amount);
+    else paintAmountChip(amount, row.feathers, row.amount);
     top.append(idx, amount);
     card.append(top);
     if (input && !row.coinbase) {
       const prev = document.createElement("div");
       prev.className = "io-prev";
-      prev.append(txButton(row.txid));
+      prev.append(hashLink("tx", row.txid, row.txid));
       const vout = document.createElement("span");
       vout.textContent = "vout " + row.vout;
       prev.append(vout, copyButton(row.txid, "Copy previous txid"));
       card.append(prev);
     }
-    if (!row.coinbase) card.append(ioParty(row));
+    if (!row.coinbase) card.append(ioParty(row, true));
     section.append(card);
   });
   return section;
 }
 
-function paintTxDetail(fromClick) {
-  const out = document.querySelector("#ex-addr");
+function statusBadge(pending) {
+  const badge = document.createElement("span");
+  badge.className = pending ? "status-badge is-pending" : "status-badge is-confirmed";
+  badge.textContent = pending ? "Pending" : "Confirmed";
+  return badge;
+}
+
+function paintTxDetail(fromNav) {
+  const out = detailRoot();
   if (!txState) {
     out.replaceChildren();
     return;
   }
   const data = txState;
   const signature = viewSignature(data);
-  if (signature === txState.sig && out.querySelector(".tx-hero")) {
-    if (fromClick) revealLookup();
-    return;
-  }
+  if (signature === txState.sig && out.querySelector(".tx-hero")) return;
   txState.sig = signature;
   const draw = () => {
     out.replaceChildren();
+    out.append(backLink());
+    const head = document.createElement("div");
+    head.className = "detail-head";
+    const titles = document.createElement("div");
+    const kicker = document.createElement("p");
+    kicker.className = "detail-kicker";
+    kicker.textContent = "Transaction";
+    const title = document.createElement("h1");
+    title.textContent = "Transaction Details";
+    titles.append(kicker, title);
+    head.append(titles, statusBadge(!!data.pending));
+    out.append(head);
+
     const card = document.createElement("section");
     card.className = "hero tx-hero";
-    const eye = document.createElement("p");
-    eye.className = "eyebrow";
-    eye.textContent = "Transaction";
-    const status = document.createElement("p");
-    status.className = "balance balance-sm";
-    status.textContent = data.pending ? "Unconfirmed" : "Confirmed";
-    const foot = document.createElement("p");
-    foot.className = "hero-foot";
-    const bits = [];
-    if (data.pending) bits.push("mempool");
-    else if (data.confirmations != null) bits.push(data.confirmations + (data.confirmations === 1 ? " confirmation" : " confirmations"));
-    if (data.size != null) bits.push(data.size + " bytes");
-    if (data.coinbase) bits.push("coinbase");
-    foot.textContent = bits.join(" · ");
-    card.append(eye, status, hashLine(data.txid, "Copy transaction ID"), foot);
+    card.append(hashLine(data.txid, "Copy transaction ID"));
     const fields = document.createElement("div");
     fields.className = "tx-fields";
-    fields.append(fieldRow("Status", data.pending ? "Unconfirmed · mempool" : "Confirmed"));
-    if (data.size != null) fields.append(fieldRow("Size", data.size + " bytes"));
-    fields.append(fieldRow("Fee", data.fee || data.fee_feathers != null ? amountLabel(data.fee_feathers, data.fee, false) : "none"));
-    if (data.fee_rate) fields.append(fieldRow("Fee rate", data.fee_rate));
-    if (!data.pending && data.height != null) {
-      fields.append(fieldRow("Block", blockButton("height " + data.height, data.height)));
+    if (data.pending) {
+      fields.append(fieldRow("Status", "Pending in Mempool"));
+    } else {
+      const status = document.createElement("span");
+      status.append(document.createTextNode("Confirmed in "));
+      if (data.height != null) status.append(hashLink("block", String(data.height), "Block #" + data.height));
+      else status.append(document.createTextNode("a block"));
+      fields.append(fieldRow("Status", status));
     }
+    if (data.time_ms) fields.append(fieldRow("Timestamp", new Date(data.time_ms).toISOString().replace("T", " ").slice(0, 19) + " UTC"));
+    if (!data.pending && data.confirmations != null) {
+      fields.append(fieldRow("Confirmations", group(data.confirmations)));
+    }
+    const feeValue = data.fee || data.fee_feathers != null ? amountNode(data.fee_feathers, data.fee) : "none";
+    fields.append(fieldRow("Fee", feeValue));
+    if (data.fee_rate) fields.append(fieldRow("Fee rate", data.fee_rate));
+    if (data.size != null) fields.append(fieldRow("Size", group(data.size) + " bytes"));
+    if (data.coinbase) fields.append(fieldRow("Type", "Coinbase"));
     if (!data.pending && data.block_hash) {
       const wrap = document.createElement("div");
       wrap.className = "addr-row";
-      wrap.append(blockButton(shortHash(data.block_hash), data.block_hash), copyButton(data.block_hash, "Copy block hash"));
+      wrap.append(hashLink("block", data.block_hash, data.block_hash), copyButton(data.block_hash, "Copy block hash"));
       fields.append(fieldRow("Block hash", wrap));
     }
-    if (data.time_ms) fields.append(fieldRow("Time", new Date(data.time_ms).toISOString().replace("T", " ").slice(0, 19) + " UTC"));
     if (data.version != null) fields.append(fieldRow("Version", String(data.version)));
     if (data.lock_time != null) fields.append(fieldRow("Lock time", String(data.lock_time)));
     if (data.extra) fields.append(fieldRow("Extra", String(data.extra)));
@@ -1386,66 +1495,95 @@ function paintTxDetail(fromClick) {
     out.append(card);
     out.append(paintIo("Inputs", data.inputs || [], true));
     out.append(paintIo("Outputs", data.outputs || [], false));
+    document.title = "Transaction · Canary explorer";
   };
-  if (fromClick) {
+  if (fromNav) {
     draw();
-    revealLookup();
+    window.scrollTo(0, 0);
   } else {
     keepPlace(draw);
   }
 }
 
-function paintBlock(fromClick) {
-  const out = document.querySelector("#ex-addr");
+function paintBlock(fromNav) {
+  const out = detailRoot();
   if (!blockState) {
     out.replaceChildren();
     return;
   }
   const data = blockState;
   const signature = viewSignature(data);
-  if (signature === blockState.sig && out.querySelector(".block-hero")) {
-    if (fromClick) revealLookup();
-    return;
-  }
+  if (signature === blockState.sig && out.querySelector(".block-hero")) return;
   blockState.sig = signature;
   const draw = () => {
     out.replaceChildren();
+    out.append(backLink());
+    const head = document.createElement("div");
+    head.className = "detail-head";
+    const titles = document.createElement("div");
+    const kicker = document.createElement("p");
+    kicker.className = "detail-kicker";
+    kicker.textContent = "Block";
+    const title = document.createElement("h1");
+    title.textContent = "Block #" + group(data.height);
+    titles.append(kicker, title);
+    const nav = document.createElement("div");
+    nav.className = "detail-nav";
+    if (data.height > 0) {
+      const prev = document.createElement("a");
+      prev.className = "detail-jump";
+      prev.href = routeHash("block", String(data.height - 1));
+      prev.textContent = "← Block #" + group(data.height - 1);
+      nav.append(prev);
+    } else {
+      const prev = document.createElement("span");
+      prev.textContent = "Genesis";
+      nav.append(prev);
+    }
+    if (data.next) {
+      const next = document.createElement("a");
+      next.className = "detail-jump";
+      next.href = routeHash("block", String(data.height + 1));
+      next.textContent = "Block #" + group(data.height + 1) + " →";
+      nav.append(next);
+    }
+    head.append(titles, nav);
+    out.append(head);
+
     const card = document.createElement("section");
     card.className = "hero block-hero";
-    const eye = document.createElement("p");
-    eye.className = "eyebrow";
-    eye.textContent = "Block";
-    const height = document.createElement("p");
-    height.className = "balance balance-sm";
-    height.textContent = "Height " + data.height;
-    const foot = document.createElement("p");
-    foot.className = "hero-foot";
-    const bits = [];
-    if (data.confirmations != null) bits.push(data.confirmations + (data.confirmations === 1 ? " confirmation" : " confirmations"));
-    if (data.tx_count != null) bits.push(data.tx_count + (data.tx_count === 1 ? " transaction" : " transactions"));
-    if (data.size != null) bits.push(data.size + " bytes");
-    foot.textContent = bits.join(" · ");
-    card.append(eye, height, hashLine(data.hash, "Copy block hash"), foot);
+    card.append(hashLine(data.hash, "Copy block hash"));
     const fields = document.createElement("div");
     fields.className = "tx-fields";
-    if (data.time_ms) fields.append(fieldRow("Time", new Date(data.time_ms).toISOString().replace("T", " ").slice(0, 19) + " UTC"));
+    if (data.time_ms) fields.append(fieldRow("Timestamp", new Date(data.time_ms).toISOString().replace("T", " ").slice(0, 19) + " UTC"));
+    if (data.confirmations != null) fields.append(fieldRow("Confirmations", group(data.confirmations)));
+    if (data.tx_count != null) fields.append(fieldRow("Transactions", group(data.tx_count)));
+    if (data.size != null) fields.append(fieldRow("Size", group(data.size) + " bytes"));
     if (data.one_in) fields.append(fieldRow("Difficulty", "1 in " + group(data.one_in)));
     if (data.nonce != null) fields.append(fieldRow("Nonce", String(data.nonce)));
     if (data.dimension != null) fields.append(fieldRow("Dimension", String(data.dimension)));
     if (data.prev) {
       const wrap = document.createElement("div");
       wrap.className = "addr-row";
-      wrap.append(blockButton(shortHash(data.prev), data.prev), copyButton(data.prev, "Copy previous hash"));
+      wrap.append(hashLink("block", data.prev, data.prev), copyButton(data.prev, "Copy previous hash"));
       fields.append(fieldRow("Previous", wrap));
     }
     if (data.next) {
       const wrap = document.createElement("div");
       wrap.className = "addr-row";
-      wrap.append(blockButton(shortHash(data.next), data.next), copyButton(data.next, "Copy next hash"));
+      wrap.append(hashLink("block", data.next, data.next), copyButton(data.next, "Copy next hash"));
       fields.append(fieldRow("Next", wrap));
     }
     card.append(fields);
     out.append(card);
+
+    const listHead = document.createElement("div");
+    listHead.className = "section-head";
+    const listTitle = document.createElement("h2");
+    listTitle.textContent = "Transactions";
+    listHead.append(listTitle);
+    out.append(listHead);
+
     const list = document.createElement("div");
     list.className = "moves";
     (data.txs || []).forEach((txid, index) => {
@@ -1454,72 +1592,58 @@ function paintBlock(fromClick) {
       row.dataset.txid = txid;
       row.tabIndex = 0;
       row.setAttribute("role", "button");
+      row.setAttribute("aria-label", "Transaction " + shortHash(txid));
       const id = document.createElement("b");
       id.className = "kind";
       id.textContent = index === 0 ? "coinbase" : "tx " + index;
-      const hash = document.createElement("strong");
-      hash.className = "tx-row-id";
-      hash.append(txButton(txid), copyButton(txid, "Copy transaction ID"));
+      const hash = document.createElement("div");
+      hash.className = "block-tx-id";
+      const link = hashLink("tx", txid, txid);
+      link.classList.add("hash-full");
+      hash.append(link, copyButton(txid, "Copy transaction ID"));
       row.append(id, hash);
       list.append(row);
     });
     out.append(list);
+    document.title = "Block #" + data.height + " · Canary explorer";
   };
-  if (fromClick) {
+  if (fromNav) {
     draw();
-    revealLookup();
+    window.scrollTo(0, 0);
   } else {
     keepPlace(draw);
   }
 }
 
-async function loadTx(q, serial, fromClick) {
-  const out = document.querySelector("#ex-addr");
-  const showPending = !out.querySelector(".tx-hero");
-  let pending = null;
-  if (showPending) {
-    out.replaceChildren();
-    pending = document.createElement("p");
-    pending.className = "hero-foot";
-    pending.textContent = "Looking up…";
-    out.append(pending);
-  }
+async function loadTx(q, serial, fromNav) {
+  const out = detailRoot();
+  if (!out.querySelector(".tx-hero")) detailMessage("Looking up transaction…", false);
   try {
     const response = await fetch("/api/tx?q=" + encodeURIComponent(q), { cache: "no-store" });
     const data = await response.json();
     if (serial !== lookupSerial) return;
     if (!response.ok) throw new Error(data.error || "Lookup failed.");
     txState = data;
-    paintTxDetail(fromClick);
+    paintTxDetail(fromNav);
   } catch (err) {
     if (serial !== lookupSerial) return;
-    if (pending) pending.textContent = err instanceof Error ? err.message : "Lookup failed.";
-    else showLookupError(err instanceof Error ? err.message : "Lookup failed.");
+    detailMessage(err instanceof Error ? err.message : "Lookup failed.", true);
   }
 }
 
-async function loadBlock(q, serial, fromClick) {
-  const out = document.querySelector("#ex-addr");
-  const showPending = !out.querySelector(".block-hero");
-  let pending = null;
-  if (showPending) {
-    out.replaceChildren();
-    pending = document.createElement("p");
-    pending.className = "hero-foot";
-    pending.textContent = "Looking up…";
-    out.append(pending);
-  }
+async function loadBlock(q, serial, fromNav) {
+  const out = detailRoot();
+  if (!out.querySelector(".block-hero")) detailMessage("Looking up block…", false);
   try {
     const response = await fetch("/api/block?q=" + encodeURIComponent(q), { cache: "no-store" });
     const data = await response.json();
     if (serial !== lookupSerial) return;
     if (!response.ok) throw new Error(data.error || "Lookup failed.");
     blockState = data;
-    paintBlock(fromClick);
+    paintBlock(fromNav);
   } catch (err) {
     if (serial !== lookupSerial) return;
-    if (pending) pending.textContent = err instanceof Error ? err.message : "Lookup failed.";
-    else showLookupError(err instanceof Error ? err.message : "Lookup failed.");
+    detailMessage(err instanceof Error ? err.message : "Lookup failed.", true);
   }
 }
 
@@ -1570,11 +1694,31 @@ async function refreshMempool() {
     const data = await response.json();
     if (paging === "pool") return;
     if (!response.ok) throw new Error(data.error || "Mempool is not available from this node.");
+    mempoolMisses = 0;
+    poolState.ready = true;
     rememberPool(data);
     paintMempool();
   } catch (err) {
+    mempoolMisses += 1;
+    if (poolState.ready && mempoolMisses < OFFLINE_AFTER_MISSES) return;
     if (poolRows().length) return;
     paintMempool(err instanceof Error ? err.message : "Mempool is not available from this node.");
+  }
+}
+
+function showExplorerOffline(err) {
+  explorerMisses += 1;
+  if (snapshot && explorerMisses < OFFLINE_AFTER_MISSES) return;
+  if (live.hidden) {
+    note.hidden = false;
+    note.textContent = err instanceof Error ? err.message : "The explorer is not connected to a node.";
+  }
+  setText("#hdr-height", live.hidden ? "Offline" : document.querySelector("#hdr-height").textContent);
+  setText("#hdr-status", live.hidden ? "no node" : document.querySelector("#hdr-status").textContent);
+  const dot = document.querySelector("#hdr-dot");
+  if (dot && live.hidden) {
+    dot.classList.add("is-error");
+    dot.classList.remove("is-live");
   }
 }
 
@@ -1585,6 +1729,7 @@ async function load() {
     const response = await fetch("/api/explorer", { cache: "no-store" });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "The explorer is not connected to a node.");
+    explorerMisses = 0;
     const next = chainSignature(data);
     if (next !== snapshot) {
       show(data);
@@ -1592,27 +1737,11 @@ async function load() {
     } else {
       applyHashrate(data);
     }
-    const openedHash = !hashReady;
-    if (!hashReady) {
-      hashReady = true;
-      syncFromHash();
-      scrollToSection();
-      markNav();
-    }
-    await refreshLookup();
-    if (openedHash && hashRoute()) revealLookup();
-    await refreshMempool();
+    if (!document.body.classList.contains("detail-view")) await refreshMempool();
+    else await refreshLookup();
   } catch (err) {
-    if (live.hidden) {
-      note.textContent = err instanceof Error ? err.message : "The explorer is not connected to a node.";
-    }
-    setText("#hdr-height", live.hidden ? "Offline" : document.querySelector("#hdr-height").textContent);
-    setText("#hdr-status", live.hidden ? "no node" : document.querySelector("#hdr-status").textContent);
-    const dot = document.querySelector("#hdr-dot");
-    if (dot && live.hidden) {
-      dot.classList.add("is-error");
-      dot.classList.remove("is-live");
-    }
+    showExplorerOffline(err);
+    if (!document.body.classList.contains("detail-view")) await refreshMempool();
   } finally {
     loading = false;
   }
@@ -1633,25 +1762,12 @@ document.addEventListener("visibilitychange", () => {
 });
 
 window.addEventListener("popstate", () => {
-  syncFromHash();
-  markNav();
-  refreshLookup().then(() => {
-    if (hashRoute()) revealLookup();
-  });
+  applyRoute(true);
 });
 
 window.addEventListener("hashchange", () => {
-  markNav();
-});
-
-window.addEventListener("hashchange", () => {
-  if (!hashReady) return;
-  if (!hashRoute() && !activeQuery) return;
-  if (!hashRoute()) return;
-  syncFromHash();
-  refreshLookup().then(() => {
-    if (hashRoute()) revealLookup();
-  });
+  if (!routeReady) return;
+  applyRoute(true);
 });
 
 function copyButton(value, label) {
@@ -1762,9 +1878,6 @@ document.querySelector("#btn-menu").addEventListener("click", () => {
   if (openSheet === "menu") closeSheets();
   else openSheetNamed("menu");
 });
-document.querySelector("#btn-search-page").addEventListener("click", () => {
-  openSheetNamed("search");
-});
 document.querySelector("#sheet-backdrop").addEventListener("click", closeSheets);
 document.querySelectorAll("[data-close-sheet]").forEach((button) => {
   button.addEventListener("click", closeSheets);
@@ -1791,7 +1904,8 @@ function onViewport() {
 desktopQuery.addEventListener("change", onViewport);
 onViewport();
 markNav();
-if (sectionHash()) scrollToSection();
+routeReady = true;
+applyRoute(true);
 
 fetch("version.json", { cache: "no-store" })
   .then((response) => (response.ok ? response.json() : null))
