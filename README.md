@@ -6,7 +6,7 @@ Canary is a post-quantum proof-of-work cryptocurrency. The ticker is **CANARY**.
 
 Signatures start on Falcon-512. If that scheme ever weakens, the network can move up a key ladder: ML-DSA-65, Falcon-1024, then SLH-DSA-SHAKE-128s. Blocks are found with lattice proof of work. There is no premine.
 
-This software is experimental. Read [docs/SECURITY.md](docs/SECURITY.md) and [docs/WHITEPAPER-NOTES.md](docs/WHITEPAPER-NOTES.md) before relying on it.
+This software is experimental. Read [docs/SECURITY.md](docs/SECURITY.md) and [docs/WHITEPAPER.md](docs/WHITEPAPER.md) before relying on it.
 
 ## Desktop app
 
@@ -201,5 +201,5 @@ cargo test -p canary-node --lib three_node
 ## Further reading
 
 - [docs/SECURITY.md](docs/SECURITY.md) — self-review and open risks
-- [docs/WHITEPAPER-NOTES.md](docs/WHITEPAPER-NOTES.md) — consensus notes
+- [docs/WHITEPAPER.md](docs/WHITEPAPER.md) — protocol specification
 - [docs/SIGNING.md](docs/SIGNING.md) — optional installer signing
