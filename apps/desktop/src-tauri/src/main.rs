@@ -103,36 +103,46 @@ fn boot_node(app: tauri::AppHandle) {
     });
 }
 
-fn live_status(state: &AppNode) -> NodeStatus {
-    let stored = state
+fn cached_status(state: &AppNode) -> NodeStatus {
+    state
         .status
         .lock()
         .map(|status| status.clone())
-        .unwrap_or_else(|_| NodeStatus::error("The node status lock failed."));
-    if stored.phase == "error" || !stored.ready {
-        return stored;
-    }
-    let Ok(slot) = state.node.lock() else {
-        return NodeStatus::error("The node lock failed.");
-    };
-    let Some(node) = slot.as_ref() else {
-        return stored;
-    };
-    NodeStatus::live(
-        node.height(),
-        node.peer_count() as u64,
-        node.best_peer_height(),
-    )
+        .unwrap_or_else(|_| NodeStatus::error("The node status lock failed."))
 }
 
-#[tauri::command]
+/// Refresh the cached window status off the UI thread. `node.height()` takes
+/// the chain lock, and a sync Tauri command would otherwise stall the macOS
+/// webview whenever mining or a wallet poll already holds that lock.
+fn spawn_status_pump(app: tauri::AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let live = {
+            let state = app.state::<AppNode>();
+            let Ok(slot) = state.node.lock() else {
+                continue;
+            };
+            let Some(node) = slot.as_ref() else {
+                continue;
+            };
+            NodeStatus::live(
+                node.height(),
+                node.peer_count() as u64,
+                node.best_peer_height(),
+            )
+        };
+        set_status(&app, live);
+    });
+}
+
+#[tauri::command(async)]
 fn node_status(state: State<AppNode>) -> NodeStatus {
-    live_status(&state)
+    cached_status(&state)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn ensure_node(state: State<AppNode>) -> Result<String, String> {
-    let status = live_status(&state);
+    let status = cached_status(&state);
     if let Some(err) = status.error {
         return Err(err);
     }
@@ -174,9 +184,9 @@ fn parse_rpc_cookie(bytes: &[u8]) -> Result<String, String> {
 /// macOS: ~/Library/Application Support/dev.canary.wallet/rpc.cookie
 /// Windows: %APPDATA%\dev.canary.wallet\rpc.cookie
 /// The path comes from the bundle identifier, not a hard-coded drive.
-#[tauri::command]
+#[tauri::command(async)]
 fn read_rpc_cookie(state: State<AppNode>, app: tauri::AppHandle) -> Result<String, String> {
-    let status = live_status(&state);
+    let status = cached_status(&state);
     if let Some(err) = status.error {
         return Err(err);
     }
@@ -195,13 +205,13 @@ fn read_rpc_cookie(state: State<AppNode>, app: tauri::AppHandle) -> Result<Strin
     parse_rpc_cookie(&bytes)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn copy_diagnostics(state: State<AppNode>, app: tauri::AppHandle) -> Result<String, String> {
     let dir = app
         .path()
         .app_data_dir()
         .map_err(|_| "The app data directory is not available.".to_string())?;
-    let status = live_status(&state);
+    let status = cached_status(&state);
     let body = format!(
         "Canary {APP_VERSION}\nphase {}\nheight {}\npeers {}\nmessage {}\n\n{}",
         status.phase,
@@ -259,7 +269,7 @@ struct UpdateInfo {
     download_url: String,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn check_update() -> UpdateInfo {
     let url = std::env::var("CANARY_UPDATE_URL").unwrap_or_else(|_| DEFAULT_UPDATE_URL.to_string());
     match fetch_version(&url) {
@@ -329,6 +339,7 @@ fn main() {
                 log::init(&dir);
             }
             boot_node(app.handle().clone());
+            spawn_status_pump(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -380,5 +391,17 @@ mod tests {
         assert!(!version_newer("0.2.0", "0.2.0"));
         assert!(!version_newer("0.1.9", "0.2.0"));
         assert_eq!(parse_version("v1.2.3"), (1, 2, 3));
+    }
+
+    #[test]
+    fn cached_status_returns_the_last_snapshot() {
+        let state = super::AppNode {
+            node: std::sync::Mutex::new(None),
+            status: std::sync::Mutex::new(crate::status::NodeStatus::live(12, 2, 12)),
+        };
+        let status = super::cached_status(&state);
+        assert_eq!(status.phase, "ready");
+        assert_eq!(status.height, 12);
+        assert!(status.ready);
     }
 }

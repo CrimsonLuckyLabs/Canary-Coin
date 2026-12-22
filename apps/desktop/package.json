@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --experimental-strip-types --test src/poll.test.ts"
   },
   "dependencies": {
     "@fontsource/fraunces": "^5.2.5",
