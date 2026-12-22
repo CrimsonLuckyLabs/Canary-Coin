@@ -32,7 +32,9 @@ pub const DEFAULT_MAX_PEERS: usize = 16;
 /// Default inbound connections allowed from one remote IP.
 pub const DEFAULT_MAX_PEERS_PER_IP: usize = 8;
 const MAX_PEERS_CAP: usize = 1024;
-const MAX_PER_IP_CAP: usize = 64;
+/// Same ceiling as `MAX_PEERS_CAP`. A Railway TCP proxy hides client source
+/// IPs, so a public seed has to allow one address to fill every peer slot.
+const MAX_PER_IP_CAP: usize = 1024;
 const MAX_PER_SEC: u32 = 40;
 const BAN_AT: i32 = -100;
 /// Status poll while the node is synced and idle.
@@ -2011,12 +2013,12 @@ mod tests {
         assert_eq!(defaults.max_peers, 16);
         assert_eq!(defaults.max_per_ip, 8);
         assert_eq!(super::PeerLimits::new(0, 0), defaults);
-        let seed = super::PeerLimits::new(128, 8);
-        assert_eq!(seed.max_peers, 128);
-        assert_eq!(seed.max_per_ip, 8);
-        let clamped = super::PeerLimits::new(10_000, 1_000);
+        let seed = super::PeerLimits::new(256, 256);
+        assert_eq!(seed.max_peers, 256);
+        assert_eq!(seed.max_per_ip, 256);
+        let clamped = super::PeerLimits::new(10_000, 10_000);
         assert_eq!(clamped.max_peers, 1024);
-        assert_eq!(clamped.max_per_ip, 64);
+        assert_eq!(clamped.max_per_ip, 1024);
     }
 
     #[test]
