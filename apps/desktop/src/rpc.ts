@@ -1,6 +1,7 @@
 export const RPC = "http://127.0.0.1:18621";
 
 const SECRET_KEY = "canary.rpc";
+const RPC_TIMEOUT_MS = 15_000;
 
 export function hasRpcSecret(): boolean {
   return sessionStorage.getItem(SECRET_KEY) !== null;
@@ -21,14 +22,26 @@ export async function rpc<T>(method: string, params: unknown[] = []): Promise<T>
   if (secret) {
     headers.authorization = `Basic ${btoa(secret)}`;
   }
-  const response = await fetch(RPC, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-  });
-  const body = (await response.json()) as { result?: T; error?: { message: string } };
-  if (body.error) {
-    throw new Error(body.error.message);
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), RPC_TIMEOUT_MS);
+  try {
+    const response = await fetch(RPC, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      signal: controller.signal,
+    });
+    const body = (await response.json()) as { result?: T; error?: { message: string } };
+    if (body.error) {
+      throw new Error(body.error.message);
+    }
+    return body.result as T;
+  } catch (err) {
+    if (controller.signal.aborted) {
+      throw new Error("The local node timed out.");
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
   }
-  return body.result as T;
 }

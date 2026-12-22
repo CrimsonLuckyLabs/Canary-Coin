@@ -1,5 +1,10 @@
 import { useEffect, useId, useRef, useState } from "react";
 import QRCode from "qrcode";
+import {
+  classifyPollError,
+  nextFailureCount,
+  shouldShowOffline,
+} from "./poll";
 import { clearRpcSecret, hasRpcSecret, rpc, setRpcSecret } from "./rpc";
 
 type Info = { network: string; blocks: number; canary: string; relay_fee: string; genesis: string };
@@ -141,9 +146,14 @@ function shellInvoke(): ShellInvoke | null {
 async function readNodeStatus(): Promise<NodeStatus | null> {
   const invoke = shellInvoke();
   if (!invoke) return null;
-  const value = await invoke("node_status");
-  if (!value || typeof value !== "object") return null;
-  return value as NodeStatus;
+  try {
+    const value = await invoke("node_status");
+    if (!value || typeof value !== "object") return null;
+    return value as NodeStatus;
+  } catch {
+    // Keep the last status. A single IPC miss is not a dead node.
+    return null;
+  }
 }
 
 /** Ask the desktop shell for the local node cookie. The value is never shown. */
@@ -244,6 +254,8 @@ export default function App() {
   const [labelDraft, setLabelDraft] = useState("");
   const addressRef = useRef("");
   const refreshing = useRef(false);
+  const pollFailures = useRef(0);
+  const pauseSynced = useRef(false);
 
   function go(next: Screen) {
     screenRef.current = next;
@@ -383,8 +395,14 @@ export default function App() {
           const secret = await readShellCookie();
           if (stop) return;
           setRpcSecret("__cookie__", secret);
+          pauseSynced.current = false;
         }
-        void rpc("setpausewithoutpeers", [localStorage.getItem(PAUSE_KEY) === "1"]).catch(() => undefined);
+        if (!pauseSynced.current) {
+          pauseSynced.current = true;
+          void rpc("setpausewithoutpeers", [localStorage.getItem(PAUSE_KEY) === "1"]).catch(() => {
+            pauseSynced.current = false;
+          });
+        }
         await refresh();
         if (shell) {
           const status = await readNodeStatus();
@@ -409,9 +427,13 @@ export default function App() {
             });
           }
         }
+        pollFailures.current = nextFailureCount(pollFailures.current, true);
       } catch (err) {
         const message = messageOf(err, "");
-        if (message === "unauthorized") {
+        const kind = classifyPollError(err);
+        if (kind === "unauthorized" || message === "unauthorized") {
+          pollFailures.current = 0;
+          pauseSynced.current = false;
           clearRpcSecret();
           if (!stop) {
             screenRef.current = "rpc";
@@ -419,18 +441,29 @@ export default function App() {
             setNotice("");
             setError("The node refused that sign-in. Try the cookie again, or use a password only if this node was started with one.");
           }
-        } else if (
-          !stop &&
-          screenRef.current !== "seed" &&
-          screenRef.current !== "verify" &&
-          screenRef.current !== "rpc" &&
-          screenRef.current !== "boot"
-        ) {
-          go("offline");
-        } else if (!stop && screenRef.current === "boot" && !shellInvoke()) {
-          go("offline");
-        } else if (!stop && screenRef.current === "boot") {
-          setError(message || "Could not sign in to the local node.");
+        } else if (kind === "rpc") {
+          // The node answered. Keep the last wallet screen and show the method error.
+          pollFailures.current = nextFailureCount(pollFailures.current, true);
+          if (!stop && screenRef.current !== "seed" && screenRef.current !== "verify") {
+            setError(message || "The node returned an error.");
+          }
+        } else if (!stop) {
+          pollFailures.current = nextFailureCount(pollFailures.current, false);
+          if (!shouldShowOffline(pollFailures.current)) {
+            return;
+          }
+          if (
+            screenRef.current !== "seed" &&
+            screenRef.current !== "verify" &&
+            screenRef.current !== "rpc" &&
+            screenRef.current !== "boot"
+          ) {
+            go("offline");
+          } else if (screenRef.current === "boot" && !shellInvoke()) {
+            go("offline");
+          } else if (screenRef.current === "boot") {
+            setError(message || "Could not sign in to the local node.");
+          }
         }
       } finally {
         refreshing.current = false;
