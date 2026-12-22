@@ -48,13 +48,62 @@ jobs:
           export_if_set APPLE_ID "$RAW_APPLE_ID"
           export_if_set APPLE_PASSWORD "$RAW_APPLE_PASSWORD"
           export_if_set APPLE_TEAM_ID "$RAW_APPLE_TEAM_ID"
-      - uses: tauri-apps/tauri-action@v0
+      # macos-15 can fail DMG creation with `hdiutil: create failed - Resource busy`
+      # when Spotlight, mds, or diskimages-helper still holds the temporary image.
+      # These hosted runners are ephemeral, so turning indexing off for the job is safe.
+      - name: Prepare the runner for DMG bundling
+        run: sudo mdutil -a -i off >/dev/null 2>&1 || true
+      - name: Bundle the macOS DMG
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          projectPath: apps/desktop
-          args: --bundles dmg
-          includeUpdaterJson: false
+          CI: "true"
+          # Match tauri-action's macOS default so the hosted GUI runner still styles the DMG.
+          TAURI_BUNDLER_DMG_IGNORE_CI: "true"
+        run: |
+          set -euo pipefail
+
+          # Same CLI install path tauri-action uses when @tauri-apps/cli is not a dependency.
+          if ! command -v tauri >/dev/null 2>&1; then
+            npm install -g "@tauri-apps/cli@v2"
+          fi
+
+          cleanup_leftover_dmg_mounts() {
+            shopt -s nullglob
+            local vol
+            # bundle_dmg.sh mounts Canary, and create-dmg sometimes leaves /Volumes/dmg.*.
+            for vol in /Volumes/Canary /Volumes/Canary\ * /Volumes/dmg.*; do
+              if [ -e "$vol" ]; then
+                echo "Detaching leftover volume: $vol"
+                hdiutil detach "$vol" -force >/dev/null 2>&1 || true
+              fi
+            done
+            rm -f "$GITHUB_WORKSPACE"/target/release/bundle/macos/rw.*.dmg
+            # diskimages-helper can keep the previous image busy after hdiutil returns.
+            for _ in $(seq 1 20); do
+              pgrep -x diskimages-help >/dev/null 2>&1 || break
+              sleep 1
+            done
+          }
+
+          attempts=4
+          for attempt in $(seq 1 "$attempts"); do
+            cleanup_leftover_dmg_mounts
+            echo "Bundling the macOS DMG (attempt ${attempt}/${attempts})"
+            # APPLE_* signing vars, when present, are already in the job environment.
+            if (cd apps/desktop && tauri build --bundles dmg); then
+              if compgen -G "$GITHUB_WORKSPACE/target/release/bundle/dmg/*.dmg" >/dev/null; then
+                exit 0
+              fi
+              echo "tauri build succeeded but no DMG was produced"
+            fi
+            if [ "$attempt" -eq "$attempts" ]; then
+              echo "macOS DMG bundling failed after ${attempts} attempts"
+              exit 1
+            fi
+            backoff=$((attempt * 10))
+            echo "Retrying in ${backoff}s after cleaning leftover DMG mounts"
+            sleep "$backoff"
+          done
       - name: Build the CLI
         run: cargo build --release -p canary-cli
       - name: Sign the CLI when a Developer ID is present
@@ -111,13 +160,55 @@ jobs:
           export_if_set APPLE_ID "$RAW_APPLE_ID"
           export_if_set APPLE_PASSWORD "$RAW_APPLE_PASSWORD"
           export_if_set APPLE_TEAM_ID "$RAW_APPLE_TEAM_ID"
-      - uses: tauri-apps/tauri-action@v0
+      # Same macos-15 hdiutil Resource busy flake as the Apple silicon job.
+      - name: Prepare the runner for DMG bundling
+        run: sudo mdutil -a -i off >/dev/null 2>&1 || true
+      - name: Bundle the macOS DMG
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          projectPath: apps/desktop
-          args: --bundles dmg
-          includeUpdaterJson: false
+          CI: "true"
+          TAURI_BUNDLER_DMG_IGNORE_CI: "true"
+        run: |
+          set -euo pipefail
+
+          if ! command -v tauri >/dev/null 2>&1; then
+            npm install -g "@tauri-apps/cli@v2"
+          fi
+
+          cleanup_leftover_dmg_mounts() {
+            shopt -s nullglob
+            local vol
+            for vol in /Volumes/Canary /Volumes/Canary\ * /Volumes/dmg.*; do
+              if [ -e "$vol" ]; then
+                echo "Detaching leftover volume: $vol"
+                hdiutil detach "$vol" -force >/dev/null 2>&1 || true
+              fi
+            done
+            rm -f "$GITHUB_WORKSPACE"/target/release/bundle/macos/rw.*.dmg
+            for _ in $(seq 1 20); do
+              pgrep -x diskimages-help >/dev/null 2>&1 || break
+              sleep 1
+            done
+          }
+
+          attempts=4
+          for attempt in $(seq 1 "$attempts"); do
+            cleanup_leftover_dmg_mounts
+            echo "Bundling the macOS DMG (attempt ${attempt}/${attempts})"
+            if (cd apps/desktop && tauri build --bundles dmg); then
+              if compgen -G "$GITHUB_WORKSPACE/target/release/bundle/dmg/*.dmg" >/dev/null; then
+                exit 0
+              fi
+              echo "tauri build succeeded but no DMG was produced"
+            fi
+            if [ "$attempt" -eq "$attempts" ]; then
+              echo "macOS DMG bundling failed after ${attempts} attempts"
+              exit 1
+            fi
+            backoff=$((attempt * 10))
+            echo "Retrying in ${backoff}s after cleaning leftover DMG mounts"
+            sleep "$backoff"
+          done
       - name: Build the CLI
         run: cargo build --release -p canary-cli
       - name: Sign the CLI when a Developer ID is present
