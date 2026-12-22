@@ -16,8 +16,8 @@
   <meta name="twitter:title" content="Canary · $CANARY explorer">
   <meta name="twitter:description" content="Canary ($CANARY) is a post-quantum proof-of-work cryptocurrency. Live mainnet explorer: height, supply, lattice difficulty, quantum ladder, blocks, mempool, and community pool mining.">
   <meta name="twitter:image" content="og.png">
-  <link rel="stylesheet" href="styles.css?v=7">
-  <script src="explorer.js?v=7" defer></script>
+  <link rel="stylesheet" href="styles.css?v=8">
+  <script src="explorer.js?v=8" defer></script>
 </head>
 <body>
   <header class="site-header" id="site-header">
@@ -81,7 +81,6 @@
       <a href="#ladder">Quantum ladder</a>
       <a href="#blocks">Recent blocks</a>
       <a href="#mempool">Mempool</a>
-      <a href="#address">Lookup</a>
       <a href="#pool">Community pool</a>
       <a href="#about">What Canary is</a>
       <a href="#specs">Protocol specs</a>
@@ -90,6 +89,7 @@
   </div>
 
   <main>
+    <div id="overview">
     <p class="lede" id="explorer">A post-quantum cryptocurrency. Blocks are found with lattice proof of work. There is no premine. Live mainnet telemetry is below.</p>
 
     <p id="ex-note">Loading mainnet…</p>
@@ -171,7 +171,7 @@
 
       <div class="section-head" id="blocks">
         <h2>Recent blocks</h2>
-        <p class="hint hint-mobile">Swipe sideways on a phone. Newest first. Tap a block to inspect it.</p>
+        <p class="hint hint-mobile">Swipe sideways on a phone. Newest first. Tap a block to open it.</p>
       </div>
       <div class="rail" id="ex-blocks"></div>
 
@@ -185,7 +185,7 @@
         <section id="mempool">
           <div class="section-head">
             <h2>Mempool</h2>
-            <p class="hint">Tap a transaction to inspect it.</p>
+            <p class="hint">Tap a transaction to open it.</p>
           </div>
           <div id="ex-mempool"><p class="pool-note">Loading…</p></div>
         </section>
@@ -196,17 +196,6 @@
           <div class="pills" id="ex-rich"></div>
         </section>
       </div>
-
-      <section class="lookup-panel" id="address">
-        <div class="section-head">
-          <h2>Lookup</h2>
-          <p class="hint">Look up an address, transaction ID, or block. Results stay on this page.</p>
-        </div>
-        <div id="page-search-slot">
-          <button type="button" class="more" id="btn-search-page">Look up an address, txid, or block</button>
-        </div>
-        <div id="ex-addr"></div>
-      </section>
     </div>
 
     <section class="pool-guide" id="pool">
@@ -240,12 +229,30 @@
       </article>
 
       <dl class="specs pool-specs">
-        <div><dt>Pool fee</dt><dd>1% on both PPLNS and Solo.</dd></div>
-        <div><dt>Minimum payout</dt><dd>1 CANARY, paid automatically to your mining address after 110 confirmations.</dd></div>
-        <div><dt>VarDiff</dt><dd>Starts at 32 (minimum 4).</dd></div>
-        <div><dt>Worker name</dt><dd>The name after the dot, such as <span class="mono-inline">.rig1</span>, is optional. Up to 32 characters: letters, digits, <span class="mono-inline">-</span>, and <span class="mono-inline">_</span>.</dd></div>
-        <div><dt>CLI flags</dt><dd><span class="mono-inline">--threads N</span> (default: all cores) and <span class="mono-inline">--eco</span> (lower CPU priority).</dd></div>
-        <div><dt>Software</dt><dd>Miningcore pools <span class="mono-inline">canary-pplns</span> and <span class="mono-inline">canary-solo</span> on Canary mainnet.</dd></div>
+        <div>
+          <dt>Pool fee</dt>
+          <dd><strong class="pool-stat">1%</strong> on both PPLNS and Solo.</dd>
+        </div>
+        <div>
+          <dt>Minimum payout</dt>
+          <dd><strong class="pool-stat">1 CANARY</strong>, paid automatically to your mining address after 110 confirmations.</dd>
+        </div>
+        <div>
+          <dt>VarDiff</dt>
+          <dd>Starts at <strong class="pool-stat">32</strong> (minimum 4).</dd>
+        </div>
+        <div>
+          <dt>Worker name</dt>
+          <dd>The name after the dot, such as <span class="mono-inline">.rig1</span>, is optional. Up to 32 characters: letters, digits, <span class="mono-inline">-</span>, and <span class="mono-inline">_</span>.</dd>
+        </div>
+        <div>
+          <dt>CLI flags</dt>
+          <dd><span class="mono-inline">--threads N</span> (default: all cores) and <span class="mono-inline">--eco</span> (lower CPU priority).</dd>
+        </div>
+        <div>
+          <dt>Software</dt>
+          <dd>Miningcore pools <span class="mono-inline">canary-pplns</span> and <span class="mono-inline">canary-solo</span> on Canary mainnet.</dd>
+        </div>
       </dl>
 
       <p class="get-links pool-links">
@@ -327,6 +334,9 @@ canary node --mine --threads 3 --eco --payout &lt;address&gt; --datadir .canary<
       <h2>Downloads</h2>
       <p>Mac and Windows installers are unsigned. Use the Releases link above when a build is published. This page does not host installer files.</p>
     </section>
+    </div>
+
+    <section id="detail" class="detail-page" hidden aria-live="polite"></section>
   </main>
 </body>
 </html>
