@@ -6,8 +6,8 @@
 
 use crate::error::Error;
 use crate::rules::{
-    advance_canary, block_work, coinbase_extra_ok, required_work_for, split_subsidy,
-    tag_coinbase_extra, CanaryState, CanaryStatus, NetworkParams,
+    advance_canary, block_work, coinbase_extra_ok, median_time_past, required_work_for,
+    split_subsidy, tag_coinbase_extra, CanaryState, CanaryStatus, NetworkParams,
 };
 use crate::types::{
     is_coinbase, merkle_root, sighash, sigop_count, utxo_commitment, witness_commitment, Block,
@@ -63,6 +63,9 @@ struct ParentView {
     recent: Vec<Header>,
     parent_height: u64,
     anchor: Option<Header>,
+    /// Height and header of the difficulty upgrade anchor on the parent's
+    /// chain, when the upgrade applies to the parent's child.
+    upgrade_anchor: Option<(u64, Header)>,
 }
 
 pub struct Chain {
@@ -150,6 +153,22 @@ impl Chain {
 
     pub fn height(&self) -> u64 {
         self.height
+    }
+
+    /// Median time past of the tip: the median timestamp of the tip and up
+    /// to ten ancestors. The next block must be later than this.
+    pub fn tip_median_time_past(&self) -> u64 {
+        self.parent_view(&self.tip)
+            .map(|view| median_time_past(&view.recent))
+            .unwrap_or(0)
+    }
+
+    /// Height of the difficulty upgrade anchor on the canonical chain, when
+    /// the upgrade applies to the next block.
+    pub fn difficulty_upgrade_anchor(&self) -> Option<u64> {
+        self.parent_view(&self.tip)
+            .ok()
+            .and_then(|view| view.upgrade_anchor.map(|(height, _)| height))
     }
 
     pub fn tip_time(&self) -> u64 {
@@ -273,6 +292,9 @@ impl Chain {
             &self.params,
             view.parent_height,
             view.anchor.as_ref(),
+            view.upgrade_anchor
+                .as_ref()
+                .map(|(height, header)| (*height, header)),
             &view.recent[view.recent.len() - 1],
         )?;
         let height = view.parent_height + 1;
@@ -672,7 +694,7 @@ impl Chain {
             }
         }
         let parent = view.recent.last().ok_or(Error::BadParent)?;
-        if header.time <= parent.time || header.time <= median_time(&view.recent) {
+        if header.time <= parent.time || header.time <= median_time_past(&view.recent) {
             return Err(Error::Time);
         }
         if header.time > now.saturating_add(self.params.max_future_ms) {
@@ -682,6 +704,9 @@ impl Chain {
             &self.params,
             view.parent_height,
             view.anchor.as_ref(),
+            view.upgrade_anchor
+                .as_ref()
+                .map(|(height, header)| (*height, header)),
             parent,
         )?;
         if header.dimension != expect.dimension
@@ -953,7 +978,11 @@ impl Chain {
         let mut steps = 0u64;
         let mut parent_height = None;
         let mut anchor = None;
+        // Hashes from the parent back to the first block on the canonical
+        // chain, at least. Older blocks on this chain are canonical.
+        let mut walked = Vec::new();
         loop {
+            walked.push(hash);
             let header = self
                 .blocks
                 .get(&hash)
@@ -1000,11 +1029,61 @@ impl Chain {
         if recent_rev.is_empty() {
             return Err(Error::BadParent);
         }
+        let parent_height = parent_height.ok_or(Error::BadParent)?;
+        let upgrade_anchor = self.upgrade_anchor(parent_height, &recent_rev, &walked)?;
         Ok(ParentView {
             recent: recent_rev,
-            parent_height: parent_height.ok_or(Error::BadParent)?,
+            parent_height,
             anchor,
+            upgrade_anchor,
         })
+    }
+
+    /// The difficulty upgrade anchor on a chain whose tip is `parent`, when
+    /// the upgrade applies to `parent`'s child. `recent` ends at the parent
+    /// and `walked` lists hashes from the parent back to a canonical block.
+    ///
+    /// Median time past never decreases along a chain of valid blocks, so the
+    /// anchor (the lowest height at or above 1 whose median time past reaches
+    /// the activation time) is found by binary search over heights.
+    fn upgrade_anchor(
+        &self,
+        parent_height: u64,
+        recent: &[Header],
+        walked: &[Hash],
+    ) -> Result<Option<(u64, Header)>, Error> {
+        let Some(upgrade) = self.params.difficulty_upgrade else {
+            return Ok(None);
+        };
+        if parent_height == 0 || median_time_past(recent) < upgrade.activation_mtp_ms {
+            return Ok(None);
+        }
+        let header_at = |height: u64| -> Result<&Header, Error> {
+            let back = parent_height.checked_sub(height).ok_or(Error::BadParent)?;
+            let hash = match walked.get(back as usize) {
+                Some(hash) => hash,
+                None => self.canon.get(height as usize).ok_or(Error::BadParent)?,
+            };
+            Ok(&self.blocks.get(hash).ok_or(Error::BadParent)?.header)
+        };
+        let mtp_at = |height: u64| -> Result<u64, Error> {
+            let first = height.saturating_sub(10);
+            let mut window = Vec::with_capacity((height - first + 1) as usize);
+            for at in first..=height {
+                window.push(header_at(at)?.clone());
+            }
+            Ok(median_time_past(&window))
+        };
+        let (mut low, mut high) = (1u64, parent_height);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if mtp_at(mid)? >= upgrade.activation_mtp_ms {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        Ok(Some((low, header_at(low)?.clone())))
     }
 
     fn insert_utxo(&mut self, op: OutPoint, entry: UtxoEntry) {
@@ -1025,13 +1104,6 @@ impl Chain {
             }
         }
     }
-}
-
-fn median_time(ancestors: &[Header]) -> u64 {
-    let start = ancestors.len().saturating_sub(11);
-    let mut times: Vec<u64> = ancestors[start..].iter().map(|h| h.time).collect();
-    times.sort_unstable();
-    times[times.len() / 2]
 }
 
 fn check_witness(
