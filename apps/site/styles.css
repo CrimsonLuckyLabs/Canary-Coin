@@ -1131,6 +1131,13 @@ h2 {
 
 .quiet { margin-top: 1.2rem; }
 .quiet h2 { margin-bottom: 0.15rem; }
+.quiet a { color: var(--bird); }
+.fork-note { margin-top: 1rem; }
+.fork-note p {
+  margin-top: 0;
+  font-size: 0.82rem;
+  line-height: 1.4;
+}
 
 #explorer, #ladder, #blocks, #mempool, #pool, #about, #specs, #start, #detail {
   scroll-margin-top: calc(var(--header-h) + 10px);
@@ -1399,6 +1406,8 @@ body.detail-view #overview { display: none; }
   .detail-page .move.move-tx {
     grid-template-columns: 1fr;
   }
+
+  .fork-note p { font-size: 0.78rem; }
   .block-tx-id {
     justify-content: flex-start;
   }
