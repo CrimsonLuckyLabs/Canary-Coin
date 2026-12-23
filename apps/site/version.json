@@ -1,5 +1,5 @@
 {
-  "version": "0.2.0",
-  "summary": "Wallet address management, a full CLI node and miner, desktop diagnostics, and safer mining when no peers are connected.",
+  "version": "0.2.1",
+  "summary": "Scheduled difficulty upgrade (hard fork) at 00:00 UTC on 27 Dec 2026. Upgrade nodes and miners before then.",
   "download_url": "https://github.com/CrimsonLuckyLabs/Canary-Coin/releases"
 }
