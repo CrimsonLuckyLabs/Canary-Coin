@@ -22,9 +22,10 @@ pub use explorer::{
 };
 pub use rules::{
     asert_target, block_work, canary_status, coinbase_extra_ok, deterministic_interval_ms,
-    main_subsidy, required_work, split_subsidy, subsidy, tag_coinbase_extra, target_one_in,
-    CanaryState, CanaryStatus, NetworkParams, WorkParams, ASERT_HALF_LIFE_MS, COINBASE_UNIQUE_FROM,
-    DEVNET_HEADLINE, DEVNET_HRP, DEVNET_ID, HALVING_INTERVAL, INITIAL_SUBSIDY, LAUNCH_LOTTERY_ODDS,
+    main_subsidy, median_time_past, required_work, split_subsidy, subsidy, tag_coinbase_extra,
+    target_one_in, CanaryState, CanaryStatus, DifficultyUpgrade, NetworkParams, WorkParams,
+    ASERT_HALF_LIFE_MS, COINBASE_UNIQUE_FROM, DEVNET_HEADLINE, DEVNET_HRP, DEVNET_ID,
+    DIFFICULTY_UPGRADE_MTP_MS, HALVING_INTERVAL, INITIAL_SUBSIDY, LAUNCH_LOTTERY_ODDS,
     MAINNET_HEADLINE, MAINNET_HONEYPOT_PUBLIC, MAINNET_HRP, MAINNET_ID, MAIN_SUPPLY_FEATHERS,
     SVP_AMBER_DEN, SVP_AMBER_NUM, SVP_RED_DEN, SVP_RED_NUM, TAIL_SUBSIDY, TESTNET_HEADLINE,
     TESTNET_HRP, TESTNET_ID,

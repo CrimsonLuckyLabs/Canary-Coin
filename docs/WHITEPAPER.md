@@ -62,7 +62,17 @@ Difficulty is ASERT, using the Bitcoin Cash aserti3-2d integer approximation, in
 
 The anchor is height 1, so a past genesis timestamp does not make the first blocks the easiest. Height 1 uses the launch target. Later blocks set the target from how far the parent is ahead of or behind a schedule of one block per `target_spacing_ms`, measured from the height-1 timestamp. One fast block changes the target only slightly. If the integer shift is greater than 4_096 the result is `target_max`; if it is less than -4_096 the result is `target_min`. The result is otherwise limited to the range `[target_min, target_max]`.
 
-`target_max` is 32 bytes of `0xff`. `target_min` is `0x00 0x00 0x0f` followed by 29 bytes of `0xff`.
+`target_max` is 32 bytes of `0xff`. `target_min` is `0x00 0x00 0x0f` followed by 29 bytes of `0xff`, which accepts about one hash in 2^20.
+
+### Difficulty upgrade
+
+`target_min` is a ceiling on difficulty. With more hashrate than it expects, the target stays at `target_min`, blocks come faster than `target_spacing_ms`, and the height-1 schedule keeps counting the chain further ahead. Removing the ceiling alone would ask for all of that time back in the next block.
+
+Mainnet and testnet therefore change the rule once, at `DIFFICULTY_UPGRADE_MTP_MS = 1_798_329_600_000` (2026-12-27 00:00:00 UTC). The trigger is the median time past of a block's parent: the same median of the parent and up to ten ancestors that the timestamp rule uses. Median time past never decreases along a valid chain, so once a chain is past the switch it stays past it.
+
+The upgrade anchor is the first block at height 1 or above whose median time past is at least the activation time. Every block whose parent's median time past is at least the activation time uses ASERT anchored at the upgrade anchor: the anchor's own `lottery_target` and timestamp replace the launch target and the height-1 timestamp, and `height_diff` counts from the anchor. The anchor's child therefore keeps the anchor's target. The new hardest target is the integer 1, so there is no practical ceiling. Blocks before the switch are unchanged. Schedule error from before the anchor is not carried over in either direction.
+
+Nodes without the upgrade expect the launch rule after the switch and reject blocks that follow the upgrade; upgraded nodes reject blocks that do not. Every node and miner on the network needs the upgrade before the switch. Devnet has no upgrade. `getblockchaininfo` reports `difficulty_upgrade` with the activation time, the tip's median time past, and the anchor height once active.
 
 A header must be strictly later than its parent and strictly later than the median of the last 11 ancestor timestamps (or of every ancestor, when fewer than 11 exist). It must be no more than `max_future_ms` (two hours) ahead of the node's clock.
 

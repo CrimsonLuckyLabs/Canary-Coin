@@ -187,6 +187,15 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
         "getblockchaininfo" => {
             let chain = shared.chain.lock().unwrap();
             let status = chain.canary().status(chain.params());
+            let upgrade = chain.params().difficulty_upgrade.map(|upgrade| {
+                let anchor = chain.difficulty_upgrade_anchor();
+                json!({
+                    "activation_mtp_ms": upgrade.activation_mtp_ms,
+                    "median_time_past_ms": chain.tip_median_time_past(),
+                    "active": anchor.is_some(),
+                    "anchor_height": anchor,
+                })
+            });
             Ok(json!({
                 "network": chain.params().name,
                 "ticker": TICKER,
@@ -196,6 +205,7 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
                 "canary": format!("{status:?}").to_lowercase(),
                 "relay_fee": format_feathers(chain.params().relay_fee_feathers_per_byte),
                 "save_error": shared.save_error.lock().unwrap().clone(),
+                "difficulty_upgrade": upgrade,
             }))
         }
         "getbestblockhash" => Ok(json!(hex::encode(shared.chain.lock().unwrap().tip().0))),

@@ -1202,3 +1202,458 @@ fn strip_comments(src: &str) -> String {
     }
     out
 }
+
+// ---------------------------------------------------------------------------
+// Difficulty upgrade
+
+fn target_int(target: &Hash) -> num_bigint::BigUint {
+    num_bigint::BigUint::from_bytes_be(&target.0)
+}
+
+fn without_upgrade(params: &NetworkParams) -> NetworkParams {
+    let mut old = params.clone();
+    old.difficulty_upgrade = None;
+    old
+}
+
+/// Small deterministic generator for test timestamps.
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self, bound: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) % bound.max(1)
+    }
+}
+
+/// Appends a header at `time` whose target is the one `params` requires.
+fn push_header(params: &NetworkParams, headers: &mut Vec<Header>, time: u64) -> WorkParams {
+    let work = required_work(params, headers).unwrap();
+    headers.push(Header {
+        time,
+        lottery_target: work.lottery_target,
+        ..empty_header()
+    });
+    work
+}
+
+#[test]
+fn difficulty_upgrade_is_set_for_mainnet_and_testnet_only() {
+    let upgrade = DifficultyUpgrade::launch();
+    // 2026-12-27 00:00:00 UTC is day 20,814 after 1970-01-01.
+    assert_eq!(DIFFICULTY_UPGRADE_MTP_MS, 20_814 * 86_400_000);
+    assert_eq!(upgrade.activation_mtp_ms, DIFFICULTY_UPGRADE_MTP_MS);
+    assert_eq!(
+        target_int(&upgrade.target_min),
+        num_bigint::BigUint::from(1u32)
+    );
+    assert_eq!(
+        NetworkParams::mainnet_draft().difficulty_upgrade,
+        Some(upgrade)
+    );
+    assert_eq!(NetworkParams::testnet().difficulty_upgrade, Some(upgrade));
+    assert_eq!(NetworkParams::devnet().difficulty_upgrade, None);
+    // The launch ceiling is unchanged: about one hash in 2^20.
+    let mainnet = NetworkParams::mainnet_draft();
+    assert_eq!(lottery_odds(&mainnet.target_min), "1048576");
+}
+
+#[test]
+fn difficulty_upgrade_leaves_blocks_before_activation_unchanged() {
+    let params = NetworkParams::mainnet_draft();
+    let old = without_upgrade(&params);
+    let spacing = params.target_spacing_ms;
+    let mut rng = Lcg(7);
+    let mut headers = vec![header_at(params.genesis_time, 0)];
+    let mut time = 1_797_531_848_780u64;
+    let mut capped = 0;
+    for i in 0..3_000u64 {
+        // Mostly fast blocks, so the ceiling is reached, with slow ones mixed in.
+        let dt = if i % 50 == 49 {
+            spacing * (1 + rng.next(20))
+        } else {
+            1 + rng.next(spacing / 10)
+        };
+        let new = required_work(&params, &headers).unwrap();
+        let reference = required_work(&old, &headers).unwrap();
+        assert_eq!(new, reference, "height {}", headers.len());
+        if new.lottery_target == params.target_min {
+            capped += 1;
+        }
+        headers.push(Header {
+            time,
+            lottery_target: new.lottery_target,
+            ..empty_header()
+        });
+        time += dt;
+    }
+    assert!(median_time_past(&headers) < DIFFICULTY_UPGRADE_MTP_MS);
+    assert!(
+        capped > 100,
+        "the test chain reached the ceiling {capped} times"
+    );
+}
+
+#[test]
+fn difficulty_upgrade_reanchors_at_the_first_block_past_activation() {
+    let mut params = NetworkParams::mainnet_draft();
+    let spacing = params.target_spacing_ms;
+    let start = 1_797_531_848_780u64;
+    // Blocks every 8 seconds: 15 times faster than the schedule.
+    let fast = 8_000u64;
+    let activation = start + 2_500 * fast;
+    params.difficulty_upgrade = Some(DifficultyUpgrade {
+        activation_mtp_ms: activation,
+        ..DifficultyUpgrade::launch()
+    });
+    let old = without_upgrade(&params);
+    let old_cap = target_int(&params.target_min);
+
+    let mut headers = vec![header_at(params.genesis_time, 0)];
+    let mut time = start;
+    while median_time_past(&headers) < activation {
+        let reference = required_work(&old, &headers).unwrap();
+        let work = push_header(&params, &mut headers, time);
+        assert_eq!(work, reference);
+        time += fast;
+    }
+    // The last header pushed is the anchor: the first with a median time past
+    // at or after activation. Before it, the chain sat at the old ceiling.
+    let anchor_height = headers.len() - 1;
+    let anchor = headers[anchor_height].clone();
+    assert!(median_time_past(&headers[..anchor_height]) < activation);
+    assert_eq!(anchor.lottery_target, params.target_min);
+
+    // The anchor's child keeps the anchor's target.
+    let child = push_header(&params, &mut headers, time);
+    assert_eq!(child.lottery_target, anchor.lottery_target);
+    time += fast;
+
+    // Fast blocks now make the target harder than the old ceiling.
+    for _ in 0..200 {
+        push_header(&params, &mut headers, time);
+        time += fast;
+    }
+    let after_fast = required_work(&params, &headers).unwrap();
+    assert!(target_int(&after_fast.lottery_target) < old_cap);
+    // The launch rule would still give the old ceiling.
+    assert_eq!(
+        required_work(&old, &headers).unwrap().lottery_target,
+        params.target_min
+    );
+
+    // The anchor of every later block stays the same.
+    let found = (1..headers.len())
+        .find(|&i| median_time_past(&headers[..=i]) >= activation)
+        .unwrap();
+    assert_eq!(found, anchor_height);
+
+    // No schedule debt from before the anchor: slow blocks after the upgrade
+    // ease the target past the old ceiling, while the launch rule stays at the
+    // ceiling because it still counts the chain days ahead.
+    // 202 blocks at 8 s put the chain about 6.3 hours ahead of the new
+    // schedule; 100 blocks at 4 spacings put it about 3.7 hours behind.
+    for _ in 0..100 {
+        time += spacing * 4;
+        push_header(&params, &mut headers, time);
+    }
+    let eased = required_work(&params, &headers).unwrap();
+    assert!(target_int(&eased.lottery_target) > old_cap);
+    assert_eq!(
+        required_work(&old, &headers).unwrap().lottery_target,
+        params.target_min
+    );
+}
+
+/// Block intervals from a chain with constant hashrate `rate` (relative to
+/// the hashrate that solves `reference` once per spacing), with ASERT
+/// anchored at (`anchor_target`, `anchor_time`), starting from a parent
+/// `height_diff` blocks above the anchor at `parent_time`.
+#[allow(clippy::too_many_arguments)]
+fn simulate_anchored(
+    anchor_target: &Hash,
+    anchor_time: u64,
+    mut height_diff: u64,
+    mut parent_time: u64,
+    spacing: u64,
+    target_min: &Hash,
+    target_max: &Hash,
+    reference: &Hash,
+    rate: (u64, u64),
+    count: usize,
+) -> Vec<u64> {
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let target = asert_target(
+            anchor_target,
+            parent_time,
+            anchor_time,
+            height_diff,
+            spacing,
+            ASERT_HALF_LIFE_MS,
+            target_min,
+            target_max,
+        );
+        let dt = deterministic_interval_ms(spacing, reference, &target, rate.0, rate.1);
+        parent_time = parent_time.saturating_add(dt);
+        height_diff += 1;
+        out.push(dt);
+    }
+    out
+}
+
+#[test]
+fn difficulty_upgrade_brings_block_times_back_to_the_spacing() {
+    let params = NetworkParams::mainnet_draft();
+    let upgrade = DifficultyUpgrade::launch();
+    let spacing = params.target_spacing_ms;
+    let cap = params.target_min;
+    // A network 15 times stronger than the old ceiling expects, already 150
+    // hours ahead of schedule (mainnet at height 8,670).
+    let behind_ms = 150 * 60 * 60 * 1000u64;
+    let height_diff = 8_669u64;
+    let anchor_time = 1_000_000_000u64;
+    let parent_time = anchor_time + spacing * height_diff - behind_ms;
+
+    let launch_rule = simulate_anchored(
+        &params.initial_target,
+        anchor_time,
+        height_diff - 1,
+        parent_time,
+        spacing,
+        &params.target_min,
+        &params.target_max,
+        &cap,
+        (15, 1),
+        3_000,
+    );
+    let stuck = sample_stats(&launch_rule);
+    eprintln!("launch rule at 15x the ceiling: mean_ms={}", stuck.mean);
+    assert_eq!(stuck.mean, spacing / 15);
+
+    let upgraded = simulate_anchored(
+        &cap,
+        parent_time,
+        0,
+        parent_time,
+        spacing,
+        &upgrade.target_min,
+        &params.target_max,
+        &cap,
+        (15, 1),
+        3_000,
+    );
+    let head = sample_stats(&upgraded[..100]);
+    let tail = sample_stats(&upgraded[upgraded.len() - 500..]);
+    eprintln!(
+        "upgrade at 15x the ceiling: first100 mean_ms={} last500 mean_ms={} p10={} p90={}",
+        head.mean, tail.mean, tail.p10, tail.p90
+    );
+    assert!(head.mean < spacing / 5);
+    assert!(tail.mean > spacing * 9 / 10 && tail.mean < spacing * 11 / 10);
+
+    // If that hashrate then drops 150 times, the upgraded rule eases by one
+    // halving per 8 hours late (about 58 hours for 150 times) and settles
+    // back on the spacing. It carries no debt from before the upgrade.
+    let mut elapsed = 0u64;
+    let mut height = 0u64;
+    for dt in &upgraded {
+        elapsed += dt;
+        height += 1;
+    }
+    let after = simulate_anchored(
+        &cap,
+        parent_time,
+        height,
+        parent_time + elapsed,
+        spacing,
+        &upgrade.target_min,
+        &params.target_max,
+        &cap,
+        (1, 10),
+        2_000,
+    );
+    let drop_head = sample_stats(&after[..20]);
+    let drop_tail = sample_stats(&after[after.len() - 300..]);
+    let hours: u64 = after.iter().sum::<u64>() / 3_600_000;
+    eprintln!(
+        "upgrade after a 150x drop: first20 mean_ms={} last300 mean_ms={} over {hours} h",
+        drop_head.mean, drop_tail.mean
+    );
+    assert!(drop_head.mean > spacing * 20);
+    assert!(drop_tail.mean > spacing * 9 / 10 && drop_tail.mean < spacing * 11 / 10);
+}
+
+fn ancestors_of(chain: &Chain, tip: &Hash) -> Vec<Header> {
+    let mut out = Vec::new();
+    let mut hash = *tip;
+    loop {
+        let header = chain.block(&hash).unwrap().header.clone();
+        let prev = header.prev;
+        out.push(header);
+        if prev.is_zero() {
+            break;
+        }
+        hash = prev;
+    }
+    out.reverse();
+    out
+}
+
+/// Devnet with an 8-hour spacing, so every instant block doubles the
+/// difficulty and a few blocks reach the ceiling.
+fn upgrade_test_params(activation_mtp_ms: u64) -> NetworkParams {
+    let mut params = NetworkParams::devnet();
+    params.target_spacing_ms = ASERT_HALF_LIFE_MS;
+    params.initial_target = target_one_in(2);
+    params.target_min = target_one_in(8);
+    params.difficulty_upgrade = Some(DifficultyUpgrade {
+        activation_mtp_ms,
+        target_min: target_one_in(1 << 40),
+    });
+    params
+}
+
+fn mine_at(chain: &Chain, parent: &Hash, payout: &Script, extra: u64, time: u64) -> Block {
+    chain
+        .mine_on(parent, payout.clone(), extra, time, vec![], 1 << 20)
+        .expect("devnet seal")
+}
+
+#[test]
+fn difficulty_upgrade_on_a_mined_chain_with_reorgs() {
+    let payout = Wallet::new(21).script();
+    let genesis_time = NetworkParams::devnet().genesis_time;
+    // Main chain: one block a second, so median time past at height h (h >= 10)
+    // is the time of height h - 5 and the anchor is height 17.
+    let activation = genesis_time + 12_000;
+    let params = upgrade_test_params(activation);
+    let old_params = without_upgrade(&params);
+    let mut chain = Chain::open(params.clone());
+    let mut old_chain = Chain::open(old_params.clone());
+    let old_cap = target_int(&params.target_min);
+
+    let check = |chain: &Chain, block: &Block, rules: &NetworkParams| {
+        let ancestors = ancestors_of(chain, &block.header.prev);
+        let expect = required_work(rules, &ancestors).unwrap();
+        assert_eq!(block.header.lottery_target, expect.lottery_target);
+    };
+
+    let mut hit_cap = false;
+    for height in 1..=18u64 {
+        let tip = chain.tip();
+        let block = mine_at(&chain, &tip, &payout, height, genesis_time + height * 1_000);
+        check(&chain, &block, &params);
+        if height <= 18 {
+            // Until the anchor's child, both rules agree.
+            check(&chain, &block, &old_params);
+            old_chain
+                .consider(block.clone(), block.header.time)
+                .unwrap();
+        }
+        hit_cap |= block.header.lottery_target == params.target_min;
+        assert!(target_int(&block.header.lottery_target) >= old_cap);
+        chain.consider(block.clone(), block.header.time).unwrap();
+    }
+    assert!(hit_cap, "the launch rule never reached the ceiling");
+    assert_eq!(chain.difficulty_upgrade_anchor(), Some(17));
+    assert_eq!(old_chain.difficulty_upgrade_anchor(), None);
+    let anchor_hash = chain.canon_hashes()[17];
+    let anchor_target = chain.block(&anchor_hash).unwrap().header.lottery_target;
+    let child = chain.block(&chain.canon_hashes()[18]).unwrap();
+    assert_eq!(child.header.lottery_target, anchor_target);
+
+    // Height 19 differs: the upgrade doubles the difficulty past the ceiling,
+    // the launch rule stays at the ceiling. Each node rejects the other's block.
+    let tip = chain.tip();
+    let new_19 = mine_at(&chain, &tip, &payout, 19, genesis_time + 19_000);
+    let old_19 = mine_at(&old_chain, &tip, &payout, 19, genesis_time + 19_000);
+    assert!(target_int(&new_19.header.lottery_target) < old_cap);
+    assert_eq!(old_19.header.lottery_target, params.target_min);
+    assert!(matches!(
+        chain.consider(old_19.clone(), old_19.header.time),
+        Err(Error::Message("unexpected work parameters"))
+    ));
+    assert!(matches!(
+        old_chain.consider(new_19.clone(), new_19.header.time),
+        Err(Error::Message("unexpected work parameters"))
+    ));
+    chain.consider(new_19.clone(), new_19.header.time).unwrap();
+    for height in 20..=21u64 {
+        let tip = chain.tip();
+        let block = mine_at(&chain, &tip, &payout, height, genesis_time + height * 1_000);
+        check(&chain, &block, &params);
+        chain
+            .consider(block, genesis_time + height * 1_000)
+            .unwrap();
+    }
+    let main_tip = chain.tip();
+    assert_eq!(chain.height(), 21);
+
+    // A side branch from height 19 (after the anchor) uses the same anchor.
+    let late_fork = chain.canon_hashes()[19];
+    let side = mine_at(&chain, &late_fork, &payout, 1_020, genesis_time + 20_500);
+    check(&chain, &side, &params);
+    let applied = chain.consider(side, genesis_time + 20_500).unwrap();
+    assert_eq!(applied.result, ApplyResult::Side);
+
+    // Chain only builds templates on canonical parents, so other branches
+    // are mined on copies and handed to `chain` the way a peer would send them.
+    let copy_to = |height: u64| {
+        let mut copy = Chain::open(params.clone());
+        for hash in chain.canon_hashes().iter().skip(1).take(height as usize) {
+            let block = chain.block(hash).unwrap().clone();
+            copy.consider(block.clone(), block.header.time).unwrap();
+        }
+        copy
+    };
+    let mut main_copy = copy_to(21);
+    assert_eq!(main_copy.tip(), main_tip);
+
+    // A branch from height 9 (before the anchor) with blocks 0.3 s apart
+    // reaches activation later (anchor 24), so it has its own anchor. Mine it
+    // until it carries more work and replaces the main chain.
+    let mut early = copy_to(9);
+    let mut parent = early.tip();
+    let mut time = genesis_time + 9_000;
+    let mut branch_height = 9u64;
+    let mut reorged = false;
+    for _ in 0..40 {
+        time += 300;
+        branch_height += 1;
+        let block = mine_at(&early, &parent, &payout, 2_000 + branch_height, time);
+        check(&early, &block, &params);
+        parent = block.hash();
+        early.consider(block.clone(), time).unwrap();
+        let applied = chain.consider(block, time).unwrap();
+        if applied.result == ApplyResult::Reorg {
+            reorged = true;
+            break;
+        }
+    }
+    assert!(reorged, "the early branch never overtook the main chain");
+    assert_eq!(chain.tip(), parent);
+    let branch_anchor = chain.difficulty_upgrade_anchor().unwrap();
+    let branch = ancestors_of(&chain, &parent);
+    let expect_anchor = (1..branch.len())
+        .find(|&i| median_time_past(&branch[..=i]) >= activation)
+        .unwrap() as u64;
+    assert_eq!(branch_anchor, expect_anchor);
+    assert_eq!(branch_anchor, 24);
+
+    // The old main chain is now a side branch, and its blocks still check
+    // against its own anchor when it grows.
+    let back = mine_at(&main_copy, &main_tip, &payout, 3_022, genesis_time + 22_000);
+    main_copy
+        .consider(back.clone(), genesis_time + 22_000)
+        .unwrap();
+    let ancestors = ancestors_of(&chain, &main_tip);
+    assert_eq!(
+        back.header.lottery_target,
+        required_work(&params, &ancestors).unwrap().lottery_target
+    );
+    chain.consider(back, genesis_time + 22_000).unwrap();
+}

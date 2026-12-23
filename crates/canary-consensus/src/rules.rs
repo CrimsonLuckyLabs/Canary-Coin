@@ -92,6 +92,60 @@ pub const LAUNCH_LOTTERY_ODDS: u64 = 2_791;
 /// long enough that one lucky block does not move the target.
 pub const ASERT_HALF_LIFE_MS: u64 = 8 * 60 * 60 * 1000;
 
+/// Mainnet and testnet switch to the difficulty upgrade when the median time
+/// of a block's parent and its ten ancestors reaches 2026-12-27 00:00:00 UTC.
+pub const DIFFICULTY_UPGRADE_MTP_MS: u64 = 1_798_329_600_000;
+
+/// A one-time change to the difficulty rule, switched on by median time.
+///
+/// Before it, the target is never harder than [`NetworkParams::target_min`]
+/// (one hash in about 2^20 at launch). A network with more hashrate than that
+/// ceiling expects stays at the ceiling, blocks come faster than
+/// `target_spacing_ms`, and ASERT keeps counting the chain ahead of its
+/// schedule. Lowering the ceiling alone would then ask for all of that
+/// counted time back at once.
+///
+/// From the upgrade, ASERT is anchored again at the upgrade anchor: the first
+/// block at height 1 or above whose median time past is at least
+/// `activation_mtp_ms`. Its child uses the anchor's own target, and later
+/// blocks follow ASERT from the anchor's target and timestamp, with
+/// `target_min` as the new ceiling. The schedule before the anchor is not
+/// carried over in either direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DifficultyUpgrade {
+    /// A block follows the upgrade when its parent's median time past (the
+    /// median timestamp of the parent and up to ten ancestors) is at least
+    /// this, in milliseconds. Median time past never decreases along a chain,
+    /// so the upgrade cannot switch off again.
+    pub activation_mtp_ms: u64,
+    /// Hardest target after the upgrade.
+    pub target_min: Hash,
+}
+
+impl DifficultyUpgrade {
+    /// The upgrade used by mainnet and testnet. The new ceiling is the
+    /// integer 1, so ASERT alone sets the difficulty however much hashrate
+    /// joins.
+    pub fn launch() -> Self {
+        let mut hardest = Hash([0u8; 32]);
+        hardest.0[31] = 1;
+        Self {
+            activation_mtp_ms: DIFFICULTY_UPGRADE_MTP_MS,
+            target_min: hardest,
+        }
+    }
+}
+
+/// Median timestamp of the last 11 headers of `ancestors` (all of them when
+/// there are fewer). A new header must be later than this. Panics when
+/// `ancestors` is empty.
+pub fn median_time_past(ancestors: &[Header]) -> u64 {
+    let start = ancestors.len().saturating_sub(11);
+    let mut times: Vec<u64> = ancestors[start..].iter().map(|h| h.time).collect();
+    times.sort_unstable();
+    times[times.len() / 2]
+}
+
 /// Mainnet honeypot public keys, ladder order: Falcon-512, ML-DSA-65,
 /// Falcon-1024, SLH-DSA-SHAKE-128s. The matching hex is in `src/keys/`.
 /// The secret file is not in this tree. Devnet and testnet do not use these.
@@ -191,8 +245,11 @@ pub struct NetworkParams {
     pub f_max: u32,
     pub f_step: u32,
     pub initial_target: Hash,
+    /// Hardest target before [`NetworkParams::difficulty_upgrade`].
     pub target_min: Hash,
     pub target_max: Hash,
+    /// Later difficulty rule. `None` keeps the launch rule forever.
+    pub difficulty_upgrade: Option<DifficultyUpgrade>,
     /// A block timestamp more than this far ahead of the node's clock is rejected.
     pub max_future_ms: u64,
     pub genesis_time: u64,
@@ -260,6 +317,7 @@ impl NetworkParams {
         p.p2p_port = TESTNET_P2P_PORT;
         p.rpc_port = TESTNET_RPC_PORT;
         p.honeypot_public = test_honeypot_keys(TESTNET_ID);
+        p.difficulty_upgrade = Some(DifficultyUpgrade::launch());
         p.launchable = true;
         p
     }
@@ -269,6 +327,7 @@ impl NetworkParams {
         p.p2p_port = MAINNET_P2P_PORT;
         p.rpc_port = MAINNET_RPC_PORT;
         p.honeypot_public = MAINNET_HONEYPOT_PUBLIC.map(|key| key.to_vec());
+        p.difficulty_upgrade = Some(DifficultyUpgrade::launch());
         p.launchable =
             !MAINNET_HEADLINE.contains("PLACEHOLDER") && p.honeypot_keys_configured();
         p
@@ -323,6 +382,7 @@ impl NetworkParams {
             initial_target: target_max,
             target_min,
             target_max,
+            difficulty_upgrade: None,
             max_future_ms: 2 * 60 * 60 * 1000,
             genesis_time: 1_735_689_600_000,
             red_num: SVP_RED_NUM,
@@ -632,7 +692,9 @@ pub fn deterministic_interval_ms(
 ///
 /// Height 1 uses the launch target. Later heights use ASERT anchored at
 /// height 1, so a genesis timestamp in the past does not make the first
-/// blocks easiest. Dimension and `f` stay at the network's launch values.
+/// blocks easiest. After [`NetworkParams::difficulty_upgrade`], ASERT is
+/// anchored at the upgrade anchor instead. Dimension and `f` stay at the
+/// network's launch values.
 pub fn required_work(params: &NetworkParams, ancestors: &[Header]) -> Result<WorkParams, Error> {
     if ancestors.is_empty() {
         return Err(Error::BadParent);
@@ -643,10 +705,19 @@ pub fn required_work(params: &NetworkParams, ancestors: &[Header]) -> Result<Wor
     } else {
         None
     };
+    let upgrade_anchor = params.difficulty_upgrade.and_then(|upgrade| {
+        if parent_height == 0 || median_time_past(ancestors) < upgrade.activation_mtp_ms {
+            return None;
+        }
+        (1..ancestors.len())
+            .find(|&i| median_time_past(&ancestors[..=i]) >= upgrade.activation_mtp_ms)
+            .map(|i| (i as u64, &ancestors[i]))
+    });
     required_work_for(
         params,
         parent_height,
         anchor,
+        upgrade_anchor,
         ancestors.last().expect("ancestors is not empty"),
     )
 }
@@ -654,10 +725,17 @@ pub fn required_work(params: &NetworkParams, ancestors: &[Header]) -> Result<Wor
 /// Work required of the child of a block at `parent_height`.
 /// `anchor` is the height-1 header on that same chain when `parent_height` is
 /// at least 1. Height 1 uses the launch target.
+///
+/// `upgrade_anchor` is the height and header of the upgrade anchor on that
+/// same chain (see [`DifficultyUpgrade`]), given only when the upgrade
+/// applies to the child: the network has an upgrade, `parent_height` is at
+/// least 1, and the parent's median time past is at least
+/// `activation_mtp_ms`. Otherwise it is `None`.
 pub fn required_work_for(
     params: &NetworkParams,
     parent_height: u64,
     anchor: Option<&Header>,
+    upgrade_anchor: Option<(u64, &Header)>,
     parent: &Header,
 ) -> Result<WorkParams, Error> {
     let fixed = WorkParams {
@@ -667,6 +745,28 @@ pub fn required_work_for(
     };
     if parent_height == 0 {
         return Ok(fixed);
+    }
+    if let Some((anchor_height, upgrade_anchor)) = upgrade_anchor {
+        let upgrade = params.difficulty_upgrade.ok_or(Error::BadParent)?;
+        if anchor_height == 0 {
+            return Err(Error::BadParent);
+        }
+        let height_diff = parent_height
+            .checked_sub(anchor_height)
+            .ok_or(Error::BadParent)?;
+        return Ok(WorkParams {
+            lottery_target: asert_target(
+                &upgrade_anchor.lottery_target,
+                parent.time,
+                upgrade_anchor.time,
+                height_diff,
+                params.target_spacing_ms,
+                ASERT_HALF_LIFE_MS,
+                &upgrade.target_min,
+                &params.target_max,
+            ),
+            ..fixed
+        });
     }
     let anchor = anchor.ok_or(Error::BadParent)?;
     let height_diff = parent_height - 1;
