@@ -1589,6 +1589,193 @@ mod tests {
         assert!(report.contains("devnet ok"), "{report}");
     }
 
+    /// Local upgraded nodes accept the same blocks across the real 09:00 UTC
+    /// activation. A node without the upgrade follows the prefix, then rejects
+    /// the first block whose work only the new rule allows. Devnet proofs keep
+    /// the run short; timestamps are the real activation window.
+    #[test]
+    fn upgraded_nodes_cross_the_0900_utc_activation_together() {
+        use canary_consensus::{
+            median_time_past, required_work, DifficultyUpgrade, DIFFICULTY_UPGRADE_MTP_MS,
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "canary-fork-0900-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut params = NetworkParams::devnet();
+        params.target_spacing_ms = canary_consensus::ASERT_HALF_LIFE_MS;
+        params.initial_target = canary_consensus::target_one_in(2);
+        params.target_min = canary_consensus::target_one_in(8);
+        params.difficulty_upgrade = Some(DifficultyUpgrade {
+            activation_mtp_ms: DIFFICULTY_UPGRADE_MTP_MS,
+            target_min: canary_consensus::target_one_in(1 << 40),
+        });
+        let mut old_params = params.clone();
+        old_params.difficulty_upgrade = None;
+
+        let mk = |name: &str, params: NetworkParams| NodeConfig {
+            datadir: root.join(name),
+            rpc_port: 0,
+            params,
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        };
+        let a = Node::start(mk("a", params.clone())).unwrap();
+        let b = Node::start(mk("b", params.clone())).unwrap();
+        let old = Node::start(mk("old", old_params.clone())).unwrap();
+        b.dial(a.listen());
+        old.dial(a.listen());
+        wait_until("fork peers", || {
+            a.peer_count() >= 1 && b.peer_count() >= 1 && old.peer_count() >= 1
+        })
+        .unwrap();
+
+        let payout = Script::PayToKey {
+            scheme: canary_primitives::SchemeId::Falcon512,
+            pk_hash: canary_primitives::Hash::zero(),
+            backup_hash: canary_primitives::Hash::zero(),
+        };
+        let mut local = Chain::open(params.clone());
+        let mut old_local = Chain::open(old_params.clone());
+        let activation = DIFFICULTY_UPGRADE_MTP_MS;
+        let mut time = activation - 30_000;
+        let submit = |node: &Node, block: &Block| {
+            node.rpc(
+                "submitblock",
+                serde_json::json!([hex::encode(block.encode())]),
+            )
+            .unwrap()
+        };
+        let accept_all = |block: &Block| {
+            for node in [&a, &b, &old] {
+                let accepted = submit(node, block);
+                let status = accepted["result"]["result"].as_str().unwrap_or("");
+                assert!(status == "extended" || status == "duplicate", "{accepted}");
+            }
+        };
+
+        // Prefix: while both rules still agree, every node accepts the block.
+        loop {
+            let new_work = required_work(&params, &ancestors_for_tip(&local)).unwrap();
+            let old_work = required_work(&old_params, &ancestors_for_tip(&old_local)).unwrap();
+            if new_work != old_work {
+                break;
+            }
+            let height = local.height() + 1;
+            assert!(height < 80, "the two rules never diverged");
+            let block = local
+                .mine(payout.clone(), height, time, vec![], 1 << 20)
+                .unwrap();
+            local.consider(block.clone(), time).unwrap();
+            old_local.consider(block.clone(), time).unwrap();
+            accept_all(&block);
+            time += 1_000;
+        }
+        assert!(median_time_past(&ancestors_for_tip(&local)) >= activation);
+        assert_eq!(a.height(), b.height());
+        assert_eq!(a.height(), old.height());
+
+        let info_a = a.rpc("getblockchaininfo", serde_json::json!([])).unwrap();
+        let info_b = b.rpc("getblockchaininfo", serde_json::json!([])).unwrap();
+        assert_eq!(
+            info_a["result"]["difficulty_upgrade"]["activation_mtp_ms"],
+            DIFFICULTY_UPGRADE_MTP_MS
+        );
+        assert_eq!(
+            info_b["result"]["difficulty_upgrade"]["activation_mtp_ms"],
+            DIFFICULTY_UPGRADE_MTP_MS
+        );
+
+        // First block the rules disagree on: upgraded nodes take it, the old
+        // node rejects it.
+        let height = local.height() + 1;
+        let new_block = local
+            .mine(payout.clone(), height, time, vec![], 1 << 20)
+            .unwrap();
+        local.consider(new_block.clone(), time).unwrap();
+        for node in [&a, &b] {
+            let accepted = submit(node, &new_block);
+            let status = accepted["result"]["result"].as_str().unwrap_or("");
+            assert!(status == "extended" || status == "duplicate", "{accepted}");
+        }
+        let rejected = submit(&old, &new_block);
+        assert!(
+            rejected["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("unexpected work parameters"),
+            "{rejected}"
+        );
+        time += 1_000;
+
+        // A few faster blocks push difficulty past the old cap. Both upgraded
+        // nodes stay on that tip.
+        let old_cap = canary_consensus::target_one_in(8);
+        for _ in 0..8 {
+            let height = local.height() + 1;
+            let block = local
+                .mine(payout.clone(), height, time, vec![], 1 << 20)
+                .unwrap();
+            local.consider(block.clone(), time).unwrap();
+            for node in [&a, &b] {
+                let accepted = submit(node, &block);
+                let status = accepted["result"]["result"].as_str().unwrap_or("");
+                assert!(status == "extended" || status == "duplicate", "{accepted}");
+            }
+            time += 1_000;
+        }
+        let after = required_work(&params, &ancestors_for_tip(&local)).unwrap();
+        assert!(hash_harder_than(&after.lottery_target, &old_cap));
+        assert_eq!(a.height(), b.height());
+        assert_eq!(
+            a.rpc("getbestblockhash", serde_json::json!([])).unwrap()["result"],
+            b.rpc("getbestblockhash", serde_json::json!([])).unwrap()["result"]
+        );
+        assert_eq!(
+            a.rpc("getblockchaininfo", serde_json::json!([])).unwrap()["result"]
+                ["difficulty_upgrade"]["active"],
+            true
+        );
+        assert!(old.height() < a.height());
+        let old_info = old.rpc("getblockchaininfo", serde_json::json!([])).unwrap();
+        assert!(old_info["result"]["difficulty_upgrade"].is_null());
+
+        drop(a);
+        drop(b);
+        drop(old);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn ancestors_for_tip(chain: &Chain) -> Vec<canary_consensus::Header> {
+        let mut out = Vec::new();
+        let mut hash = chain.tip();
+        loop {
+            let header = chain.block(&hash).unwrap().header.clone();
+            let prev = header.prev;
+            out.push(header);
+            if prev.is_zero() {
+                break;
+            }
+            hash = prev;
+        }
+        out.reverse();
+        out
+    }
+
+    fn hash_harder_than(left: &canary_primitives::Hash, right: &canary_primitives::Hash) -> bool {
+        left.0 < right.0
+    }
+
     #[test]
     fn testnet_two_blocks_report_wall_time() {
         if cfg!(debug_assertions) {
