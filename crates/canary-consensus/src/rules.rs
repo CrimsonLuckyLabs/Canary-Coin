@@ -101,8 +101,8 @@ pub const ASERT_RETUNE_HALF_LIFE_MS: u64 = 2 * 60 * 60 * 1000;
 
 /// Mainnet and testnet switch to [`ASERT_RETUNE_HALF_LIFE_MS`] when the median
 /// time of a block's parent and its ten ancestors reaches
-/// 2026-12-27 00:00:00 UTC.
-pub const ASERT_RETUNE_MTP_MS: u64 = 1_798_329_600_000;
+/// 2026-12-25 12:00:00 UTC.
+pub const ASERT_RETUNE_MTP_MS: u64 = 1_798_200_000_000;
 
 /// Mainnet and testnet switch to the difficulty upgrade when the median time
 /// of a block's parent and its ten ancestors reaches 2026-12-24 09:00:00 UTC.

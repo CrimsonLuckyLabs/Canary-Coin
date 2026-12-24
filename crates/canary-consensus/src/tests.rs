@@ -1801,9 +1801,11 @@ fn without_retune(params: &NetworkParams) -> NetworkParams {
 #[test]
 fn asert_retune_is_set_for_mainnet_and_testnet_only() {
     let retune = AsertRetune::launch();
-    // 2026-12-27 00:00:00 UTC is day 20,814 after 1970-01-01.
-    assert_eq!(ASERT_RETUNE_MTP_MS, 20_814 * 86_400_000);
-    assert_eq!(ASERT_RETUNE_MTP_MS, 1_798_329_600_000);
+    // 2026-12-25 12:00:00 UTC is noon of day 20,812 after 1970-01-01,
+    // 27 hours after the difficulty upgrade.
+    assert_eq!(ASERT_RETUNE_MTP_MS, 20_812 * 86_400_000 + 12 * 3_600_000);
+    assert_eq!(ASERT_RETUNE_MTP_MS, 1_798_200_000_000);
+    assert_eq!(ASERT_RETUNE_MTP_MS - DIFFICULTY_UPGRADE_MTP_MS, 27 * 3_600_000);
     assert!(ASERT_RETUNE_MTP_MS > DIFFICULTY_UPGRADE_MTP_MS);
     assert_eq!(retune.activation_mtp_ms, ASERT_RETUNE_MTP_MS);
     assert_eq!(retune.half_life_ms, 2 * 60 * 60 * 1000);
