@@ -1243,8 +1243,11 @@ fn push_header(params: &NetworkParams, headers: &mut Vec<Header>, time: u64) -> 
 #[test]
 fn difficulty_upgrade_is_set_for_mainnet_and_testnet_only() {
     let upgrade = DifficultyUpgrade::launch();
-    // 2026-12-27 00:00:00 UTC is day 20,814 after 1970-01-01.
-    assert_eq!(DIFFICULTY_UPGRADE_MTP_MS, 20_814 * 86_400_000);
+    // 2026-12-24 18:00:00 UTC is day 20,811 after 1970-01-01, plus 18 hours.
+    assert_eq!(
+        DIFFICULTY_UPGRADE_MTP_MS,
+        20_811 * 86_400_000 + 18 * 60 * 60 * 1000
+    );
     assert_eq!(upgrade.activation_mtp_ms, DIFFICULTY_UPGRADE_MTP_MS);
     assert_eq!(
         target_int(&upgrade.target_min),
