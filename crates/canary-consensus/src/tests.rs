@@ -1243,8 +1243,11 @@ fn push_header(params: &NetworkParams, headers: &mut Vec<Header>, time: u64) -> 
 #[test]
 fn difficulty_upgrade_is_set_for_mainnet_and_testnet_only() {
     let upgrade = DifficultyUpgrade::launch();
-    // 2026-12-27 00:00:00 UTC is day 20,814 after 1970-01-01.
-    assert_eq!(DIFFICULTY_UPGRADE_MTP_MS, 20_814 * 86_400_000);
+    // 2026-12-24 09:00:00 UTC is day 20,811 after 1970-01-01, plus 9 hours.
+    assert_eq!(
+        DIFFICULTY_UPGRADE_MTP_MS,
+        20_811 * 86_400_000 + 9 * 60 * 60 * 1000
+    );
     assert_eq!(upgrade.activation_mtp_ms, DIFFICULTY_UPGRADE_MTP_MS);
     assert_eq!(
         target_int(&upgrade.target_min),
@@ -1294,6 +1297,68 @@ fn difficulty_upgrade_leaves_blocks_before_activation_unchanged() {
     assert!(
         capped > 100,
         "the test chain reached the ceiling {capped} times"
+    );
+}
+
+#[test]
+fn difficulty_upgrade_boundary_is_0900_utc_on_24_dec_2026() {
+    // 2026-12-24 09:00:00 UTC.
+    assert_eq!(DIFFICULTY_UPGRADE_MTP_MS, 1_798_102_800_000);
+    assert_eq!(
+        DIFFICULTY_UPGRADE_MTP_MS,
+        20_811 * 86_400_000 + 9 * 60 * 60 * 1000
+    );
+
+    let params = NetworkParams::mainnet_draft();
+    let old = without_upgrade(&params);
+    let activation = DIFFICULTY_UPGRADE_MTP_MS;
+    let old_cap = target_int(&params.target_min);
+    // Fast 8-second blocks so the launch rule is sitting on the old ceiling
+    // when median time past reaches 09:00 UTC.
+    let fast = 8_000u64;
+    let mut headers = vec![header_at(params.genesis_time, 0)];
+    let mut time = activation - 2_500 * fast;
+    while median_time_past(&headers) < activation {
+        let reference = required_work(&old, &headers).unwrap();
+        let work = push_header(&params, &mut headers, time);
+        assert_eq!(
+            work,
+            reference,
+            "parent MTP {} is still before 09:00 UTC",
+            median_time_past(&headers)
+        );
+        time += fast;
+    }
+    // The parent of the next block is the first header whose MTP is at least
+    // 09:00 UTC. One millisecond earlier, the launch rule still applied.
+    assert!(median_time_past(&headers) >= activation);
+    let before_anchor = &headers[..headers.len() - 1];
+    assert!(median_time_past(before_anchor) < activation);
+    assert_eq!(
+        required_work(&params, before_anchor).unwrap(),
+        required_work(&old, before_anchor).unwrap()
+    );
+
+    let anchor = headers.last().unwrap().clone();
+    assert_eq!(anchor.lottery_target, params.target_min);
+    let child = push_header(&params, &mut headers, time);
+    assert_eq!(
+        child.lottery_target, anchor.lottery_target,
+        "the first block after activation keeps the anchor target"
+    );
+    time += fast;
+    for _ in 0..200 {
+        push_header(&params, &mut headers, time);
+        time += fast;
+    }
+    let harder = required_work(&params, &headers).unwrap();
+    assert!(
+        target_int(&harder.lottery_target) < old_cap,
+        "difficulty after the upgrade should be able to exceed 1 in 1,048,576"
+    );
+    assert_eq!(
+        required_work(&old, &headers).unwrap().lottery_target,
+        params.target_min
     );
 }
 
@@ -1656,4 +1721,73 @@ fn difficulty_upgrade_on_a_mined_chain_with_reorgs() {
         required_work(&params, &ancestors).unwrap().lottery_target
     );
     chain.consider(back, genesis_time + 22_000).unwrap();
+}
+
+#[test]
+fn mined_chain_crosses_the_0900_utc_activation_and_rejects_the_old_rule() {
+    let payout = Wallet::new(21).script();
+    let activation = DIFFICULTY_UPGRADE_MTP_MS;
+    let params = upgrade_test_params(activation);
+    // First block jumps from genesis into the hour before the real activation.
+    let start = activation - 30_000;
+    let old_params = without_upgrade(&params);
+    let mut chain = Chain::open(params.clone());
+    let mut old_chain = Chain::open(old_params.clone());
+    let old_cap = target_int(&params.target_min);
+
+    let mut time = start;
+    let mut height = 0u64;
+    let mut hit_cap = false;
+    loop {
+        let new_ancestors = ancestors_of(&chain, &chain.tip());
+        let old_ancestors = ancestors_of(&old_chain, &old_chain.tip());
+        let new_work = required_work(&params, &new_ancestors).unwrap();
+        let old_work = required_work(&old_params, &old_ancestors).unwrap();
+        if new_work != old_work {
+            break;
+        }
+        height += 1;
+        assert!(height < 80, "the two rules never diverged");
+        if median_time_past(&new_ancestors) < activation {
+            assert_eq!(new_work, old_work);
+        }
+        let block = mine_at(&chain, &chain.tip(), &payout, height, time);
+        hit_cap |= block.header.lottery_target == params.target_min;
+        chain.consider(block.clone(), time).unwrap();
+        old_chain.consider(block, time).unwrap();
+        time += 1_000;
+    }
+    assert!(hit_cap, "the launch rule never reached the ceiling");
+    assert!(chain.difficulty_upgrade_anchor().is_some());
+    assert_eq!(chain.tip(), old_chain.tip());
+
+    let new_block = mine_at(&chain, &chain.tip(), &payout, height + 1, time);
+    let old_block = mine_at(&old_chain, &old_chain.tip(), &payout, height + 1, time);
+    assert_ne!(
+        new_block.header.lottery_target,
+        old_block.header.lottery_target
+    );
+    assert!(target_int(&new_block.header.lottery_target) <= old_cap);
+    assert!(matches!(
+        chain.consider(old_block.clone(), old_block.header.time),
+        Err(Error::Message("unexpected work parameters"))
+    ));
+    assert!(matches!(
+        old_chain.consider(new_block.clone(), new_block.header.time),
+        Err(Error::Message("unexpected work parameters"))
+    ));
+    chain.consider(new_block.clone(), time).unwrap();
+
+    // Fast blocks after the split push difficulty past the old cap.
+    time += 1_000;
+    for extra in 0..8u64 {
+        let block = mine_at(&chain, &chain.tip(), &payout, height + 2 + extra, time);
+        chain.consider(block, time).unwrap();
+        time += 1_000;
+    }
+    let after = required_work(&params, &ancestors_of(&chain, &chain.tip())).unwrap();
+    assert!(
+        target_int(&after.lottery_target) < old_cap,
+        "difficulty after the upgrade should be able to exceed the old cap"
+    );
 }

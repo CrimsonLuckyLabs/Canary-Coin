@@ -93,8 +93,8 @@ pub const LAUNCH_LOTTERY_ODDS: u64 = 2_791;
 pub const ASERT_HALF_LIFE_MS: u64 = 8 * 60 * 60 * 1000;
 
 /// Mainnet and testnet switch to the difficulty upgrade when the median time
-/// of a block's parent and its ten ancestors reaches 2026-12-27 00:00:00 UTC.
-pub const DIFFICULTY_UPGRADE_MTP_MS: u64 = 1_798_329_600_000;
+/// of a block's parent and its ten ancestors reaches 2026-12-24 09:00:00 UTC.
+pub const DIFFICULTY_UPGRADE_MTP_MS: u64 = 1_798_102_800_000;
 
 /// A one-time change to the difficulty rule, switched on by median time.
 ///

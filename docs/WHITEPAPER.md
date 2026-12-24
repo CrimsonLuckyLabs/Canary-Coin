@@ -68,7 +68,7 @@ The anchor is height 1, so a past genesis timestamp does not make the first bloc
 
 `target_min` is a ceiling on difficulty. With more hashrate than it expects, the target stays at `target_min`, blocks come faster than `target_spacing_ms`, and the height-1 schedule keeps counting the chain further ahead. Removing the ceiling alone would ask for all of that time back in the next block.
 
-Mainnet and testnet therefore change the rule once, at `DIFFICULTY_UPGRADE_MTP_MS = 1_798_329_600_000` (2026-12-27 00:00:00 UTC). The trigger is the median time past of a block's parent: the same median of the parent and up to ten ancestors that the timestamp rule uses. Median time past never decreases along a valid chain, so once a chain is past the switch it stays past it.
+Mainnet and testnet therefore change the rule once, at `DIFFICULTY_UPGRADE_MTP_MS = 1_798_102_800_000` (2026-12-24 09:00:00 UTC). The trigger is the median time past of a block's parent: the same median of the parent and up to ten ancestors that the timestamp rule uses. Median time past never decreases along a valid chain, so once a chain is past the switch it stays past it.
 
 The upgrade anchor is the first block at height 1 or above whose median time past is at least the activation time. Every block whose parent's median time past is at least the activation time uses ASERT anchored at the upgrade anchor: the anchor's own `lottery_target` and timestamp replace the launch target and the height-1 timestamp, and `height_diff` counts from the anchor. The anchor's child therefore keeps the anchor's target. The new hardest target is the integer 1, so there is no practical ceiling. Blocks before the switch are unchanged. Schedule error from before the anchor is not carried over in either direction.
 
