@@ -66,6 +66,8 @@ struct ParentView {
     /// Height and header of the difficulty upgrade anchor on the parent's
     /// chain, when the upgrade applies to the parent's child.
     upgrade_anchor: Option<(u64, Header)>,
+    /// The same for the ASERT retune.
+    retune_anchor: Option<(u64, Header)>,
 }
 
 pub struct Chain {
@@ -169,6 +171,14 @@ impl Chain {
         self.parent_view(&self.tip)
             .ok()
             .and_then(|view| view.upgrade_anchor.map(|(height, _)| height))
+    }
+
+    /// Height of the ASERT retune anchor on the canonical chain, when the
+    /// retune applies to the next block.
+    pub fn asert_retune_anchor(&self) -> Option<u64> {
+        self.parent_view(&self.tip)
+            .ok()
+            .and_then(|view| view.retune_anchor.map(|(height, _)| height))
     }
 
     pub fn tip_time(&self) -> u64 {
@@ -293,6 +303,9 @@ impl Chain {
             view.parent_height,
             view.anchor.as_ref(),
             view.upgrade_anchor
+                .as_ref()
+                .map(|(height, header)| (*height, header)),
+            view.retune_anchor
                 .as_ref()
                 .map(|(height, header)| (*height, header)),
             &view.recent[view.recent.len() - 1],
@@ -707,6 +720,9 @@ impl Chain {
             view.upgrade_anchor
                 .as_ref()
                 .map(|(height, header)| (*height, header)),
+            view.retune_anchor
+                .as_ref()
+                .map(|(height, header)| (*height, header)),
             parent,
         )?;
         if header.dimension != expect.dimension
@@ -1030,32 +1046,49 @@ impl Chain {
             return Err(Error::BadParent);
         }
         let parent_height = parent_height.ok_or(Error::BadParent)?;
-        let upgrade_anchor = self.upgrade_anchor(parent_height, &recent_rev, &walked)?;
+        let upgrade_anchor = match self.params.difficulty_upgrade {
+            Some(upgrade) => self.mtp_anchor(
+                parent_height,
+                &recent_rev,
+                &walked,
+                upgrade.activation_mtp_ms,
+            )?,
+            None => None,
+        };
+        let retune_anchor = match self.params.asert_retune {
+            Some(retune) => self.mtp_anchor(
+                parent_height,
+                &recent_rev,
+                &walked,
+                retune.activation_mtp_ms,
+            )?,
+            None => None,
+        };
         Ok(ParentView {
             recent: recent_rev,
             parent_height,
             anchor,
             upgrade_anchor,
+            retune_anchor,
         })
     }
 
-    /// The difficulty upgrade anchor on a chain whose tip is `parent`, when
-    /// the upgrade applies to `parent`'s child. `recent` ends at the parent
-    /// and `walked` lists hashes from the parent back to a canonical block.
+    /// The anchor of a median-time switch (the difficulty upgrade or the
+    /// ASERT retune) on a chain whose tip is `parent`, when the switch applies
+    /// to `parent`'s child. `recent` ends at the parent and `walked` lists
+    /// hashes from the parent back to a canonical block.
     ///
     /// Median time past never decreases along a chain of valid blocks, so the
     /// anchor (the lowest height at or above 1 whose median time past reaches
-    /// the activation time) is found by binary search over heights.
-    fn upgrade_anchor(
+    /// `activation_mtp_ms`) is found by binary search over heights.
+    fn mtp_anchor(
         &self,
         parent_height: u64,
         recent: &[Header],
         walked: &[Hash],
+        activation_mtp_ms: u64,
     ) -> Result<Option<(u64, Header)>, Error> {
-        let Some(upgrade) = self.params.difficulty_upgrade else {
-            return Ok(None);
-        };
-        if parent_height == 0 || median_time_past(recent) < upgrade.activation_mtp_ms {
+        if parent_height == 0 || median_time_past(recent) < activation_mtp_ms {
             return Ok(None);
         }
         let header_at = |height: u64| -> Result<&Header, Error> {
@@ -1077,7 +1110,7 @@ impl Chain {
         let (mut low, mut high) = (1u64, parent_height);
         while low < high {
             let mid = low + (high - low) / 2;
-            if mtp_at(mid)? >= upgrade.activation_mtp_ms {
+            if mtp_at(mid)? >= activation_mtp_ms {
                 high = mid;
             } else {
                 low = mid + 1;

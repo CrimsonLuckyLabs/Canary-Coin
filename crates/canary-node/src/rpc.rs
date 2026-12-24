@@ -196,6 +196,15 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
                     "anchor_height": anchor,
                 })
             });
+            let retune = chain.params().asert_retune.map(|retune| {
+                let anchor = chain.asert_retune_anchor();
+                json!({
+                    "activation_mtp_ms": retune.activation_mtp_ms,
+                    "half_life_ms": retune.half_life_ms,
+                    "active": anchor.is_some(),
+                    "anchor_height": anchor,
+                })
+            });
             Ok(json!({
                 "network": chain.params().name,
                 "ticker": TICKER,
@@ -206,6 +215,7 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
                 "relay_fee": format_feathers(chain.params().relay_fee_feathers_per_byte),
                 "save_error": shared.save_error.lock().unwrap().clone(),
                 "difficulty_upgrade": upgrade,
+                "asert_retune": retune,
             }))
         }
         "getbestblockhash" => Ok(json!(hex::encode(shared.chain.lock().unwrap().tip().0))),

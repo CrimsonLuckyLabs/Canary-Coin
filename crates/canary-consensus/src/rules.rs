@@ -92,6 +92,18 @@ pub const LAUNCH_LOTTERY_ODDS: u64 = 2_791;
 /// long enough that one lucky block does not move the target.
 pub const ASERT_HALF_LIFE_MS: u64 = 8 * 60 * 60 * 1000;
 
+/// ASERT half-life from [`AsertRetune`]. A doubling or halving of hashrate is
+/// absorbed over 2 hours instead of 8, so block times return to 2 minutes
+/// more than twice as fast after a large miner joins or leaves. Over a day
+/// the average is 120 seconds either way. A block timestamped at the 2-hour
+/// future limit makes only the next block's target 2× easier.
+pub const ASERT_RETUNE_HALF_LIFE_MS: u64 = 2 * 60 * 60 * 1000;
+
+/// Mainnet and testnet switch to [`ASERT_RETUNE_HALF_LIFE_MS`] when the median
+/// time of a block's parent and its ten ancestors reaches
+/// 2026-12-25 12:00:00 UTC.
+pub const ASERT_RETUNE_MTP_MS: u64 = 1_798_200_000_000;
+
 /// Mainnet and testnet switch to the difficulty upgrade when the median time
 /// of a block's parent and its ten ancestors reaches 2026-12-24 09:00:00 UTC.
 pub const DIFFICULTY_UPGRADE_MTP_MS: u64 = 1_798_102_800_000;
@@ -132,6 +144,35 @@ impl DifficultyUpgrade {
         Self {
             activation_mtp_ms: DIFFICULTY_UPGRADE_MTP_MS,
             target_min: hardest,
+        }
+    }
+}
+
+/// A second change to the difficulty rule, switched on by median time after
+/// [`DifficultyUpgrade`]: ASERT keeps its 2-minute spacing but uses
+/// `half_life_ms`.
+///
+/// It is anchored again in the same way as the upgrade: at the first block at
+/// height 1 or above whose median time past is at least `activation_mtp_ms`.
+/// Its child uses the anchor's own target, so nothing jumps at the switch,
+/// and later blocks follow ASERT from the anchor's target and timestamp. The
+/// hardest target stays [`DifficultyUpgrade::target_min`]. A network with a
+/// retune must also have the upgrade, with an earlier activation time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AsertRetune {
+    /// A block follows the retune when its parent's median time past is at
+    /// least this, in milliseconds.
+    pub activation_mtp_ms: u64,
+    /// ASERT half-life from the retune anchor on.
+    pub half_life_ms: u64,
+}
+
+impl AsertRetune {
+    /// The retune used by mainnet and testnet.
+    pub fn launch() -> Self {
+        Self {
+            activation_mtp_ms: ASERT_RETUNE_MTP_MS,
+            half_life_ms: ASERT_RETUNE_HALF_LIFE_MS,
         }
     }
 }
@@ -250,6 +291,9 @@ pub struct NetworkParams {
     pub target_max: Hash,
     /// Later difficulty rule. `None` keeps the launch rule forever.
     pub difficulty_upgrade: Option<DifficultyUpgrade>,
+    /// Shorter ASERT half-life after the upgrade. `None` keeps
+    /// [`ASERT_HALF_LIFE_MS`].
+    pub asert_retune: Option<AsertRetune>,
     /// A block timestamp more than this far ahead of the node's clock is rejected.
     pub max_future_ms: u64,
     pub genesis_time: u64,
@@ -318,6 +362,7 @@ impl NetworkParams {
         p.rpc_port = TESTNET_RPC_PORT;
         p.honeypot_public = test_honeypot_keys(TESTNET_ID);
         p.difficulty_upgrade = Some(DifficultyUpgrade::launch());
+        p.asert_retune = Some(AsertRetune::launch());
         p.launchable = true;
         p
     }
@@ -328,6 +373,7 @@ impl NetworkParams {
         p.rpc_port = MAINNET_RPC_PORT;
         p.honeypot_public = MAINNET_HONEYPOT_PUBLIC.map(|key| key.to_vec());
         p.difficulty_upgrade = Some(DifficultyUpgrade::launch());
+        p.asert_retune = Some(AsertRetune::launch());
         p.launchable =
             !MAINNET_HEADLINE.contains("PLACEHOLDER") && p.honeypot_keys_configured();
         p
@@ -383,6 +429,7 @@ impl NetworkParams {
             target_min,
             target_max,
             difficulty_upgrade: None,
+            asert_retune: None,
             max_future_ms: 2 * 60 * 60 * 1000,
             genesis_time: 1_735_689_600_000,
             red_num: SVP_RED_NUM,
@@ -705,21 +752,31 @@ pub fn required_work(params: &NetworkParams, ancestors: &[Header]) -> Result<Wor
     } else {
         None
     };
-    let upgrade_anchor = params.difficulty_upgrade.and_then(|upgrade| {
-        if parent_height == 0 || median_time_past(ancestors) < upgrade.activation_mtp_ms {
-            return None;
-        }
-        (1..ancestors.len())
-            .find(|&i| median_time_past(&ancestors[..=i]) >= upgrade.activation_mtp_ms)
-            .map(|i| (i as u64, &ancestors[i]))
-    });
+    let upgrade_anchor = params
+        .difficulty_upgrade
+        .and_then(|upgrade| mtp_anchor(ancestors, upgrade.activation_mtp_ms));
+    let retune_anchor = params
+        .asert_retune
+        .and_then(|retune| mtp_anchor(ancestors, retune.activation_mtp_ms));
     required_work_for(
         params,
         parent_height,
         anchor,
         upgrade_anchor,
+        retune_anchor,
         ancestors.last().expect("ancestors is not empty"),
     )
+}
+
+/// The first header at height 1 or above whose median time past is at least
+/// `activation_mtp_ms`, when the parent (`ancestors.last()`) has reached it.
+fn mtp_anchor(ancestors: &[Header], activation_mtp_ms: u64) -> Option<(u64, &Header)> {
+    if ancestors.len() < 2 || median_time_past(ancestors) < activation_mtp_ms {
+        return None;
+    }
+    (1..ancestors.len())
+        .find(|&i| median_time_past(&ancestors[..=i]) >= activation_mtp_ms)
+        .map(|i| (i as u64, &ancestors[i]))
 }
 
 /// Work required of the child of a block at `parent_height`.
@@ -731,11 +788,15 @@ pub fn required_work(params: &NetworkParams, ancestors: &[Header]) -> Result<Wor
 /// applies to the child: the network has an upgrade, `parent_height` is at
 /// least 1, and the parent's median time past is at least
 /// `activation_mtp_ms`. Otherwise it is `None`.
+///
+/// `retune_anchor` is the same for [`NetworkParams::asert_retune`] (see
+/// [`AsertRetune`]). When it is given it takes precedence.
 pub fn required_work_for(
     params: &NetworkParams,
     parent_height: u64,
     anchor: Option<&Header>,
     upgrade_anchor: Option<(u64, &Header)>,
+    retune_anchor: Option<(u64, &Header)>,
     parent: &Header,
 ) -> Result<WorkParams, Error> {
     let fixed = WorkParams {
@@ -745,6 +806,29 @@ pub fn required_work_for(
     };
     if parent_height == 0 {
         return Ok(fixed);
+    }
+    if let Some((anchor_height, retune_anchor)) = retune_anchor {
+        let retune = params.asert_retune.ok_or(Error::BadParent)?;
+        let upgrade = params.difficulty_upgrade.ok_or(Error::BadParent)?;
+        if anchor_height == 0 || upgrade_anchor.is_none() {
+            return Err(Error::BadParent);
+        }
+        let height_diff = parent_height
+            .checked_sub(anchor_height)
+            .ok_or(Error::BadParent)?;
+        return Ok(WorkParams {
+            lottery_target: asert_target(
+                &retune_anchor.lottery_target,
+                parent.time,
+                retune_anchor.time,
+                height_diff,
+                params.target_spacing_ms,
+                retune.half_life_ms,
+                &upgrade.target_min,
+                &params.target_max,
+            ),
+            ..fixed
+        });
     }
     if let Some((anchor_height, upgrade_anchor)) = upgrade_anchor {
         let upgrade = params.difficulty_upgrade.ok_or(Error::BadParent)?;
