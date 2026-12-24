@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "canary-cli"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "canary-consensus",
  "canary-crypto",
@@ -650,7 +650,7 @@ dependencies = [
 
 [[package]]
 name = "canary-consensus"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "canary-crypto",
  "canary-pow",
@@ -661,7 +661,7 @@ dependencies = [
 
 [[package]]
 name = "canary-crypto"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aead",
  "aes",
@@ -684,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "canary-desktop"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "canary-consensus",
  "canary-node",
@@ -698,7 +698,7 @@ dependencies = [
 
 [[package]]
 name = "canary-ffi"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "canary-consensus",
  "canary-pow",
@@ -707,7 +707,7 @@ dependencies = [
 
 [[package]]
 name = "canary-mempool"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "canary-consensus",
  "canary-crypto",
@@ -716,7 +716,7 @@ dependencies = [
 
 [[package]]
 name = "canary-miner"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "canary-consensus",
  "canary-primitives",
@@ -725,7 +725,7 @@ dependencies = [
 
 [[package]]
 name = "canary-node"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "canary-consensus",
  "canary-crypto",
@@ -744,7 +744,7 @@ dependencies = [
 
 [[package]]
 name = "canary-p2p"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "canary-primitives",
  "cbor4ii",
@@ -756,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "canary-pow"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "canary-primitives",
  "hex",
@@ -766,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "canary-primitives"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "blake3",
  "hex",
@@ -775,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "canary-storage"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "canary-consensus",
  "canary-crypto",
@@ -786,7 +786,7 @@ dependencies = [
 
 [[package]]
 name = "canary-wallet"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "canary-consensus",
  "canary-crypto",

@@ -1153,6 +1153,7 @@ h2 {
   font-size: 0.82rem;
   line-height: 1.4;
 }
+.fork-note p + p { margin-top: 0.35rem; }
 
 #explorer, #ladder, #blocks, #mempool, #pool, #about, #specs, #start, #detail {
   scroll-margin-top: calc(var(--header-h) + 10px);

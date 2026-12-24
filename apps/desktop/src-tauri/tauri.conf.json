@@ -1,6 +1,6 @@
 {
   "productName": "Canary",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "identifier": "dev.canary.wallet",
   "build": {
     "frontendDist": "../dist",

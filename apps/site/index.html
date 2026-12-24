@@ -16,7 +16,7 @@
   <meta name="twitter:title" content="Canary · $CANARY explorer">
   <meta name="twitter:description" content="Canary ($CANARY) is a post-quantum proof-of-work cryptocurrency. Live mainnet explorer: height, supply, lattice difficulty, quantum ladder, blocks, mempool, and community pool mining.">
   <meta name="twitter:image" content="og.png">
-  <link rel="stylesheet" href="styles.css?v=9">
+  <link rel="stylesheet" href="styles.css?v=10">
   <script src="explorer.js?v=8" defer></script>
 </head>
 <body>
@@ -152,7 +152,7 @@
         <section class="hero chart-card">
           <p class="eyebrow">Difficulty</p>
           <p class="odds" id="ex-odds-hero"></p>
-          <p class="stat-basis">ASERT retarget · 8-hour half-life · 2-minute target</p>
+          <p class="stat-basis">ASERT retarget · 8-hour half-life until 25 Dec 12:00 UTC, then 2 hours · 2-minute target</p>
           <svg id="ex-chart" viewBox="0 0 320 86" role="img" aria-label="Mining difficulty"></svg>
         </section>
 
@@ -289,7 +289,7 @@
           <dl class="specs">
             <div><dt>Ticker / unit</dt><dd>$CANARY · 1 CANARY = 100,000,000 feathers</dd></div>
             <div><dt>Proof of work</dt><dd>Lattice PoW, mainnet dimension 16, f = 1600. Launch lottery 1 in 2,791.</dd></div>
-            <div><dt>Block target</dt><dd>2 minutes on mainnet. ASERT difficulty, 8-hour half-life, anchored at height 1 and again at the 2026-12-24 09:00 UTC difficulty upgrade.</dd></div>
+            <div><dt>Block target</dt><dd>2 minutes on mainnet. ASERT difficulty, 8-hour half-life, anchored at height 1 and again at the 2026-12-24 09:00 UTC difficulty upgrade. From 2026-12-25 12:00 UTC the half-life is 2 hours.</dd></div>
             <div><dt>Maturity</dt><dd>Coinbase outputs mature after 100 blocks.</dd></div>
             <div><dt>Launch subsidy</dt><dd>10 CANARY main subsidy plus a 0.3 CANARY tail at every height. Main subsidy halves every 1,050,000 blocks by integer right shift.</dd></div>
             <div><dt>Main supply sum</dt><dd>20,999,999.8635 CANARY across every halving era. The tail is separate and uncapped.</dd></div>
@@ -336,7 +336,8 @@ canary node --mine --threads 3 --eco --payout &lt;address&gt; --datadir .canary<
       <p>Prebuilt desktop apps (macOS and Windows) and CLI binaries are published on GitHub Releases. Installers are currently unsigned, so macOS Gatekeeper or Windows SmartScreen may show a warning on first launch. Download directly from the official GitHub Releases page.</p>
     </section>
     <section class="quiet fork-note">
-      <p>Scheduled difficulty upgrade (hard fork) at 09:00 UTC on 24 Dec 2026. Node operators and miners should upgrade before then: <a href="https://github.com/CrimsonLuckyLabs/Canary-Coin/releases">GitHub Releases</a>.</p>
+      <p>Scheduled ASERT retune (hard fork) at 12:00 UTC on 25 Dec 2026. Node, miner, wallet, and desktop users must upgrade before then: <a href="https://github.com/CrimsonLuckyLabs/Canary-Coin/releases">GitHub Releases</a>.</p>
+      <p>The difficulty upgrade (hard fork) activated at 09:00 UTC on 24 Dec 2026.</p>
     </section>
     </div>
 
