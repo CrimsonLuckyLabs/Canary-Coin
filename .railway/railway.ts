@@ -10,7 +10,9 @@ import { defineRailway, project, service, volume } from "railway/iac";
 // The seed image entrypoint is `canary node --network mainnet --listen-public`.
 // RPC stays on 127.0.0.1:18621 and is not published. The seed also listens
 // on 18622 for a read-only explorer. The site shows it only when
-// EXPLORER_UPSTREAM points at that port. The headline and honeypot
+// EXPLORER_UPSTREAM points at that port. EXPLORER_UPSTREAM_BACKUP, when
+// set, is tried if the primary explorer refuses the connection or returns
+// 502/503/504. The headline and honeypot
 // public keys are pinned in the source this image would copy. This file has
 // not been applied, and the seed has not been deployed.
 //

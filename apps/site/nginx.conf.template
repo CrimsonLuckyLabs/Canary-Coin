@@ -33,6 +33,8 @@ http {
     listen __PORT__;
     server_name _;
     root /usr/share/nginx/html;
+    # Named backup locations are reached with error_page after a primary 502.
+    recursive_error_pages on;
     include /tmp/explorer-api.snippet;
 
     location = /version.json {
