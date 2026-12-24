@@ -74,6 +74,16 @@ The upgrade anchor is the first block at height 1 or above whose median time pas
 
 Nodes without the upgrade expect the launch rule after the switch and reject blocks that follow the upgrade; upgraded nodes reject blocks that do not. Every node and miner on the network needs the upgrade before the switch. Devnet has no upgrade. `getblockchaininfo` reports `difficulty_upgrade` with the activation time, the tip's median time past, and the anchor height once active.
 
+### ASERT retune
+
+An 8-hour half-life absorbs a doubling or halving of hashrate over 8 hours of schedule error. On a young network where one miner can bring most of the hashrate, that is slow: when a miner with 4/5 of the hashrate leaves, blocks stay well above 2 minutes for more than a day.
+
+Mainnet and testnet therefore shorten the half-life once more, to `ASERT_RETUNE_HALF_LIFE_MS = 2 * 60 * 60 * 1000` (2 hours), at `ASERT_RETUNE_MTP_MS = 1_798_329_600_000` (2026-12-27 00:00:00 UTC). The trigger and the anchor work as for the difficulty upgrade: the retune anchor is the first block at height 1 or above whose median time past is at least the activation time, its child keeps the anchor's target, and later blocks use ASERT from the anchor's target and timestamp with the 2-hour half-life. The hardest target stays the integer 1. Blocks before the switch are unchanged.
+
+With constant hashrate either half-life settles on exactly 120 seconds, and the daily average stays within about 2 seconds of it. Individual blocks still vary, because finding a block is random. What changes is how quickly the average returns to 2 minutes after a large change in hashrate. In the deterministic simulation in the tests, blocks are back within 10% of 2 minutes after a 5x drop in 10 hours instead of 24. A block timestamped at the two-hour future limit makes only the next block's target 2x easier (1.19x with 8 hours).
+
+Nodes without the retune reject blocks after the switch, so every node and miner needs it before then. Devnet has no retune. `getblockchaininfo` reports `asert_retune` with the activation time, the half-life, and the anchor height once active.
+
 A header must be strictly later than its parent and strictly later than the median of the last 11 ancestor timestamps (or of every ancestor, when fewer than 11 exist). It must be no more than `max_future_ms` (two hours) ahead of the node's clock.
 
 ## Money and supply

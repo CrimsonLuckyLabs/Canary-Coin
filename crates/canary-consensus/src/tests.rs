@@ -1791,3 +1791,278 @@ fn mined_chain_crosses_the_0900_utc_activation_and_rejects_the_old_rule() {
         "difficulty after the upgrade should be able to exceed the old cap"
     );
 }
+
+fn without_retune(params: &NetworkParams) -> NetworkParams {
+    let mut old = params.clone();
+    old.asert_retune = None;
+    old
+}
+
+#[test]
+fn asert_retune_is_set_for_mainnet_and_testnet_only() {
+    let retune = AsertRetune::launch();
+    // 2026-12-27 00:00:00 UTC is day 20,814 after 1970-01-01.
+    assert_eq!(ASERT_RETUNE_MTP_MS, 20_814 * 86_400_000);
+    assert_eq!(ASERT_RETUNE_MTP_MS, 1_798_329_600_000);
+    assert!(ASERT_RETUNE_MTP_MS > DIFFICULTY_UPGRADE_MTP_MS);
+    assert_eq!(retune.activation_mtp_ms, ASERT_RETUNE_MTP_MS);
+    assert_eq!(retune.half_life_ms, 2 * 60 * 60 * 1000);
+    assert_eq!(ASERT_RETUNE_HALF_LIFE_MS, retune.half_life_ms);
+    assert_eq!(NetworkParams::mainnet_draft().asert_retune, Some(retune));
+    assert_eq!(NetworkParams::testnet().asert_retune, Some(retune));
+    assert_eq!(NetworkParams::devnet().asert_retune, None);
+}
+
+#[test]
+fn asert_retune_switches_without_a_jump_and_then_uses_two_hours() {
+    let mut params = NetworkParams::mainnet_draft();
+    // Bring the retune close to the upgrade so the test chain stays short.
+    let upgrade_at = DIFFICULTY_UPGRADE_MTP_MS;
+    let retune_at = upgrade_at + 60 * 60 * 1000;
+    params.asert_retune = Some(AsertRetune {
+        activation_mtp_ms: retune_at,
+        half_life_ms: ASERT_RETUNE_HALF_LIFE_MS,
+    });
+    let old = without_retune(&params);
+    let upgrade = params.difficulty_upgrade.unwrap();
+    let spacing = params.target_spacing_ms;
+    // 66-second blocks, as on mainnet the day after the upgrade.
+    let step = 66_000u64;
+    let mut headers = vec![header_at(params.genesis_time, 0)];
+    let mut time = upgrade_at - 40 * step;
+    while median_time_past(&headers) < retune_at {
+        let reference = required_work(&old, &headers).unwrap();
+        let work = push_header(&params, &mut headers, time);
+        assert_eq!(
+            work,
+            reference,
+            "height {} is before the retune",
+            headers.len() - 1
+        );
+        time += step;
+    }
+    // The parent of the next block is the first header whose median time past
+    // reaches the retune, so it is the anchor, and its child keeps its target.
+    let anchor_height = headers.len() as u64 - 1;
+    let anchor = headers.last().unwrap().clone();
+    assert!(median_time_past(&headers[..headers.len() - 1]) < retune_at);
+    let child = push_header(&params, &mut headers, time);
+    assert_eq!(child.lottery_target, anchor.lottery_target);
+    time += step;
+
+    let mut differs = false;
+    for _ in 0..200 {
+        let parent = headers.last().unwrap();
+        let expect = asert_target(
+            &anchor.lottery_target,
+            parent.time,
+            anchor.time,
+            headers.len() as u64 - 1 - anchor_height,
+            spacing,
+            ASERT_RETUNE_HALF_LIFE_MS,
+            &upgrade.target_min,
+            &params.target_max,
+        );
+        let reference = required_work(&old, &headers).unwrap();
+        let work = push_header(&params, &mut headers, time);
+        assert_eq!(work.lottery_target, expect);
+        differs |= work.lottery_target != reference.lottery_target;
+        // Blocks come faster than 2 minutes, so the retune is harder than
+        // the 8-hour rule from the same chain.
+        assert!(target_int(&work.lottery_target) <= target_int(&reference.lottery_target));
+        time += step;
+    }
+    assert!(differs, "the retune never changed a target");
+}
+
+/// Deterministic ASERT run with a chosen half-life. Returns block intervals.
+fn simulate_half_life(
+    params: &NetworkParams,
+    half_life_ms: u64,
+    phases: &[(u64, u64, u64)],
+) -> Vec<u64> {
+    let anchor = params.initial_target;
+    let spacing = params.target_spacing_ms;
+    let mut parent_time = 5_000_000u64;
+    let anchor_time = parent_time;
+    let mut out = Vec::new();
+    for &(count, hr_num, hr_den) in phases {
+        for _ in 0..count {
+            let target = asert_target(
+                &anchor,
+                parent_time,
+                anchor_time,
+                out.len() as u64,
+                spacing,
+                half_life_ms,
+                &target_one_in(1 << 40),
+                &params.target_max,
+            );
+            let dt = deterministic_interval_ms(spacing, &anchor, &target, hr_num, hr_den);
+            parent_time = parent_time.saturating_add(dt);
+            out.push(dt);
+        }
+    }
+    out
+}
+
+/// Hours from the start of `from` until the block interval is within 10% of
+/// the 2-minute spacing.
+fn hours_until_on_spacing(intervals: &[u64], from: usize, spacing: u64) -> u64 {
+    let mut spent = 0u64;
+    for dt in &intervals[from..] {
+        if dt * 10 >= spacing * 9 && dt * 10 <= spacing * 11 {
+            return spent / (60 * 60 * 1000);
+        }
+        spent += dt;
+    }
+    u64::MAX
+}
+
+#[test]
+fn asert_retune_recovers_from_hashrate_swings_more_than_twice_as_fast() {
+    let params = NetworkParams::mainnet_draft();
+    let spacing = params.target_spacing_ms;
+    for (label, phases) in [
+        ("5x drop", [(300u64, 5u64, 1u64), (3_000, 1, 1)]),
+        ("5x jump", [(300, 1, 1), (6_000, 5, 1)]),
+        ("1.8x jump", [(300, 1, 1), (6_000, 9, 5)]),
+    ] {
+        let slow = simulate_half_life(&params, ASERT_HALF_LIFE_MS, &phases);
+        let fast = simulate_half_life(&params, ASERT_RETUNE_HALF_LIFE_MS, &phases);
+        let slow_hours = hours_until_on_spacing(&slow, 300, spacing);
+        let fast_hours = hours_until_on_spacing(&fast, 300, spacing);
+        eprintln!("{label}: 8h half-life {slow_hours} h, 2h half-life {fast_hours} h");
+        assert!(
+            fast_hours * 2 < slow_hours,
+            "{label}: {fast_hours} h vs {slow_hours} h"
+        );
+        // Both settle on 2 minutes once the hashrate is steady.
+        for last in [*fast.last().unwrap(), *slow.last().unwrap()] {
+            assert!(
+                last.abs_diff(spacing) * 100 <= spacing,
+                "{label}: last interval {last} ms"
+            );
+        }
+    }
+}
+
+/// Devnet with 1-second spacing, a 1-in-8 start, the upgrade, and a retune
+/// with a 4-second half-life, for mined chains. Blocks in these tests come on
+/// schedule or slower, so the target never gets harder and mining stays quick.
+fn retune_test_params(upgrade_mtp_ms: u64, retune_mtp_ms: u64) -> NetworkParams {
+    let mut params = NetworkParams::devnet();
+    params.target_spacing_ms = 1_000;
+    params.initial_target = target_one_in(8);
+    params.difficulty_upgrade = Some(DifficultyUpgrade {
+        activation_mtp_ms: upgrade_mtp_ms,
+        target_min: target_one_in(1 << 40),
+    });
+    params.asert_retune = Some(AsertRetune {
+        activation_mtp_ms: retune_mtp_ms,
+        half_life_ms: 4_000,
+    });
+    params
+}
+
+fn first_anchor(headers: &[Header], activation_mtp_ms: u64) -> u64 {
+    (1..headers.len())
+        .find(|&i| median_time_past(&headers[..=i]) >= activation_mtp_ms)
+        .unwrap() as u64
+}
+
+#[test]
+fn asert_retune_on_a_mined_chain_with_a_side_branch() {
+    let payout = Wallet::new(22).script();
+    let genesis_time = NetworkParams::devnet().genesis_time;
+    let upgrade_at = genesis_time + 12_000;
+    let retune_at = genesis_time + 40_000;
+    let params = retune_test_params(upgrade_at, retune_at);
+    let old_params = without_retune(&params);
+    let mut chain = Chain::open(params.clone());
+    let mut old_chain = Chain::open(old_params.clone());
+    let check = |chain: &Chain, block: &Block, rules: &NetworkParams| {
+        let ancestors = ancestors_of(chain, &block.header.prev);
+        let expect = required_work(rules, &ancestors).unwrap();
+        assert_eq!(block.header.lottery_target, expect.lottery_target);
+    };
+    // One block a second, on schedule: median time past at height h (h >= 10)
+    // is the time of height h - 5, so the upgrade anchor is 17 and the retune
+    // anchor 45. After the retune anchor, blocks are 1.25 s apart, behind
+    // schedule, so the 4-second half-life makes them easier while the
+    // 8-hour rule hardly moves.
+    let time_at = |height: u64| {
+        if height <= 45 {
+            genesis_time + height * 1_000
+        } else {
+            genesis_time + 45_000 + (height - 45) * 1_250
+        }
+    };
+    let mut old_rejected = false;
+    for height in 1..=60u64 {
+        let tip = chain.tip();
+        let time = time_at(height);
+        let block = mine_at(&chain, &tip, &payout, height, time);
+        check(&chain, &block, &params);
+        if height <= 46 {
+            // Until the retune anchor's child, both rules agree.
+            check(&chain, &block, &old_params);
+            old_chain.consider(block.clone(), time).unwrap();
+        } else if !old_rejected {
+            // A node without the retune refuses the first block that differs.
+            old_rejected = old_chain.consider(block.clone(), time).is_err();
+        }
+        chain.consider(block, time).unwrap();
+    }
+    assert!(
+        old_rejected,
+        "a node without the retune accepted every block"
+    );
+    let main = ancestors_of(&chain, &chain.tip());
+    assert_eq!(first_anchor(&main, upgrade_at), 17);
+    assert_eq!(first_anchor(&main, retune_at), 45);
+    assert_eq!(chain.difficulty_upgrade_anchor(), Some(17));
+    assert_eq!(chain.asert_retune_anchor(), Some(45));
+    assert_eq!(old_chain.asert_retune_anchor(), None);
+    let anchor = chain
+        .block(&chain.canon_hashes()[45])
+        .unwrap()
+        .header
+        .clone();
+    let child = chain
+        .block(&chain.canon_hashes()[46])
+        .unwrap()
+        .header
+        .clone();
+    assert_eq!(child.lottery_target, anchor.lottery_target);
+    let tip = chain.block(&chain.tip()).unwrap().header.clone();
+    assert!(target_int(&tip.lottery_target) > target_int(&anchor.lottery_target));
+
+    // Chain builds templates on its own tip only, so a side branch from
+    // height 30 (before the retune anchor) is mined on a copy. Its blocks are
+    // 2 s apart, so it reaches the retune later and has its own anchor.
+    let mut copy = Chain::open(params.clone());
+    for hash in chain.canon_hashes().iter().skip(1).take(30) {
+        let block = chain.block(hash).unwrap().clone();
+        copy.consider(block.clone(), block.header.time).unwrap();
+    }
+    let mut parent = copy.tip();
+    let mut time = genesis_time + 30_000;
+    for n in 0..20u64 {
+        time += 2_000;
+        let block = mine_at(&copy, &parent, &payout, 5_000 + n, time);
+        check(&copy, &block, &params);
+        parent = block.hash();
+        copy.consider(block.clone(), time).unwrap();
+        // The main chain stores it as a side branch and checks its target
+        // against the branch's own anchor.
+        chain.consider(block, time).unwrap();
+    }
+    let branch = ancestors_of(&copy, &parent);
+    let branch_anchor = first_anchor(&branch, retune_at);
+    assert_eq!(copy.asert_retune_anchor(), Some(branch_anchor));
+    assert!(
+        branch_anchor > 30 && branch_anchor != 45,
+        "branch anchor {branch_anchor}"
+    );
+}
