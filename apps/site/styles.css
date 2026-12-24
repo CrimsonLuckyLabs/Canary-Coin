@@ -1049,6 +1049,7 @@ h2 {
 }
 
 .pool-lead a,
+.pool-community a,
 .fold-body a:not(.get-links a) {
   color: var(--bird);
 }
@@ -1127,6 +1128,20 @@ h2 {
 
 .pool-links {
   margin-top: 0.9rem;
+}
+
+.pool-community {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.15rem 0.85rem;
+  margin: 0.45rem 0 0;
+  color: var(--muted);
+  font-size: 0.82rem;
+  line-height: 1.4;
+}
+
+.pool-community a {
+  white-space: nowrap;
 }
 
 .quiet { margin-top: 1.2rem; }
