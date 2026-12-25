@@ -373,8 +373,21 @@ fn received_by_address(
             "Address not found in wallet",
         ));
     }
-    let minconf = minconf.as_u64().unwrap_or(1);
-    let include_immature = immature.as_bool().unwrap_or(false);
+    let minconf = match minconf {
+        Value::Null => 1,
+        value => value
+            .as_u64()
+            .ok_or_else(|| RpcError::new(RPC_TYPE_ERROR, "minconf must be a number"))?,
+    };
+    let include_immature = match immature {
+        Value::Null => false,
+        value => value.as_bool().ok_or_else(|| {
+            RpcError::new(
+                RPC_TYPE_ERROR,
+                "include_immature_coinbase must be true or false",
+            )
+        })?,
+    };
     let chain = shared.chain.lock().unwrap();
     let tip = chain.height();
     let mut total = 0u64;
@@ -639,6 +652,11 @@ fn wallet_passphrase(
     shared.unlock_wallet(&password, "").map_err(|err| {
         if err == "no wallet" {
             no_wallet()
+        } else if err.contains("passphrase does not match") {
+            RpcError::new(
+                RPC_WALLET_PASSPHRASE_INCORRECT,
+                "This wallet also has a BIP39 passphrase; unlock it with unlock \"password\" \"passphrase\".",
+            )
         } else if err.starts_with("wrong password") || err.contains("passphrase") {
             RpcError::new(
                 RPC_WALLET_PASSPHRASE_INCORRECT,

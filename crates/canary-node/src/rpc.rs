@@ -252,6 +252,9 @@ fn dispatch(shared: &Shared, req: &Value) -> Value {
 }
 
 fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError> {
+    // A `walletpassphrase` timeout holds to the second, not to the next
+    // auto-lock tick.
+    shared.lock_if_deadline_due();
     if let Some(result) = crate::rpc_btc::call(shared, method, params) {
         return result;
     }

@@ -757,6 +757,15 @@ impl Shared {
     /// Locks the wallet once a `walletpassphrase` timeout has passed. Read
     /// while the wallet is held, like `lock_if_idle`, so a fresh unlock is
     /// never undone by an old deadline.
+    /// [`Self::lock_if_deadline_passed`], but takes the wallet only once the
+    /// deadline has passed, so RPC calls never wait on an unlock in progress.
+    pub(crate) fn lock_if_deadline_due(&self) {
+        let due = matches!(*self.unlock_deadline.lock().unwrap(), Some(at) if Instant::now() >= at);
+        if due {
+            self.lock_if_deadline_passed();
+        }
+    }
+
     fn lock_if_deadline_passed(&self) -> bool {
         let mut slot = self.wallet.lock().unwrap();
         let mut deadline = self.unlock_deadline.lock().unwrap();
@@ -2704,6 +2713,10 @@ mod tests {
             error("getreceivedbyaddress", json!([bob.clone()]))["code"],
             -4
         );
+        assert_eq!(
+            error("getreceivedbyaddress", json!([receive.clone(), "1"]))["code"],
+            -3
+        );
 
         // Messages.
         let signature = result("signmessage", json!([receive.clone(), "hello canary"]));
@@ -2772,10 +2785,14 @@ mod tests {
             until <= now + 3,
             "deadline, not the idle timer: {until} {now}"
         );
-        wait_until("walletpassphrase timeout locks", || {
-            result("walletstatus", json!([]))["unlocked"] == false
-        })
-        .unwrap();
+        // Locked on the first call after the deadline, not at the next
+        // auto-lock tick (every 5 s).
+        std::thread::sleep(std::time::Duration::from_millis(2_300));
+        assert_eq!(
+            error("signmessage", json!([receive.clone(), "late"]))["code"],
+            -13
+        );
+        assert_eq!(result("walletstatus", json!([]))["unlocked"], false);
         // A plain unlock drops the deadline again.
         assert!(result("walletpassphrase", json!(["pw", 1])).is_null());
         result("unlock", json!(["pw"]));
