@@ -33,6 +33,7 @@ pub enum MempoolError {
     TooLarge,
 }
 
+#[derive(Clone)]
 pub struct Mempool {
     txs: HashMap<Hash, Tx>,
     spent: HashMap<OutPoint, Hash>,
