@@ -7,6 +7,7 @@
 mod explorer_http;
 mod rpc;
 mod rpc_btc;
+mod rpc_wallet;
 
 use canary_consensus::{ApplyResult, Block, Chain, NetworkParams, OutPoint, Script, Tx};
 use canary_crypto::KdfParams;
@@ -87,6 +88,8 @@ struct Shared {
     rpc_cookie: String,
     rpc_password: Option<String>,
     autolock_secs: AtomicU64,
+    /// Set by `walletpassphrase`: lock at this time even if the wallet is in use.
+    unlock_deadline: Mutex<Option<Instant>>,
     miner_stats: Mutex<MinerStats>,
     threads: AtomicUsize,
     eco: AtomicBool,
@@ -203,6 +206,7 @@ impl Node {
             rpc_cookie,
             rpc_password: config.rpc_password,
             autolock_secs: AtomicU64::new(AUTOLOCK.as_secs()),
+            unlock_deadline: Mutex::new(None),
             miner_stats: Mutex::new(MinerStats {
                 attempts: 0,
                 tickets: 0,
@@ -548,6 +552,7 @@ fn autolock_loop(shared: Arc<Shared>) {
         }
         let limit = Duration::from_secs(shared.autolock_secs.load(Ordering::Relaxed).max(1));
         shared.lock_if_idle(limit);
+        shared.lock_if_deadline_passed();
         let due = shared.rescan_due_ms.load(Ordering::Relaxed);
         if due > 0 && now_ms() >= due && !shared.scan_running.load(Ordering::Relaxed) {
             shared.rescan_due_ms.store(0, Ordering::Relaxed);
@@ -742,8 +747,28 @@ impl Shared {
     }
 
     fn lock_wallet(&self) {
-        if let Some(wallet) = self.wallet.lock().unwrap().as_mut() {
+        let mut slot = self.wallet.lock().unwrap();
+        *self.unlock_deadline.lock().unwrap() = None;
+        if let Some(wallet) = slot.as_mut() {
             wallet.lock();
+        }
+    }
+
+    /// Locks the wallet once a `walletpassphrase` timeout has passed. Read
+    /// while the wallet is held, like `lock_if_idle`, so a fresh unlock is
+    /// never undone by an old deadline.
+    fn lock_if_deadline_passed(&self) -> bool {
+        let mut slot = self.wallet.lock().unwrap();
+        let mut deadline = self.unlock_deadline.lock().unwrap();
+        match *deadline {
+            Some(at) if Instant::now() >= at => {
+                *deadline = None;
+                if let Some(wallet) = slot.as_mut() {
+                    wallet.lock();
+                }
+                true
+            }
+            _ => false,
         }
     }
 
@@ -758,6 +783,7 @@ impl Shared {
         match slot.as_mut() {
             Some(wallet) if wallet.is_unlocked() => {
                 wallet.lock();
+                *self.unlock_deadline.lock().unwrap() = None;
                 true
             }
             _ => false,
@@ -816,6 +842,9 @@ impl Shared {
         wallet
             .unlock_with_passphrase(password, passphrase)
             .map_err(|e| e.to_string())?;
+        // A plain unlock uses only the idle auto-lock; `walletpassphrase`
+        // sets its own deadline after this returns.
+        *self.unlock_deadline.lock().unwrap() = None;
         // Count the unlock as activity before the wallet is released: the rescan
         // below runs unlocked and can take a while.
         self.touch();
@@ -2514,6 +2543,310 @@ mod tests {
         let valid = result("validateaddress", json!([bob]));
         assert_eq!(valid["isvalid"], true);
         assert!(!valid["scriptPubKey"].as_str().unwrap().is_empty());
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bitcoin_style_wallet_rpc() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!(
+            "canary-btcwallet-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = |datadir: std::path::PathBuf| NodeConfig {
+            datadir,
+            rpc_port: 0,
+            params: NetworkParams::devnet(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        };
+        let node = Node::start(config(dir.clone())).expect("devnet starts");
+        let result = |method: &str, params: serde_json::Value| {
+            let reply = node.rpc(method, params).unwrap();
+            assert!(reply["error"].is_null(), "{method}: {reply}");
+            reply["result"].clone()
+        };
+        let error = |method: &str, params: serde_json::Value| {
+            let reply = node.rpc(method, params).unwrap();
+            assert!(reply.get("result").is_none(), "{method}: {reply}");
+            reply["error"].clone()
+        };
+
+        // No wallet yet.
+        assert_eq!(result("listwallets", json!([])), json!([]));
+        assert_eq!(error("getwalletinfo", json!([]))["code"], -18);
+        assert_eq!(error("walletlock", json!([]))["code"], -18);
+        assert_eq!(error("listunspent", json!([]))["code"], -18);
+
+        node.create_wallet("pw").unwrap();
+        assert_eq!(result("listwallets", json!([])), json!(["wallet"]));
+        let receive = result("getreceivingaddress", json!([]))
+            .as_str()
+            .unwrap()
+            .to_string();
+        result("setminingpayout", json!([receive.clone()]));
+        node.set_mining(true).unwrap();
+        wait_until("mature coinbase", || node.height() >= 4).unwrap();
+        node.set_mining(false).unwrap();
+        let bob_node = Node::start(config(dir.join("bob"))).expect("bob starts");
+        bob_node.create_wallet("pw").unwrap();
+        let bob = bob_node.new_address().unwrap();
+        drop(bob_node);
+
+        // Balances add up to the existing getbalance.
+        let info = result("getwalletinfo", json!([]));
+        assert_eq!(info["walletname"], "wallet");
+        assert_eq!(info["unlocked"], true);
+        assert!(info["unlocked_until"].as_u64().unwrap() > 1_000_000_000);
+        let confirmed = info["balance_feathers"].as_u64().unwrap();
+        assert!(confirmed > 0, "{info}");
+        let total = result("getbalance", json!([]))["feathers"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            confirmed
+                + info["immature_balance_feathers"].as_u64().unwrap()
+                + info["unconfirmed_balance_feathers"].as_u64().unwrap(),
+            total
+        );
+
+        // Addresses and labels.
+        result("setaddresslabel", json!([receive.clone(), "mine"]));
+        let mine = result("getaddressinfo", json!([receive.clone()]));
+        assert_eq!(mine["ismine"], true);
+        assert_eq!(mine["solvable"], true);
+        assert_eq!(mine["ischange"], false);
+        assert_eq!(mine["label"], "mine");
+        assert_eq!(mine["labels"], json!(["mine"]));
+        assert_eq!(mine["kind"], "receive");
+        assert_eq!(mine["scheme"], "falcon-512");
+        assert_eq!(
+            mine["scriptPubKey"],
+            result("validateaddress", json!([receive.clone()]))["scriptPubKey"]
+        );
+        let theirs = result("getaddressinfo", json!([bob.clone()]));
+        assert_eq!(theirs["ismine"], false);
+        assert_eq!(theirs["labels"], json!([]));
+        assert_eq!(error("getaddressinfo", json!(["nope"]))["code"], -5);
+        assert!(result("listlabels", json!([]))
+            .as_array()
+            .unwrap()
+            .contains(&json!("mine")));
+
+        // Unspent outputs match the confirmed balance.
+        let unspent = result("listunspent", json!([]));
+        let rows = unspent.as_array().unwrap();
+        assert!(!rows.is_empty());
+        let sum: u64 = rows
+            .iter()
+            .map(|row| row["amount_feathers"].as_u64().unwrap())
+            .sum();
+        assert_eq!(sum, confirmed);
+        assert!(rows.iter().all(|row| row["address"] == receive
+            && row["confirmations"].as_u64().unwrap() >= 1
+            && row["label"] == "mine"));
+        assert_eq!(
+            result("listunspent", json!([1, 9_999_999, [receive.clone()]]))
+                .as_array()
+                .unwrap()
+                .len(),
+            rows.len()
+        );
+        assert_eq!(
+            result("listunspent", json!([1, 9_999_999, [bob.clone()]])),
+            json!([])
+        );
+        assert_eq!(result("listunspent", json!([5, 4])), json!([]));
+        assert_eq!(
+            error(
+                "listunspent",
+                json!([1, 9, [receive.clone(), receive.clone()]])
+            )["code"],
+            -8
+        );
+        assert_eq!(error("listunspent", json!([1, 9, ["nope"]]))["code"], -5);
+
+        // Coinbase transactions.
+        let first = result("listunspent", json!([]))[0]["txid"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let coinbase = result("gettransaction", json!([first]));
+        assert_eq!(coinbase["generated"], true);
+        assert_eq!(coinbase["details"][0]["category"], "generate");
+        assert_eq!(coinbase["details"][0]["address"], receive);
+        assert!(coinbase["fee"].is_null());
+        assert!(coinbase["blockhash"].as_str().unwrap().len() == 64);
+        assert_eq!(
+            error("gettransaction", json!(["00".repeat(32)]))["code"],
+            -5
+        );
+        assert!(
+            result("getreceivedbyaddress", json!([receive.clone()]))
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+        assert_eq!(
+            error("getreceivedbyaddress", json!([bob.clone()]))["code"],
+            -4
+        );
+
+        // Messages.
+        let signature = result("signmessage", json!([receive.clone(), "hello canary"]));
+        let signature = signature.as_str().unwrap().to_string();
+        assert_eq!(
+            result(
+                "verifymessage",
+                json!([receive.clone(), signature.clone(), "hello canary"])
+            ),
+            true
+        );
+        assert_eq!(
+            result(
+                "verifymessage",
+                json!([receive.clone(), signature.clone(), "hello"])
+            ),
+            false
+        );
+        assert_eq!(
+            result(
+                "verifymessage",
+                json!([bob.clone(), signature.clone(), "hello canary"])
+            ),
+            false
+        );
+        assert_eq!(
+            result(
+                "verifymessage",
+                json!([receive.clone(), "AAAA", "hello canary"])
+            ),
+            false
+        );
+        assert_eq!(
+            error(
+                "verifymessage",
+                json!([receive.clone(), "not base64!", "x"])
+            )["code"],
+            -3
+        );
+        assert_eq!(error("signmessage", json!([bob.clone(), "x"]))["code"], -4);
+
+        // Locking, and walletpassphrase with a timeout.
+        assert!(result("walletlock", json!([])).is_null());
+        assert_eq!(result("getwalletinfo", json!([]))["unlocked_until"], 0);
+        assert_eq!(
+            error("signmessage", json!([receive.clone(), "x"]))["code"],
+            -13
+        );
+        assert_eq!(
+            error("sendtoaddress", json!([bob.clone(), "1"]))["code"],
+            -13
+        );
+        assert_eq!(error("walletpassphrase", json!(["wrong", 60]))["code"], -14);
+        assert_eq!(error("walletpassphrase", json!(["pw", 0]))["code"], -8);
+        assert_eq!(error("walletpassphrase", json!(["pw"]))["code"], -3);
+        assert!(result("walletpassphrase", json!(["pw", 2])).is_null());
+        assert_eq!(result("walletstatus", json!([]))["unlocked"], true);
+        let until = result("getwalletinfo", json!([]))["unlocked_until"]
+            .as_u64()
+            .unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(
+            until <= now + 3,
+            "deadline, not the idle timer: {until} {now}"
+        );
+        wait_until("walletpassphrase timeout locks", || {
+            result("walletstatus", json!([]))["unlocked"] == false
+        })
+        .unwrap();
+        // A plain unlock drops the deadline again.
+        assert!(result("walletpassphrase", json!(["pw", 1])).is_null());
+        result("unlock", json!(["pw"]));
+        std::thread::sleep(std::time::Duration::from_secs(7));
+        assert_eq!(result("walletstatus", json!([]))["unlocked"], true);
+
+        // A send, before and after it is mined.
+        let txid = node.send(&bob, "1").unwrap();
+        let pending = result("gettransaction", json!([txid.clone()]));
+        assert_eq!(pending["confirmations"], 0);
+        assert_eq!(pending["trusted"], true);
+        assert_eq!(pending["amount"], json!(-1.0));
+        let fee = -pending["fee_feathers"].as_i64().unwrap();
+        assert!(fee > 0, "{pending}");
+        assert_eq!(
+            pending["details"].as_array().unwrap().len(),
+            1,
+            "change is hidden"
+        );
+        assert_eq!(pending["details"][0]["category"], "send");
+        assert_eq!(pending["details"][0]["address"], bob);
+        assert_eq!(pending["details"][0]["amount"], json!(-1.0));
+        let with_pending = result("listunspent", json!([0]));
+        let change: Vec<_> = with_pending
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["confirmations"] == 0)
+            .collect();
+        assert_eq!(change.len(), 1, "{with_pending}");
+        assert_eq!(change[0]["safe"], false);
+        assert_eq!(change[0]["change"], true);
+        let pending_info = result("getwalletinfo", json!([]));
+        assert_eq!(
+            pending_info["unconfirmed_balance_feathers"],
+            change[0]["amount_feathers"]
+        );
+        assert!(result("listunspent", json!([]))
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["txid"] != change[0]["txid"]));
+        let before = node.height();
+        node.set_mining(true).unwrap();
+        wait_until("send mined", || {
+            node.shared.mempool.lock().unwrap().is_empty() && node.height() > before
+        })
+        .unwrap();
+        node.set_mining(false).unwrap();
+        let mined = result("gettransaction", json!([txid.clone()]));
+        assert!(mined["confirmations"].as_u64().unwrap() >= 1);
+        assert_eq!(mined["fee_feathers"], json!(-fee));
+        assert!(mined["blockheight"].as_u64().unwrap() > before);
+        assert!(mined.get("trusted").is_none());
+
+        // Paying the wallet's own new address: amount 0, a send and a receive.
+        let own = result("getnewaddress", json!([]))
+            .as_str()
+            .unwrap()
+            .to_string();
+        let self_txid = node.send(&own, "2").unwrap();
+        let to_self = result("gettransaction", json!([self_txid]));
+        assert_eq!(to_self["amount"], json!(0.0), "{to_self}");
+        assert!(to_self["fee_feathers"].as_i64().unwrap() < 0);
+        let details = to_self["details"].as_array().unwrap();
+        assert_eq!(details.len(), 2, "{to_self}");
+        assert_eq!(details[0]["category"], "send");
+        assert_eq!(details[0]["amount"], json!(-2.0));
+        assert_eq!(details[1]["category"], "receive");
+        assert_eq!(details[1]["amount"], json!(2.0));
+        assert!(details.iter().all(|row| row["address"] == own));
         drop(node);
         let _ = std::fs::remove_dir_all(&dir);
     }

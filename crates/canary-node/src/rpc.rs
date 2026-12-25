@@ -188,6 +188,8 @@ impl From<String> for RpcError {
             RPC_INVALID_ADDRESS_OR_KEY
         } else if message == "no wallet" {
             RPC_WALLET_NOT_FOUND
+        } else if message == "wallet is locked" {
+            crate::rpc_wallet::RPC_WALLET_UNLOCK_NEEDED
         } else {
             RPC_MISC_ERROR
         };
@@ -251,6 +253,9 @@ fn dispatch(shared: &Shared, req: &Value) -> Value {
 
 fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError> {
     if let Some(result) = crate::rpc_btc::call(shared, method, params) {
+        return result;
+    }
+    if let Some(result) = crate::rpc_wallet::call(shared, method, params) {
         return result;
     }
     let p = |i: usize| params.get(i).cloned().unwrap_or(Value::Null);
@@ -1138,7 +1143,7 @@ fn authorized(shared: &Shared, head: &str) -> bool {
             .is_some_and(|secret| user == "canary" && pass == secret)
 }
 
-fn base64_encode(bytes: &[u8]) -> String {
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
