@@ -938,7 +938,7 @@ const HELP: &[(&str, &str, &str)] = &[
     (
         "setautolock",
         "seconds",
-        "Lock the wallet after this long idle; 0 never.",
+        "Lock the wallet after this long idle (60 to 86400).",
     ),
     (
         "unlock",
