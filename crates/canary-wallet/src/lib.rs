@@ -14,7 +14,7 @@ use canary_consensus::{
 };
 use canary_crypto::{
     address_for, backup_hash, decode_address, decrypt_blob, encrypt_blob, keygen, max_sig_len,
-    mnemonic_from_phrase, new_mnemonic, pk_hash, public_len, sign, subseed, subseed_hd,
+    mnemonic_from_phrase, new_mnemonic, pk_hash, public_len, sign, subseed, subseed_hd, verify,
     AddressKind, EncryptedBlob, KdfParams, Keypair,
 };
 use canary_primitives::{fee_feathers, parse_coin, Hash, SchemeId, FEATHERS_PER_CANARY};
@@ -435,6 +435,35 @@ impl Wallet {
                 index: known.index,
             })
             .collect()
+    }
+
+    /// Signs `message` with the key of one of this wallet's addresses, for
+    /// `signmessage`. An address holds only a hash of its public key, so the
+    /// signature carries the key: version (1 byte), scheme (1), public key
+    /// length (2, little endian), public key, then the signature over
+    /// [`message_digest`].
+    pub fn sign_message(&mut self, address: &str, message: &[u8]) -> Result<Vec<u8>, WalletError> {
+        let known = self
+            .meta
+            .known
+            .iter()
+            .find(|known| known.address == address.trim())
+            .cloned()
+            .ok_or_else(|| WalletError::Message("address is not in this wallet".into()))?;
+        let scheme =
+            SchemeId::from_u8(known.scheme).ok_or_else(|| WalletError::Message("scheme".into()))?;
+        let key = self.keypair(scheme, known.index, known.hd_chain)?;
+        let signature = sign(scheme, &key.secret, &message_digest(message).0)
+            .map_err(|e| WalletError::Message(e.to_string()))?;
+        let public_len = u16::try_from(key.public.len())
+            .map_err(|_| WalletError::Message("public key too long".into()))?;
+        let mut out = Vec::with_capacity(4 + key.public.len() + signature.len());
+        out.push(MESSAGE_SIG_VERSION);
+        out.push(scheme as u8);
+        out.extend_from_slice(&public_len.to_le_bytes());
+        out.extend_from_slice(&key.public);
+        out.extend_from_slice(&signature);
+        Ok(out)
     }
 
     pub fn scripts(&self) -> Vec<Script> {
@@ -1226,6 +1255,51 @@ fn hex_array<const N: usize>(s: &str) -> Result<[u8; N], WalletError> {
         .map_err(|_| WalletError::Message("bad hex length".into()))
 }
 
+/// Version byte at the start of a [`Wallet::sign_message`] signature.
+pub const MESSAGE_SIG_VERSION: u8 = 1;
+
+/// What a signed message commits to. The domain is used nowhere else and the
+/// length comes first, so it can equal neither a transaction sighash nor the
+/// digest of another message.
+pub fn message_digest(message: &[u8]) -> Hash {
+    Hash::sha3(
+        b"canary-message-v1",
+        &[&(message.len() as u64).to_le_bytes(), message],
+    )
+}
+
+/// Checks a [`Wallet::sign_message`] signature against a standard address.
+/// `Ok(false)` when it is well formed but signed by another key or over
+/// another message; `Err` when the address or the signature cannot be read.
+pub fn verify_message(
+    address: &str,
+    signature: &[u8],
+    message: &[u8],
+) -> Result<bool, WalletError> {
+    let Script::PayToKey {
+        scheme,
+        pk_hash: expected,
+        ..
+    } = script_from_address(address.trim())?
+    else {
+        return Err(WalletError::Message(
+            "only standard addresses sign messages".into(),
+        ));
+    };
+    let malformed = || WalletError::Message("malformed signature".into());
+    if signature.len() < 4 || signature[0] != MESSAGE_SIG_VERSION {
+        return Err(malformed());
+    }
+    let signed_with = SchemeId::from_u8(signature[1]).ok_or_else(malformed)?;
+    let len = u16::from_le_bytes([signature[2], signature[3]]) as usize;
+    let public = signature.get(4..4 + len).ok_or_else(malformed)?;
+    let body = &signature[4 + len..];
+    if signed_with != scheme || pk_hash(scheme, public) != expected {
+        return Ok(false);
+    }
+    Ok(verify(scheme, public, &message_digest(message).0, body).is_ok())
+}
+
 /// One CANARY in feathers. Re-exported so callers do not hard-code the ticker unit.
 pub fn one_canary() -> u64 {
     FEATHERS_PER_CANARY
@@ -1234,6 +1308,44 @@ pub fn one_canary() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_messages_verify_only_for_their_address_and_text() {
+        let (mut wallet, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        let first = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let second = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let signature = wallet.sign_message(&first, b"hello canary").unwrap();
+        assert_eq!(signature[0], MESSAGE_SIG_VERSION);
+        assert_eq!(signature[1], SchemeId::Falcon512 as u8);
+        assert!(verify_message(&first, &signature, b"hello canary").unwrap());
+        assert!(!verify_message(&first, &signature, b"hello canary!").unwrap());
+        assert!(!verify_message(&second, &signature, b"hello canary").unwrap());
+        let mut flipped = signature.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 1;
+        assert!(!verify_message(&first, &flipped, b"hello canary").unwrap());
+        assert!(verify_message(&first, &signature[..3], b"hello canary").is_err());
+        let mut wrong_version = signature.clone();
+        wrong_version[0] = 9;
+        assert!(verify_message(&first, &wrong_version, b"hello canary").is_err());
+        let mut long_key = signature.clone();
+        long_key[2] = 0xff;
+        long_key[3] = 0xff;
+        assert!(verify_message(&first, &long_key, b"hello canary").is_err());
+        assert!(verify_message("not an address", &signature, b"hello canary").is_err());
+        // The digest never equals a sighash: a different domain, length first.
+        assert_ne!(message_digest(b""), message_digest(&[0u8; 8]));
+        let mut other = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap().0;
+        assert!(
+            other.sign_message(&first, b"x").is_err(),
+            "not this wallet's address"
+        );
+        wallet.lock();
+        assert!(matches!(
+            wallet.sign_message(&first, b"x"),
+            Err(WalletError::Locked)
+        ));
+    }
 
     #[test]
     fn create_lock_and_restore_roundtrip() {

@@ -894,11 +894,42 @@ const HELP: &[(&str, &str, &str)] = &[
         "",
         "Recovery words for a new wallet, saved only by sealwallet.",
     ),
+    (
+        "getaddressinfo",
+        "\"address\"",
+        "Whether an address is this wallet's, with its label and kind.",
+    ),
     ("getbalance", "", "Wallet balance."),
     ("getnewaddress", "( \"scheme\" )", "New receive address."),
+    (
+        "getreceivedbyaddress",
+        "\"address\" ( minconf include_immature_coinbase )",
+        "Total ever paid to one of this wallet's addresses.",
+    ),
     ("getreceivingaddress", "", "Current receive address."),
+    (
+        "gettransaction",
+        "\"txid\"",
+        "A transaction from this wallet's point of view: amount, fee, details.",
+    ),
+    (
+        "getwalletinfo",
+        "",
+        "Balances, lock state and auto-lock time.",
+    ),
     ("listaddresses", "", "Wallet addresses with balances."),
+    ("listlabels", "", "Labels of this wallet's addresses."),
     ("listtransactions", "", "Wallet history."),
+    (
+        "listunspent",
+        "( minconf maxconf [\"address\",...] )",
+        "Spendable outputs of this wallet.",
+    ),
+    (
+        "listwallets",
+        "",
+        "[\"wallet\"] when this node has a wallet.",
+    ),
     ("lock", "", "Lock the wallet."),
     (
         "migrate",
@@ -941,9 +972,19 @@ const HELP: &[(&str, &str, &str)] = &[
         "Lock the wallet after this long idle (60 to 86400).",
     ),
     (
+        "signmessage",
+        "\"address\" \"message\"",
+        "Sign a message with an address's key (base64).",
+    ),
+    (
         "unlock",
         "\"password\" ( \"passphrase\" )",
         "Unlock the wallet.",
+    ),
+    (
+        "verifymessage",
+        "\"address\" \"signature\" \"message\"",
+        "Check a signmessage signature.",
     ),
     (
         "verifyphrase",
@@ -951,6 +992,12 @@ const HELP: &[(&str, &str, &str)] = &[
         "Check recovery words against the wallet.",
     ),
     ("walletactivity", "", "Reset the auto-lock timer."),
+    ("walletlock", "", "Lock the wallet."),
+    (
+        "walletpassphrase",
+        "\"password\" timeout",
+        "Unlock for timeout seconds.",
+    ),
     (
         "walletstatus",
         "",
