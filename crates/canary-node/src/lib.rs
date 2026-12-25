@@ -6,6 +6,7 @@
 
 mod explorer_http;
 mod rpc;
+mod rpc_btc;
 
 use canary_consensus::{ApplyResult, Block, Chain, NetworkParams, OutPoint, Script, Tx};
 use canary_crypto::KdfParams;
@@ -102,6 +103,8 @@ struct Shared {
     pause_without_peers: AtomicBool,
     /// User asked to mine. Distinct from hashing, which may be paused.
     mine_requested: AtomicBool,
+    /// When this node started, for `uptime`.
+    started: Instant,
 }
 
 /// Progress while [`Node::start_with_progress`] opens the local chain.
@@ -196,6 +199,7 @@ impl Node {
             peers: Arc::new(Mutex::new(Vec::new())),
             pending_phrase: Mutex::new(None),
             last_activity: Mutex::new(Instant::now()),
+            started: Instant::now(),
             rpc_cookie,
             rpc_password: config.rpc_password,
             autolock_secs: AtomicU64::new(AUTOLOCK.as_secs()),
@@ -2164,6 +2168,363 @@ mod tests {
             .any(|id| id == &txid));
         drop(node);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Posts `body` to the RPC port as is and returns the parsed reply.
+    fn raw_rpc(node: &Node, body: &str) -> serde_json::Value {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(node.rpc_addr()).expect("connect");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+            .ok();
+        let auth = {
+            let text = format!("__cookie__:{}", node.shared.rpc_cookie);
+            let engine = |bytes: &[u8]| {
+                const T: &[u8] =
+                    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                let mut out = String::new();
+                for chunk in bytes.chunks(3) {
+                    let n = (chunk[0] as u32) << 16
+                        | (*chunk.get(1).unwrap_or(&0) as u32) << 8
+                        | *chunk.get(2).unwrap_or(&0) as u32;
+                    for i in 0..4 {
+                        if i <= chunk.len() {
+                            out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+                        } else {
+                            out.push('=');
+                        }
+                    }
+                }
+                out
+            };
+            engine(text.as_bytes())
+        };
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Basic {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut buf = String::new();
+        stream.read_to_string(&mut buf).unwrap();
+        let json_at = buf.find("\r\n\r\n").map(|at| at + 4).unwrap_or(0);
+        serde_json::from_str(&buf[json_at..]).unwrap_or_else(|err| panic!("{err}: {buf}"))
+    }
+
+    #[test]
+    fn bitcoin_style_rpc_methods() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!(
+            "canary-btcrpc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = |datadir: std::path::PathBuf| NodeConfig {
+            datadir,
+            rpc_port: 0,
+            params: NetworkParams::devnet(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        };
+        let node = Node::start(config(dir.clone())).expect("devnet starts");
+        let result = |method: &str, params: serde_json::Value| {
+            let reply = node.rpc(method, params).unwrap();
+            assert!(reply["error"].is_null(), "{method}: {reply}");
+            reply["result"].clone()
+        };
+        let error = |method: &str, params: serde_json::Value| {
+            let reply = node.rpc(method, params).unwrap();
+            assert!(reply.get("result").is_none(), "{method}: {reply}");
+            reply["error"].clone()
+        };
+
+        // Request formats and error codes.
+        let v2 = raw_rpc(
+            &node,
+            r#"{"jsonrpc":"2.0","id":7,"method":"getblockcount","params":[]}"#,
+        );
+        assert_eq!(v2["jsonrpc"], "2.0");
+        assert_eq!(v2["id"], 7);
+        assert!(v2.get("error").is_none(), "{v2}");
+        let legacy = raw_rpc(&node, r#"{"id":"a","method":"getblockcount"}"#);
+        assert_eq!(legacy["id"], "a");
+        assert!(
+            legacy["error"].is_null() && legacy.get("error").is_some(),
+            "{legacy}"
+        );
+        assert!(legacy.get("jsonrpc").is_none(), "{legacy}");
+        let legacy_err = raw_rpc(&node, r#"{"jsonrpc":"1.0","id":2,"method":"nosuchmethod"}"#);
+        assert!(legacy_err["result"].is_null() && legacy_err.get("result").is_some());
+        assert_eq!(legacy_err["error"]["code"], -32601);
+        let batch = raw_rpc(
+            &node,
+            r#"[{"jsonrpc":"2.0","id":1,"method":"getblockcount"},{"jsonrpc":"2.0","id":2,"method":"nosuchmethod"},{"jsonrpc":"2.0","id":3,"method":"uptime"}]"#,
+        );
+        let batch = batch.as_array().expect("batch reply is an array");
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[0]["id"], 1);
+        assert_eq!(batch[0]["result"], 0);
+        assert_eq!(batch[1]["error"]["code"], -32601);
+        assert!(batch[2]["result"].as_u64().is_some());
+        let empty_batch = raw_rpc(&node, "[]");
+        assert_eq!(empty_batch["error"]["code"], -32600);
+        let bad_method = raw_rpc(&node, r#"{"jsonrpc":"2.0","id":4,"method":5}"#);
+        assert_eq!(bad_method["error"]["code"], -32600);
+        assert_eq!(error("getblockhash", json!([999]))["code"], -8);
+        assert_eq!(
+            error("getblockhash", json!([999]))["message"],
+            "Block height out of range"
+        );
+        assert_eq!(
+            error("getblockheader", json!(["00".repeat(32)]))["code"],
+            -5
+        );
+        assert_eq!(
+            error("getrawtransaction", json!(["00".repeat(32)]))["code"],
+            -5
+        );
+        assert_eq!(error("getbalance", json!([]))["code"], -18);
+        assert_eq!(error("decoderawtransaction", json!(["zz"]))["code"], -22);
+        assert_eq!(error("sendrawtransaction", json!(["00"]))["code"], -22);
+        assert_eq!(
+            error("getmempoolentry", json!(["00".repeat(32)]))["code"],
+            -5
+        );
+        assert!(result("ping", json!([])).is_null());
+        assert!(result("help", json!([]))
+            .as_str()
+            .unwrap()
+            .contains("getblockstats"));
+        assert!(result("help", json!(["getchaintips"]))
+            .as_str()
+            .unwrap()
+            .starts_with("getchaintips"));
+        assert_eq!(result("getconnectioncount", json!([])), 0);
+
+        let help = result("help", json!([]));
+        for line in help.as_str().unwrap().lines() {
+            let name = line.split_whitespace().next().unwrap_or("");
+            if name.is_empty() || name.starts_with("==") {
+                continue;
+            }
+            let reply = node.rpc(name, json!([])).unwrap();
+            assert_ne!(reply["error"]["code"], -32601, "help lists {name}: {reply}");
+            assert!(
+                result("help", json!([name]))
+                    .as_str()
+                    .unwrap()
+                    .starts_with(name),
+                "help {name}"
+            );
+        }
+        result("canceldraft", json!([]));
+        result("setminerconfig", json!([1, false]));
+
+        // Mine a few blocks, then send one transaction.
+        node.create_wallet("pw").unwrap();
+        let receive = result("getreceivingaddress", json!([]))
+            .as_str()
+            .unwrap()
+            .to_string();
+        result("setminingpayout", json!([receive.clone()]));
+        node.set_mining(true).unwrap();
+        wait_until("mature coinbase", || node.height() >= 3).unwrap();
+        node.set_mining(false).unwrap();
+        let bob_node = Node::start(config(dir.join("bob"))).expect("bob starts");
+        bob_node.create_wallet("pw").unwrap();
+        let bob = bob_node.new_address().unwrap();
+        drop(bob_node);
+        let txid = node.send(&bob, "1").unwrap();
+
+        // Chain and blocks.
+        let tip = node.height();
+        let info = result("getblockchaininfo", json!([]));
+        assert_eq!(info["chain"], "devnet");
+        assert_eq!(info["blocks"], tip);
+        assert!(info["difficulty"].as_f64().unwrap() > 0.0);
+        assert!(info["mediantime"].as_u64().unwrap() > 0);
+        assert_eq!(info["verificationprogress"], 1.0);
+        assert_eq!(info["initialblockdownload"], false);
+        assert!(!info["chainwork"].as_str().unwrap().is_empty());
+        assert!(info["asert_retune"].is_object() || info["asert_retune"].is_null());
+        assert_eq!(result("getdifficulty", json!([])), info["difficulty"]);
+        let hash1 = result("getblockhash", json!([1]))
+            .as_str()
+            .unwrap()
+            .to_string();
+        let header = result("getblockheader", json!([hash1]));
+        assert_eq!(header["height"], 1);
+        assert_eq!(header["confirmations"], tip);
+        assert_eq!(header["nTx"], 1);
+        assert_eq!(
+            header["previousblockhash"],
+            result("getblockhash", json!([0]))
+        );
+        assert_eq!(header["nextblockhash"], result("getblockhash", json!([2])));
+        assert_eq!(header["bits"].as_str().unwrap().len(), 8);
+        assert_eq!(header["target"].as_str().unwrap().len(), 64);
+        assert!(
+            header["time"].as_u64().unwrap() > 1_000_000_000_000,
+            "times stay in ms"
+        );
+        let block = result("getblock", json!([hash1, 2]));
+        assert!(block["size"].as_u64().unwrap() > 0);
+        assert_eq!(
+            block["tx"][0]["vin"][0]["coinbase"].as_str().unwrap().len(),
+            16
+        );
+        assert_eq!(
+            block["tx"][0]["vout"][0]["scriptPubKey"]["address"],
+            receive
+        );
+        let plain = result("getblock", json!([hash1]));
+        assert_eq!(plain["tx"][0], block["tx"][0]["txid"]);
+        let tip_hash = result("getbestblockhash", json!([]));
+        let tip_header = result("getblockheader", json!([tip_hash]));
+        assert_eq!(tip_header["mediantime"], info["mediantime"]);
+        assert_eq!(tip_header["confirmations"], 1);
+        assert!(tip_header.get("nextblockhash").is_none());
+        let tips = result("getchaintips", json!([]));
+        assert_eq!(tips[0]["status"], "active");
+        assert_eq!(tips[0]["height"], tip);
+        let stats = result("getblockstats", json!([1]));
+        assert_eq!(stats["height"], 1);
+        assert_eq!(stats["txs"], 1);
+        assert_eq!(stats["totalfee"], 0);
+        let picked = result("getblockstats", json!([hash1, ["txs", "height"]]));
+        assert_eq!(picked, json!({"txs": 1, "height": 1}));
+        assert_eq!(error("getblockstats", json!([1, ["nope"]]))["code"], -8);
+        assert!(result("getchaintxstats", json!([0]))
+            .get("window_tx_count")
+            .is_none());
+        assert_eq!(error("getchaintxstats", json!([tip]))["code"], -8);
+        let txstats = result("getchaintxstats", json!([]));
+        assert_eq!(txstats["txcount"], tip + 1);
+        assert_eq!(txstats["window_final_block_height"], tip);
+        assert!(result("getnetworkhashps", json!([])).as_f64().unwrap() >= 0.0);
+        let utxos = result("gettxoutsetinfo", json!([]));
+        assert_eq!(utxos["height"], tip);
+        assert!(utxos["txouts"].as_u64().unwrap() > 0);
+
+        // Mempool and transactions.
+        let pool_info = result("getmempoolinfo", json!([]));
+        assert_eq!(pool_info["size"], 1);
+        assert!(pool_info["bytes"].as_u64().unwrap() > 0);
+        assert!(pool_info["total_fee_feathers"].as_u64().unwrap() > 0);
+        let entry = result("getmempoolentry", json!([txid]));
+        assert!(entry["vsize"].as_u64().unwrap() > 0);
+        assert_eq!(entry["fee_feathers"], pool_info["total_fee_feathers"]);
+        let verbose_pool = result("getrawmempool", json!([true]));
+        assert_eq!(verbose_pool[&txid], entry);
+        assert_eq!(result("getrawmempool", json!([])), json!([txid.clone()]));
+        let original = result("getrawtransaction", json!([txid]));
+        assert_eq!(original["mempool"], true);
+        let hex_only = result("getrawtransaction", json!([txid, false]));
+        assert_eq!(hex_only, original["hex"]);
+        let decoded = result("getrawtransaction", json!([txid, true]));
+        assert_eq!(decoded["txid"], txid);
+        assert_eq!(decoded["hex"], original["hex"]);
+        assert!(decoded["fee_feathers"].as_u64().unwrap() > 0);
+        assert!(decoded["vout"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|out| out["scriptPubKey"]["address"] == bob && out["value"] == 1.0));
+        assert_eq!(decoded["vin"][0]["witness_type"], "standard");
+        assert!(
+            decoded["vin"][0]["prevout"]["value_feathers"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        let raw_hex = original["hex"].as_str().unwrap().to_string();
+        let by_decode = result("decoderawtransaction", json!([raw_hex]));
+        assert_eq!(by_decode["txid"], txid);
+        assert_eq!(by_decode["vout"], decoded["vout"]);
+        let already = result("testmempoolaccept", json!([[raw_hex]]));
+        assert_eq!(already[0]["allowed"], false);
+        assert_eq!(already[0]["reject-reason"], "txn-already-in-mempool");
+        let tx = node
+            .shared
+            .mempool
+            .lock()
+            .unwrap()
+            .get(&parse_test_hash(&txid))
+            .cloned()
+            .unwrap();
+        node.shared
+            .mempool
+            .lock()
+            .unwrap()
+            .remove_conflicts_and_included(&[tx]);
+        let fresh = result("testmempoolaccept", json!([[raw_hex]]));
+        assert_eq!(fresh[0]["allowed"], true, "{fresh}");
+        assert!(fresh[0]["vsize"].as_u64().unwrap() > 0);
+        assert!(
+            node.shared.mempool.lock().unwrap().is_empty(),
+            "nothing kept"
+        );
+        let fee = result("estimatesmartfee", json!([6]));
+        assert_eq!(fee["blocks"], 6);
+        assert!(fee["feerate"].as_f64().unwrap() > 0.0);
+
+        // Mined: the block's stats count the fee, and the tx shows its block.
+        let fee_paid = entry["fee_feathers"].as_u64().unwrap();
+        assert!(node.shared.accept_tx(tx_back(&raw_hex), false).is_ok());
+        let before = node.height();
+        node.set_mining(true).unwrap();
+        wait_until("send mined", || {
+            node.shared.mempool.lock().unwrap().is_empty() && node.height() > before
+        })
+        .unwrap();
+        node.set_mining(false).unwrap();
+        let mined = result("getrawtransaction", json!([txid, 1]));
+        assert!(mined["confirmations"].as_u64().unwrap() >= 1);
+        assert_eq!(mined["fee_feathers"], fee_paid, "{mined}");
+        assert_eq!(
+            result("decoderawtransaction", json!([raw_hex]))["fee_feathers"],
+            fee_paid
+        );
+        let mined_hash = mined["blockhash"].clone();
+        let mined_stats = result("getblockstats", json!([mined_hash]));
+        assert_eq!(mined_stats["totalfee"], fee_paid);
+        assert_eq!(mined_stats["txs"], 2);
+        let mined_block = result("getblock", json!([mined_hash, 2]));
+        assert_eq!(mined_block["tx"][1]["fee_feathers"], fee_paid);
+        assert_eq!(mined_block["tx"][1]["txid"], txid);
+
+        // Existing calls keep their Canary fields.
+        let mining = result("getmininginfo", json!([]));
+        assert_eq!(mining["blocks"], node.height());
+        assert!(mining.get("tickets_per_second").is_some());
+        let net = result("getnetworkinfo", json!([]));
+        assert_eq!(net["connections"], 0);
+        assert_eq!(net["peers"], 0);
+        assert!(net["subversion"].as_str().unwrap().starts_with("/Canary:"));
+        let valid = result("validateaddress", json!([bob]));
+        assert_eq!(valid["isvalid"], true);
+        assert!(!valid["scriptPubKey"].as_str().unwrap().is_empty());
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tx_back(hex_text: &str) -> canary_consensus::Tx {
+        canary_consensus::Tx::decode(&hex::decode(hex_text).unwrap()).unwrap()
+    }
+
+    fn parse_test_hash(text: &str) -> canary_primitives::Hash {
+        let bytes: [u8; 32] = hex::decode(text).unwrap().try_into().unwrap();
+        canary_primitives::Hash(bytes)
     }
 
     fn http_get(addr: &std::net::SocketAddr, method: &str, path: &str) -> String {

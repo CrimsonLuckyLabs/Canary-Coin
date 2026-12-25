@@ -384,6 +384,15 @@ pub fn sigop_count(txs: &[Tx]) -> usize {
         .count()
 }
 
+impl Script {
+    /// The script's consensus encoding, as it appears inside a transaction.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_script(self, &mut out);
+        out
+    }
+}
+
 fn encode_script(script: &Script, out: &mut Vec<u8>) {
     match script {
         Script::PayToKey {

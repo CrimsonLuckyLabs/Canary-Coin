@@ -126,6 +126,18 @@ canary mine-stop --datadir .canary
 canary rpc getblockcount --datadir .canary
 ```
 
+### Bitcoin-style RPC
+
+The RPC speaks the dialect of Bitcoin Core, so tools written for `bitcoind` work with few changes. `canary rpc help` lists every command.
+
+- Bitcoin commands: `getdifficulty`, `getnetworkhashps`, `getchaintips`, `getchaintxstats`, `getblockstats`, `gettxoutsetinfo`, `getmempoolentry`, `getrawmempool true`, `testmempoolaccept`, `decoderawtransaction`, `estimatesmartfee`, `getconnectioncount`, `uptime`, `ping`, `help`.
+- Bitcoin fields next to the Canary ones: `getblockchaininfo` gives `chain`, `headers`, `difficulty`, `mediantime`, `verificationprogress`, `initialblockdownload` and `chainwork`; `getblock` and `getblockheader` give `confirmations`, `previousblockhash`, `nextblockhash`, `merkleroot`, `bits`, `difficulty` and `nTx`; `getmininginfo`, `getmempoolinfo`, `getnetworkinfo` and `validateaddress` gain theirs. No existing field changed.
+- `getblock <hash> 2` decodes every transaction. `getrawtransaction <txid> true` decodes one, `false` returns plain hex, and no flag keeps the original `{hex, blockhash}` reply.
+- Errors carry Bitcoin's codes: -32601 unknown method, -5 unknown block or transaction, -8 bad parameter, -18 no wallet, -22 undecodable transaction, -26 rejected transaction, and -1 for the rest.
+- A JSON array is a batch, answered in order. A request with `"jsonrpc": "2.0"` gets a JSON-RPC 2.0 reply, as before; any other gets Bitcoin's legacy reply, with `result`, `error` and `id`.
+
+Canary units stay: times are Unix **milliseconds**, difficulty is the expected number of tickets per block (`2^256 / lottery_target`), and amounts are a CANARY number next to an exact `*_feathers` integer.
+
 ### Indexers
 
 `getblock <hash> 0` (or `false`) returns the whole block as hex, in the same encoding `submitblock` takes. `getblockheader <hash> 0` returns the header as hex, proof vector included. With no second parameter, or any other value, both return JSON as before. An address indexer can read each block in one call this way, instead of one `getrawtransaction` per transaction.

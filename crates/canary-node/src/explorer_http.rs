@@ -261,7 +261,7 @@ fn mempool_json(shared: &Shared, query: &str) -> String {
     .to_string()
 }
 
-fn output_json(hrp: &str, script: &Script, feathers: u64) -> Value {
+pub(crate) fn output_json(hrp: &str, script: &Script, feathers: u64) -> Value {
     let (address, kind) = match script {
         Script::PayToKey { .. } | Script::Vault { .. } => {
             (canary_consensus::script_address(hrp, script), "address")
@@ -454,7 +454,7 @@ fn input_json(
     row
 }
 
-fn resolve_prevout(
+pub(crate) fn resolve_prevout(
     chain: &canary_consensus::Chain,
     pool: Option<&canary_mempool::Mempool>,
     txid: &Hash,
@@ -468,7 +468,7 @@ fn resolve_prevout(
     Some((output.script.clone(), output.value))
 }
 
-fn tx_fee(
+pub(crate) fn tx_fee(
     chain: &canary_consensus::Chain,
     pool: Option<&canary_mempool::Mempool>,
     tx: &Tx,

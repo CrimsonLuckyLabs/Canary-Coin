@@ -138,12 +138,13 @@ fn handle_conn(shared: Arc<Shared>, mut stream: TcpStream) -> Result<(), String>
         return Ok(());
     }
     let value = if body.is_empty() {
-        json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"empty body"}})
+        json!({"jsonrpc":"2.0","id":null,"error":{"code":crate::rpc_btc::RPC_PARSE_ERROR,"message":"empty body"}})
     } else {
         match serde_json::from_str::<Value>(body) {
+            Ok(Value::Array(batch)) => dispatch_batch(&shared, &batch),
             Ok(req) => dispatch(&shared, &req),
             Err(err) => {
-                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":err.to_string()}})
+                json!({"jsonrpc":"2.0","id":null,"error":{"code":crate::rpc_btc::RPC_PARSE_ERROR,"message":err.to_string()}})
             }
         }
     };
@@ -157,17 +158,101 @@ fn handle_conn(shared: Arc<Shared>, mut stream: TcpStream) -> Result<(), String>
     Ok(())
 }
 
-fn dispatch(shared: &Shared, req: &Value) -> Value {
-    let id = req.get("id").cloned().unwrap_or(Value::Null);
-    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-    let params = req.get("params").cloned().unwrap_or(json!([]));
-    match call(shared, method, &params) {
-        Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
-        Err(err) => json!({"jsonrpc":"2.0","id":id,"error":{"code":-1,"message":err}}),
+/// Most requests one batch may carry.
+const MAX_BATCH: usize = 1000;
+
+/// An RPC failure with a Bitcoin Core error code.
+#[derive(Debug)]
+pub(crate) struct RpcError {
+    pub code: i64,
+    pub message: String,
+}
+
+impl RpcError {
+    pub(crate) fn new(code: i64, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
     }
 }
 
-fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> {
+/// Plain error text keeps its message. The code follows Bitcoin Core for
+/// the messages that have a Bitcoin equivalent, and is -1 otherwise.
+impl From<String> for RpcError {
+    fn from(message: String) -> Self {
+        use crate::rpc_btc::*;
+        let code = if message.starts_with("unknown method") {
+            RPC_METHOD_NOT_FOUND
+        } else if message == "unknown block" || message == "unknown transaction" {
+            RPC_INVALID_ADDRESS_OR_KEY
+        } else if message == "no wallet" {
+            RPC_WALLET_NOT_FOUND
+        } else {
+            RPC_MISC_ERROR
+        };
+        Self { code, message }
+    }
+}
+
+impl From<&str> for RpcError {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+/// A JSON array body: each request answered in order, as Bitcoin Core does.
+fn dispatch_batch(shared: &Shared, batch: &[Value]) -> Value {
+    use crate::rpc_btc::RPC_INVALID_REQUEST;
+    if batch.is_empty() || batch.len() > MAX_BATCH {
+        return json!({"jsonrpc":"2.0","id":null,"error":{
+            "code": RPC_INVALID_REQUEST,
+            "message": format!("a batch must hold 1 to {MAX_BATCH} requests"),
+        }});
+    }
+    Value::Array(batch.iter().map(|req| dispatch(shared, req)).collect())
+}
+
+/// One request. A request that says `"jsonrpc": "2.0"` gets a JSON-RPC 2.0
+/// reply, exactly as before. Any other request gets Bitcoin Core's legacy
+/// reply, which always carries both `result` and `error`.
+fn dispatch(shared: &Shared, req: &Value) -> Value {
+    use crate::rpc_btc::RPC_INVALID_REQUEST;
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let v2 = req.get("jsonrpc").and_then(|v| v.as_str()) == Some("2.0");
+    let outcome = if !req.is_object() {
+        Err(RpcError::new(
+            RPC_INVALID_REQUEST,
+            "request must be a JSON object",
+        ))
+    } else {
+        match req.get("method") {
+            Some(Value::String(method)) => {
+                let params = req.get("params").cloned().unwrap_or(json!([]));
+                call(shared, method, &params)
+            }
+            _ => Err(RpcError::new(
+                RPC_INVALID_REQUEST,
+                "method must be a string",
+            )),
+        }
+    };
+    match (outcome, v2) {
+        (Ok(result), true) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+        (Err(err), true) => {
+            json!({"jsonrpc":"2.0","id":id,"error":{"code":err.code,"message":err.message}})
+        }
+        (Ok(result), false) => json!({"result":result,"error":null,"id":id}),
+        (Err(err), false) => {
+            json!({"result":null,"error":{"code":err.code,"message":err.message},"id":id})
+        }
+    }
+}
+
+fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError> {
+    if let Some(result) = crate::rpc_btc::call(shared, method, params) {
+        return result;
+    }
     let p = |i: usize| params.get(i).cloned().unwrap_or(Value::Null);
     let text = |i: usize| -> Result<String, String> {
         params
@@ -205,7 +290,20 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
                     "anchor_height": anchor,
                 })
             });
+            let height = chain.height();
+            let (progress, ibd) = crate::rpc_btc::sync_progress(shared, height);
+            let peer_height = shared.best_peer_height.load(Ordering::Relaxed);
             Ok(json!({
+                "chain": bitcoin_chain_name(chain.params().name),
+                "headers": peer_height.max(height),
+                "difficulty": crate::rpc_btc::tip_difficulty(&chain),
+                "time": chain.tip_time(),
+                "mediantime": chain.tip_median_time_past(),
+                "verificationprogress": progress,
+                "initialblockdownload": ibd,
+                "chainwork": chain.tip_work().to_str_radix(16),
+                "pruned": false,
+                "warnings": Vec::<String>::new(),
                 "network": chain.params().name,
                 "ticker": TICKER,
                 "blocks": chain.height(),
@@ -221,9 +319,16 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
         "getbestblockhash" => Ok(json!(hex::encode(shared.chain.lock().unwrap().tip().0))),
         "getblockcount" => Ok(json!(shared.chain.lock().unwrap().height())),
         "getblockhash" => {
-            let height = p(0).as_u64().ok_or("height")?;
+            let height = p(0)
+                .as_u64()
+                .ok_or_else(|| RpcError::new(crate::rpc_btc::RPC_INVALID_PARAMETER, "height"))?;
             let chain = shared.chain.lock().unwrap();
-            let hash = chain.canon_hashes().get(height as usize).ok_or("height")?;
+            let hash = chain.canon_hashes().get(height as usize).ok_or_else(|| {
+                RpcError::new(
+                    crate::rpc_btc::RPC_INVALID_PARAMETER,
+                    "Block height out of range",
+                )
+            })?;
             Ok(json!(hex::encode(hash.0)))
         }
         "getblockheader" | "getblock" => {
@@ -242,16 +347,49 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
                 return Ok(json!(hex::encode(bytes)));
             }
             let mut value = header_json(block, chain.height_of_hash(&hash));
+            crate::rpc_btc::add_bitcoin_header_fields(&mut value, &chain, block);
             if method == "getblock" {
-                value["tx"] = json!(block
-                    .txs
-                    .iter()
-                    .map(|tx| hex::encode(tx.txid().0))
-                    .collect::<Vec<_>>());
+                value["size"] = json!(block.encode().len());
+                // Verbosity 2 or more decodes every transaction, as in bitcoind.
+                let decoded = p(1).as_u64().is_some_and(|level| level >= 2);
+                value["tx"] = if decoded {
+                    json!(block
+                        .txs
+                        .iter()
+                        .map(|tx| crate::rpc_btc::tx_json(&chain, None, shared.params.hrp, tx))
+                        .collect::<Vec<_>>())
+                } else {
+                    json!(block
+                        .txs
+                        .iter()
+                        .map(|tx| hex::encode(tx.txid().0))
+                        .collect::<Vec<_>>())
+                };
             }
             Ok(value)
         }
-        "getrawtransaction" => raw_tx(shared, &p(0)),
+        "getrawtransaction" => {
+            // No flag keeps the original {hex, blockhash} reply. `false` or 0
+            // gives bitcoind's plain hex; `true` or 1 its decoded JSON.
+            let flag = p(1);
+            let verbose = match &flag {
+                Value::Null => None,
+                Value::Bool(on) => Some(*on),
+                Value::Number(n) => Some(n.as_u64().unwrap_or(0) > 0),
+                _ => {
+                    return Err(RpcError::new(
+                        crate::rpc_btc::RPC_TYPE_ERROR,
+                        "verbose must be a boolean or a number",
+                    ))
+                }
+            };
+            let base = raw_tx(shared, &p(0))?;
+            match verbose {
+                None => Ok(base),
+                Some(false) => Ok(base["hex"].clone()),
+                Some(true) => verbose_raw_tx(shared, &base),
+            }
+        }
         "gettxout" => {
             let txid = parse_hash(p(0).as_str().unwrap_or(""))?;
             let vout = p(1).as_u64().ok_or("vout")? as u32;
@@ -267,6 +405,11 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
                 None => Ok(Value::Null),
             }
         }
+        "getrawmempool" if p(0).as_bool() == Some(true) => {
+            let chain = shared.chain.lock().unwrap();
+            let pool = shared.mempool.lock().unwrap();
+            Ok(crate::rpc_btc::mempool_verbose(&chain, &pool))
+        }
         "getrawmempool" => {
             let ids: Vec<String> = shared
                 .mempool
@@ -277,14 +420,29 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
                 .collect();
             Ok(json!(ids))
         }
-        "getmempoolinfo" => Ok(json!({
-            "size": shared.mempool.lock().unwrap().len(),
-            "fee_rate": format_feathers(shared.params.relay_fee_feathers_per_byte),
-        })),
+        "getmempoolinfo" => {
+            let chain = shared.chain.lock().unwrap();
+            let pool = shared.mempool.lock().unwrap();
+            let total_fee: u64 = pool.iter().filter_map(|tx| pool.fee(&chain, tx).ok()).sum();
+            let rate = shared.params.relay_fee_feathers_per_byte;
+            Ok(json!({
+                "loaded": true,
+                "size": pool.len(),
+                "bytes": pool.bytes(),
+                "usage": pool.bytes(),
+                "total_fee": crate::rpc_btc::coins(total_fee),
+                "total_fee_feathers": total_fee,
+                "maxmempool": 8_000_000,
+                "mempoolminfee": crate::rpc_btc::per_kb(rate),
+                "minrelaytxfee": crate::rpc_btc::per_kb(rate),
+                "fee_rate": format_feathers(rate),
+            }))
+        }
         "sendrawtransaction" => {
-            let bytes = hex::decode(p(0).as_str().unwrap_or("")).map_err(|e| e.to_string())?;
-            let tx = Tx::decode(&bytes).map_err(|e| e.to_string())?;
-            let id = shared.accept_tx(tx, true)?;
+            let tx = crate::rpc_btc::decode_tx_hex(p(0).as_str().unwrap_or(""))?;
+            let id = shared
+                .accept_tx(tx, true)
+                .map_err(|err| RpcError::new(crate::rpc_btc::RPC_VERIFY_REJECTED, err))?;
             Ok(json!(hex::encode(id.0)))
         }
         "getcanarystatus" => {
@@ -416,7 +574,7 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
             shared.touch();
             Ok(json!(address))
         }
-        "listaddresses" => list_addresses(shared),
+        "listaddresses" => Ok(list_addresses(shared)?),
         "setaddresslabel" => {
             let address = text(0)?;
             let label = opt(1);
@@ -457,7 +615,7 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
             shared.touch();
             Ok(json!(address))
         }
-        "getbalance" => get_balance(shared),
+        "getbalance" => Ok(get_balance(shared)?),
         "sendtoaddress" => {
             let address = text(0)?;
             let amount = text(1)?;
@@ -473,7 +631,7 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
                 scheme.as_deref()
             )?))
         }
-        "listtransactions" => list_transactions(shared),
+        "listtransactions" => Ok(list_transactions(shared)?),
         "setmining" => {
             let on = p(0).as_bool().ok_or("bool")?;
             shared.set_mining(on)?;
@@ -487,7 +645,7 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
         "previewsend" => {
             let amount = text(0)?;
             let scheme = opt(1);
-            preview_send(
+            Ok(preview_send(
                 shared,
                 &amount,
                 if scheme.trim().is_empty() {
@@ -495,7 +653,7 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
                 } else {
                     Some(scheme.as_str())
                 },
-            )
+            )?)
         }
         "setpausewithoutpeers" => {
             let on = p(0).as_bool().ok_or("bool")?;
@@ -518,7 +676,7 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
             shared.touch();
             Ok(json!(ok))
         }
-        "getmininginfo" => mining_info(shared),
+        "getmininginfo" => Ok(mining_info(shared)?),
         "validateaddress" => {
             let address = text(0)?;
             let address = address.trim();
@@ -530,7 +688,14 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
                         .map_err(|e| e.to_string())
                 });
             Ok(match checked {
-                Ok(hrp) if hrp == shared.params.hrp => json!({"isvalid": true, "address": address}),
+                Ok(hrp) if hrp == shared.params.hrp => {
+                    let mut value = json!({"isvalid": true, "address": address});
+                    if let Ok(script) = canary_wallet::script_from_address(address) {
+                        value["scriptPubKey"] = json!(hex::encode(script.encode()));
+                        value["isscript"] = json!(false);
+                    }
+                    value
+                }
                 Ok(hrp) => json!({
                     "isvalid": false,
                     "address": address,
@@ -617,6 +782,12 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
             let height = shared.chain.lock().unwrap().height();
             let peer_height = shared.best_peer_height.load(Ordering::Relaxed);
             Ok(json!({
+                "version": node_version_number(),
+                "subversion": format!("/Canary:{}/", env!("CARGO_PKG_VERSION")),
+                "connections": peers,
+                "networkactive": shared.cmd.lock().unwrap().is_some(),
+                "relayfee": crate::rpc_btc::per_kb(shared.params.relay_fee_feathers_per_byte),
+                "warnings": Vec::<String>::new(),
                 "network": shared.params.name,
                 "peers": peers,
                 "banned": shared.net_banned(),
@@ -628,7 +799,7 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> 
                 "remembered": crate::read_seed_file(&dir.join("peers.txt")).unwrap_or_default(),
             }))
         }
-        _ => Err(format!("unknown method {method}")),
+        _ => Err(format!("unknown method {method}").into()),
     }
 }
 
@@ -844,6 +1015,12 @@ fn list_addresses(shared: &Shared) -> Result<Value, String> {
 }
 
 fn mining_info(shared: &Shared) -> Result<Value, String> {
+    let (chain_height, difficulty) = {
+        let chain = shared.chain.lock().unwrap();
+        (chain.height(), crate::rpc_btc::tip_difficulty(&chain))
+    };
+    let networkhashps = crate::rpc_btc::default_hashps(shared);
+    let pooledtx = shared.mempool.lock().unwrap().len();
     let stats = shared.miner_stats.lock().unwrap();
     let per_sec = if stats.mining_ms == 0 {
         0.0
@@ -877,7 +1054,59 @@ fn mining_info(shared: &Shared) -> Result<Value, String> {
         "last_interval_seconds": eta,
         "last_interval_ms": stats.last_interval_ms,
         "payout": shared.wallet.lock().unwrap().as_ref().and_then(|wallet| wallet.mining_payout()),
+        "blocks": chain_height,
+        "difficulty": difficulty,
+        "networkhashps": networkhashps,
+        "pooledtx": pooledtx,
+        "chain": bitcoin_chain_name(shared.params.name),
+        "warnings": Vec::<String>::new(),
     }))
+}
+
+/// Bitcoin Core's `chain` names: `main` and `test`; other networks keep
+/// their Canary name.
+fn bitcoin_chain_name(name: &str) -> &str {
+    match name {
+        "mainnet" => "main",
+        "testnet" => "test",
+        other => other,
+    }
+}
+
+/// Version as one number, the way bitcoind reports it: 0.2.2 is 202.
+fn node_version_number() -> u64 {
+    let mut parts = env!("CARGO_PKG_VERSION")
+        .split('.')
+        .map(|part| part.parse::<u64>().unwrap_or(0));
+    let major = parts.next().unwrap_or(0);
+    let minor = parts.next().unwrap_or(0);
+    let patch = parts.next().unwrap_or(0);
+    major * 10_000 + minor * 100 + patch
+}
+
+/// Verbose `getrawtransaction`: bitcoind's decoded JSON plus `hex`, and the
+/// block fields when the transaction is confirmed.
+fn verbose_raw_tx(shared: &Shared, base: &Value) -> Result<Value, RpcError> {
+    let tx = crate::rpc_btc::decode_tx_hex(base["hex"].as_str().unwrap_or(""))?;
+    let chain = shared.chain.lock().unwrap();
+    let pool = shared.mempool.lock().unwrap();
+    let mut value = crate::rpc_btc::tx_json(&chain, Some(&pool), shared.params.hrp, &tx);
+    value["hex"] = base["hex"].clone();
+    if let Some(block_hash) = base["blockhash"].as_str() {
+        value["blockhash"] = json!(block_hash);
+        let hash = parse_hash(block_hash)?;
+        if let (Some(height), Some(block)) = (chain.height_of_hash(&hash), chain.block(&hash)) {
+            value["confirmations"] = json!(chain.height().saturating_sub(height) + 1);
+            value["time"] = json!(block.header.time);
+            value["blocktime"] = json!(block.header.time);
+        }
+    }
+    for key in ["witness_pruned", "mempool"] {
+        if !base[key].is_null() {
+            value[key] = base[key].clone();
+        }
+    }
+    Ok(value)
 }
 
 fn authorized(shared: &Shared, head: &str) -> bool {
