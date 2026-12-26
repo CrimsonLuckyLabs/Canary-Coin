@@ -7,6 +7,7 @@
 mod explorer_http;
 mod rpc;
 mod rpc_btc;
+mod rpc_spend;
 mod rpc_wallet;
 
 use canary_consensus::{ApplyResult, Block, Chain, NetworkParams, OutPoint, Script, Tx};
@@ -16,7 +17,7 @@ use canary_p2p::{spawn, BlockTake, Cmd, HeaderPlan, Hooks, Net, PeerLimits, Tip}
 use canary_primitives::Hash;
 use canary_storage::Store;
 use canary_wallet::{script_from_address, Wallet};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -108,7 +109,26 @@ struct Shared {
     mine_requested: AtomicBool,
     /// When this node started, for `uptime`.
     started: Instant,
+    /// Node data directory (chain, wallet, mempool.dat, lockedunspent.json).
+    datadir: PathBuf,
+    /// Coins `lockunspent` keeps out of coin selection. `true` = persistent.
+    locked: Mutex<HashMap<OutPoint, bool>>,
+    /// The mempool changed since it was last written to mempool.dat.
+    mempool_dirty: AtomicBool,
+    /// Last time the wallet's unconfirmed transactions were announced again.
+    resent_at: Mutex<Instant>,
 }
+
+/// File the mempool is kept in across restarts.
+const MEMPOOL_FILE: &str = "mempool.dat";
+const MEMPOOL_MAGIC: &[u8; 8] = b"CNRYMEM1";
+/// Persistent `lockunspent` locks.
+const LOCKS_FILE: &str = "lockedunspent.json";
+/// How often the wallet's own unconfirmed transactions are announced again,
+/// so a payment survives peers that restarted and forgot it.
+const RESEND_EVERY: Duration = Duration::from_secs(10 * 60);
+/// First resend after start: long enough for peers to connect.
+const RESEND_FIRST: Duration = Duration::from_secs(60);
 
 /// Progress while [`Node::start_with_progress`] opens the local chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,7 +249,19 @@ impl Node {
             best_peer_height: Arc::new(AtomicU64::new(0)),
             pause_without_peers: AtomicBool::new(false),
             mine_requested: AtomicBool::new(false),
+            datadir: config.datadir.clone(),
+            locked: Mutex::new(HashMap::new()),
+            mempool_dirty: AtomicBool::new(false),
+            resent_at: Mutex::new(Instant::now() - RESEND_EVERY + RESEND_FIRST),
         });
+        shared.load_locks();
+        let restored = shared.load_mempool();
+        if restored.0 + restored.1 > 0 {
+            eprintln!(
+                "mempool: restored {} transaction(s) from {MEMPOOL_FILE}, dropped {} no longer valid",
+                restored.0, restored.1
+            );
+        }
         let p2p_port = shared.params.p2p_port;
         let identity = config.datadir.join("p2p.key");
         let listen_on = if config.listen_public {
@@ -393,6 +425,9 @@ fn parse_scheme_id(name: &str) -> Result<canary_primitives::SchemeId, String> {
 
 impl Drop for Node {
     fn drop(&mut self) {
+        if let Err(err) = self.shared.save_mempool() {
+            eprintln!("mempool save failed: {err}");
+        }
         self.shared.stop.store(true, Ordering::Relaxed);
         let start = std::time::Instant::now();
         while Arc::strong_count(&self.shared) > 1 && start.elapsed() < Duration::from_secs(3) {
@@ -550,6 +585,15 @@ fn autolock_loop(shared: Arc<Shared>) {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+        if shared.mempool_dirty.load(Ordering::Relaxed) {
+            if let Err(err) = shared.save_mempool() {
+                eprintln!("mempool save failed: {err}");
+            }
+        }
+        let due = shared.resent_at.lock().unwrap().elapsed() >= RESEND_EVERY;
+        if due && shared.peer_count_now() > 0 {
+            shared.resend_wallet_txs();
+        }
         let limit = Duration::from_secs(shared.autolock_secs.load(Ordering::Relaxed).max(1));
         shared.lock_if_idle(limit);
         shared.lock_if_deadline_passed();
@@ -674,6 +718,7 @@ impl Shared {
                 let _ = mem.insert(&chain, tx);
             }
             drop(mem);
+            self.mempool_dirty.store(true, Ordering::Relaxed);
         }
         let grew = matches!(apply.result, ApplyResult::Extended | ApplyResult::Reorg);
         if matches!(
@@ -696,6 +741,7 @@ impl Shared {
         let id = mem.insert(&chain, tx).map_err(|e| format!("{e:?}"))?;
         drop(mem);
         drop(chain);
+        self.mempool_dirty.store(true, Ordering::Relaxed);
         if announce {
             self.announce(Cmd::AnnounceTx(raw));
         }
@@ -1023,6 +1069,207 @@ impl Shared {
         Ok(address)
     }
 
+    /// Coins a new payment must not take: spent by the mempool, or locked
+    /// with `lockunspent`.
+    fn spend_skip(&self) -> HashSet<OutPoint> {
+        let mut skip = self.reserved();
+        skip.extend(self.locked.lock().unwrap().keys().cloned());
+        skip
+    }
+
+    /// Writes the mempool to `mempool.dat`, parents before children, so a
+    /// restart (or a crash after this) does not lose waiting payments. The
+    /// file is replaced in one rename.
+    fn save_mempool(&self) -> Result<PathBuf, String> {
+        self.mempool_dirty.store(false, Ordering::Relaxed);
+        let txs: Vec<Tx> = {
+            let pool = self.mempool.lock().unwrap();
+            let mut left: Vec<Tx> = pool.iter().cloned().collect();
+            left.sort_by_key(|tx| tx.txid());
+            let mut ordered = Vec::with_capacity(left.len());
+            let mut done: HashSet<Hash> = HashSet::new();
+            while !left.is_empty() {
+                let in_pool: HashSet<Hash> = left.iter().map(|tx| tx.txid()).collect();
+                let (ready, wait): (Vec<Tx>, Vec<Tx>) = left.into_iter().partition(|tx| {
+                    tx.inputs
+                        .iter()
+                        .all(|i| !in_pool.contains(&i.prev.txid) || done.contains(&i.prev.txid))
+                });
+                if ready.is_empty() {
+                    // cannot happen in a consistent pool; keep the rest as is
+                    ordered.extend(wait);
+                    break;
+                }
+                for tx in ready {
+                    done.insert(tx.txid());
+                    ordered.push(tx);
+                }
+                left = wait;
+            }
+            ordered
+        };
+        let mut body = Vec::with_capacity(16 + txs.len() * 2048);
+        body.extend_from_slice(MEMPOOL_MAGIC);
+        body.extend_from_slice(&(txs.len() as u32).to_le_bytes());
+        for tx in &txs {
+            let raw = tx.encode();
+            body.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            body.extend_from_slice(&raw);
+        }
+        let path = self.datadir.join(MEMPOOL_FILE);
+        let tmp = self.datadir.join(format!("{MEMPOOL_FILE}.new"));
+        let written = std::fs::write(&tmp, &body).and_then(|_| std::fs::rename(&tmp, &path));
+        if let Err(err) = written {
+            self.mempool_dirty.store(true, Ordering::Relaxed);
+            return Err(err.to_string());
+        }
+        Ok(path)
+    }
+
+    /// Reads `mempool.dat` back through the normal mempool checks. Returns
+    /// (restored, dropped): a transaction is dropped when a block already
+    /// holds it, it conflicts, or its inputs are gone.
+    fn load_mempool(&self) -> (usize, usize) {
+        let Ok(body) = std::fs::read(self.datadir.join(MEMPOOL_FILE)) else {
+            return (0, 0);
+        };
+        if body.len() < 12 || &body[..8] != MEMPOOL_MAGIC {
+            eprintln!("mempool: {MEMPOOL_FILE} is not a Canary mempool file; ignored");
+            return (0, 0);
+        }
+        let count = u32::from_le_bytes([body[8], body[9], body[10], body[11]]) as usize;
+        let mut at = 12;
+        let mut txs = Vec::new();
+        for _ in 0..count {
+            let Some(len) = body.get(at..at + 4) else {
+                break;
+            };
+            let len = u32::from_le_bytes([len[0], len[1], len[2], len[3]]) as usize;
+            let Some(raw) = body.get(at + 4..at + 4 + len) else {
+                break;
+            };
+            at += 4 + len;
+            if let Ok(tx) = Tx::decode(raw) {
+                txs.push(tx);
+            }
+        }
+        let total = txs.len();
+        let chain = self.chain.lock().unwrap();
+        let mut pool = self.mempool.lock().unwrap();
+        // Parents come first in the file; a few passes also cover files
+        // written in another order.
+        for _ in 0..4 {
+            let mut retry = Vec::new();
+            for tx in txs {
+                if chain.tx_block(&tx.txid()).is_some() {
+                    continue;
+                }
+                if pool.insert(&chain, tx.clone()).is_err() {
+                    retry.push(tx);
+                }
+            }
+            if retry.is_empty() {
+                break;
+            }
+            txs = retry;
+        }
+        let restored = pool.len();
+        (restored, total - restored)
+    }
+
+    /// The mempool transactions that spend this wallet's coins: payments the
+    /// wallet made and has not seen confirmed yet.
+    fn wallet_unconfirmed(&self) -> Vec<Tx> {
+        let owned: HashSet<Script> = {
+            let slot = self.wallet.lock().unwrap();
+            let Some(wallet) = slot.as_ref() else {
+                return Vec::new();
+            };
+            wallet.scripts().into_iter().collect()
+        };
+        let chain = self.chain.lock().unwrap();
+        let pool = self.mempool.lock().unwrap();
+        let mut out: Vec<Tx> = pool
+            .iter()
+            .filter(|tx| {
+                tx.inputs.iter().any(|input| {
+                    crate::explorer_http::resolve_prevout(
+                        &chain,
+                        Some(&pool),
+                        &input.prev.txid,
+                        input.prev.vout,
+                    )
+                    .is_some_and(|(script, _)| owned.contains(&script))
+                })
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|tx| tx.txid());
+        out
+    }
+
+    /// Announces the wallet's unconfirmed payments to every peer again.
+    fn resend_wallet_txs(&self) -> Vec<Hash> {
+        *self.resent_at.lock().unwrap() = Instant::now();
+        let txs = self.wallet_unconfirmed();
+        txs.into_iter()
+            .map(|tx| {
+                let id = tx.txid();
+                self.announce(Cmd::AnnounceTx(tx.encode()));
+                id
+            })
+            .collect()
+    }
+
+    fn load_locks(&self) {
+        let Ok(text) = std::fs::read_to_string(self.datadir.join(LOCKS_FILE)) else {
+            return;
+        };
+        let Ok(list) = serde_json::from_str::<Vec<serde_json::Value>>(&text) else {
+            return;
+        };
+        let mut locked = self.locked.lock().unwrap();
+        for item in list {
+            let txid = item["txid"].as_str().and_then(|t| hex::decode(t).ok());
+            let vout = item["vout"].as_u64();
+            if let (Some(txid), Some(vout)) = (txid, vout) {
+                if let Ok(txid) = <[u8; 32]>::try_from(txid) {
+                    locked.insert(
+                        OutPoint {
+                            txid: Hash(txid),
+                            vout: vout as u32,
+                        },
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
+    fn save_locks(&self) -> Result<(), String> {
+        let mut list: Vec<(String, u32)> = self
+            .locked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, persistent)| **persistent)
+            .map(|(op, _)| (hex::encode(op.txid.0), op.vout))
+            .collect();
+        list.sort();
+        let body: Vec<serde_json::Value> = list
+            .into_iter()
+            .map(|(txid, vout)| serde_json::json!({ "txid": txid, "vout": vout }))
+            .collect();
+        let path = self.datadir.join(LOCKS_FILE);
+        let tmp = self.datadir.join(format!("{LOCKS_FILE}.new"));
+        std::fs::write(
+            &tmp,
+            serde_json::to_vec_pretty(&body).map_err(|e| e.to_string())?,
+        )
+        .and_then(|_| std::fs::rename(&tmp, &path))
+        .map_err(|e| e.to_string())
+    }
+
     fn reserved(&self) -> HashSet<OutPoint> {
         let pool = self.mempool.lock().unwrap();
         pool.iter()
@@ -1035,7 +1282,7 @@ impl Shared {
     }
 
     fn send_scheme(&self, to: &str, amount: &str, scheme: Option<&str>) -> Result<String, String> {
-        let skip = self.reserved();
+        let skip = self.spend_skip();
         let only = match scheme {
             Some(name) if !name.trim().is_empty() => Some(parse_scheme_id(name)?),
             _ => None,
@@ -2864,6 +3111,510 @@ mod tests {
         assert_eq!(details[1]["category"], "receive");
         assert_eq!(details[1]["amount"], json!(2.0));
         assert!(details.iter().all(|row| row["address"] == own));
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn ok_rpc(node: &Node, method: &str, params: serde_json::Value) -> serde_json::Value {
+        let reply = node.rpc(method, params).unwrap();
+        assert!(reply["error"].is_null(), "{method}: {reply}");
+        reply["result"].clone()
+    }
+
+    fn err_rpc(node: &Node, method: &str, params: serde_json::Value) -> serde_json::Value {
+        let reply = node.rpc(method, params).unwrap();
+        assert!(reply.get("result").is_none(), "{method}: {reply}");
+        reply["error"].clone()
+    }
+
+    fn mine_blocks(node: &Node, count: u64) {
+        let target = node.height() + count;
+        node.set_mining(true).unwrap();
+        wait_until("blocks mined", || {
+            node.height() >= target && node.shared.mempool.lock().unwrap().is_empty()
+        })
+        .unwrap();
+        node.set_mining(false).unwrap();
+    }
+
+    /// Starts a node on a datadir a dropped node may still be letting go of.
+    fn restart(config: impl Fn() -> NodeConfig) -> Node {
+        let start = std::time::Instant::now();
+        loop {
+            match Node::start(config()) {
+                Ok(node) => return node,
+                Err(err) if start.elapsed() < Duration::from_secs(60) => {
+                    assert!(err.contains("already open"), "{err}");
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                Err(err) => panic!("restart: {err}"),
+            }
+        }
+    }
+
+    /// A peer that missed a payment (it was not connected, or it restarted
+    /// and lost its mempool) gets it when the wallet resends.
+    #[test]
+    fn a_resend_reaches_a_peer_that_missed_the_payment() {
+        let root = std::env::temp_dir().join(format!(
+            "canary-resend-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = |name: &str| NodeConfig {
+            datadir: root.join(name),
+            rpc_port: 0,
+            params: NetworkParams::devnet(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        };
+        let a = Node::start(mk("a")).unwrap();
+        a.create_wallet("pw").unwrap();
+        mine_blocks(&a, 3);
+        let b = Node::start(mk("b")).unwrap();
+        b.create_wallet("pw").unwrap();
+        let bob = b.new_address().unwrap();
+        b.dial(a.listen());
+        let target = a.height();
+        wait_until("b syncs", || b.height() >= target && b.peer_count() >= 1).unwrap();
+        // Paid while b is connected: b sees it, then forgets it.
+        let txid = a.send(&bob, "1").unwrap();
+        let id = parse_test_hash(&txid);
+        wait_until("b hears the payment", || {
+            b.shared.mempool.lock().unwrap().get(&id).is_some()
+        })
+        .unwrap();
+        *b.shared.mempool.lock().unwrap() = Mempool::new();
+        assert_eq!(
+            ok_rpc(&a, "resendwallettransactions", serde_json::json!([])),
+            serde_json::json!([txid])
+        );
+        wait_until("b hears the payment again", || {
+            b.shared.mempool.lock().unwrap().get(&id).is_some()
+        })
+        .unwrap();
+        // b's own wallet has nothing waiting, so it resends nothing.
+        assert_eq!(
+            ok_rpc(&b, "resendwallettransactions", serde_json::json!([])),
+            serde_json::json!([])
+        );
+        drop(b);
+        drop(a);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bitcoin_style_spend_rpc() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!(
+            "canary-btcspend-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = |datadir: std::path::PathBuf| NodeConfig {
+            datadir,
+            rpc_port: 0,
+            params: NetworkParams::devnet(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        };
+        let node = Node::start(config(dir.clone())).expect("devnet starts");
+        node.create_wallet("pw").unwrap();
+        let receive = ok_rpc(&node, "getreceivingaddress", json!([]))
+            .as_str()
+            .unwrap()
+            .to_string();
+        ok_rpc(&node, "setminingpayout", json!([receive.clone()]));
+        mine_blocks(&node, 8);
+        let bob_node = Node::start(config(dir.join("bob"))).expect("bob starts");
+        bob_node.create_wallet("pw").unwrap();
+        let bob1 = bob_node.new_address().unwrap();
+        let bob2 = bob_node.new_address().unwrap();
+        let bob3 = bob_node.new_address().unwrap();
+        drop(bob_node);
+        let paid_to = |tx: &canary_consensus::Tx, address: &str| -> u64 {
+            let script = canary_wallet::script_from_address(address).unwrap();
+            tx.outputs
+                .iter()
+                .filter(|o| o.script == script)
+                .map(|o| o.value)
+                .sum()
+        };
+        let pool_tx = |txid: &str| -> canary_consensus::Tx {
+            let id = parse_test_hash(txid);
+            node.shared
+                .mempool
+                .lock()
+                .unwrap()
+                .get(&id)
+                .cloned()
+                .expect("in mempool")
+        };
+
+        // getbalances agrees with getwalletinfo.
+        let balances = ok_rpc(&node, "getbalances", json!([]));
+        let info = ok_rpc(&node, "getwalletinfo", json!([]));
+        assert_eq!(
+            balances["mine"]["trusted_feathers"],
+            info["balance_feathers"]
+        );
+        assert_eq!(balances["mine"]["untrusted_pending_feathers"], 0);
+        assert_eq!(balances["lastprocessedblock"]["height"], node.height());
+
+        // sendmany pays every address exactly, in one transaction.
+        let txid = ok_rpc(
+            &node,
+            "sendmany",
+            json!(["", {bob1.clone(): 1, bob2.clone(): "2.5"}]),
+        )
+        .as_str()
+        .unwrap()
+        .to_string();
+        let tx = pool_tx(&txid);
+        assert_eq!(paid_to(&tx, &bob1), 100_000_000);
+        assert_eq!(paid_to(&tx, &bob2), 250_000_000);
+        assert_eq!(tx.outputs.len(), 3, "two payments and change");
+        let view = ok_rpc(&node, "gettransaction", json!([txid.clone()]));
+        let fee = -view["fee_feathers"].as_i64().unwrap() as u64;
+        let relay = node.shared.params.relay_fee_feathers_per_byte;
+        assert!(fee >= tx.encode().len() as u64 * relay, "{view}");
+        // The change is the wallet's own, so it counts as trusted at once.
+        let after = ok_rpc(&node, "getbalances", json!([]));
+        assert_eq!(
+            after["mine"]["trusted_feathers"].as_u64().unwrap(),
+            balances["mine"]["trusted_feathers"].as_u64().unwrap() - 350_000_000 - fee
+        );
+
+        // subtractfeefrom: bob1 pays the fee, the wallet sends exactly 3.
+        let verbose = ok_rpc(
+            &node,
+            "sendmany",
+            json!(["", {bob1.clone(): 2, bob3.clone(): 1}, 1, "", [bob1.clone()], null, null, null, null, true]),
+        );
+        let fee2 = verbose["fee_feathers"].as_u64().unwrap();
+        let tx2 = pool_tx(verbose["txid"].as_str().unwrap());
+        assert_eq!(paid_to(&tx2, &bob1), 200_000_000 - fee2);
+        assert_eq!(paid_to(&tx2, &bob3), 100_000_000);
+
+        // A higher fee_rate pays more per byte.
+        let rich = ok_rpc(
+            &node,
+            "sendmany",
+            json!(["", {bob3.clone(): "0.5"}, 1, "", [], null, null, null, 50, true]),
+        );
+        let tx3 = pool_tx(rich["txid"].as_str().unwrap());
+        assert!(rich["fee_feathers"].as_u64().unwrap() >= tx3.encode().len() as u64 * 50);
+
+        // Refusals.
+        assert_eq!(
+            err_rpc(&node, "sendmany", json!(["x", {bob1.clone(): 1}]))["code"],
+            -8
+        );
+        assert_eq!(err_rpc(&node, "sendmany", json!(["", {}]))["code"], -8);
+        assert_eq!(
+            err_rpc(&node, "sendmany", json!(["", {bob1.clone(): -1}]))["code"],
+            -3
+        );
+        assert_eq!(
+            err_rpc(
+                &node,
+                "sendmany",
+                json!(["", {bob1.clone(): "1.123456789"}])
+            )["code"],
+            -3
+        );
+        assert_eq!(
+            err_rpc(&node, "sendmany", json!(["", {"data": "00"}]))["code"],
+            -8
+        );
+        assert_eq!(
+            err_rpc(&node, "sendmany", json!(["", {"nope": 1}]))["code"],
+            -5
+        );
+        assert_eq!(
+            err_rpc(&node, "sendmany", json!(["", {bob1.clone(): 90_000_000}]))["code"],
+            -6
+        );
+        assert_eq!(
+            err_rpc(
+                &node,
+                "sendmany",
+                json!(["", {bob1.clone(): 1}, 1, "", [bob2.clone()]])
+            )["code"],
+            -8
+        );
+
+        // createrawtransaction -> fundrawtransaction -> sign -> send.
+        let raw = ok_rpc(
+            &node,
+            "createrawtransaction",
+            json!([[], {bob2.clone(): 3}]),
+        );
+        let decoded = ok_rpc(&node, "decoderawtransaction", json!([raw.clone()]));
+        assert_eq!(decoded["vin"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            err_rpc(
+                &node,
+                "fundrawtransaction",
+                json!([raw.clone(), {"add_inputs": false}])
+            )["code"],
+            -6
+        );
+        assert_eq!(
+            err_rpc(
+                &node,
+                "fundrawtransaction",
+                json!([raw.clone(), {"bogus": 1}])
+            )["code"],
+            -8
+        );
+        let funded = ok_rpc(
+            &node,
+            "fundrawtransaction",
+            json!([raw.clone(), {"changePosition": 0, "lockUnspents": true}]),
+        );
+        assert_eq!(funded["changepos"], 0, "{funded}");
+        let unsigned = tx_back(funded["hex"].as_str().unwrap());
+        assert!(!unsigned.inputs.is_empty());
+        assert!(unsigned
+            .inputs
+            .iter()
+            .all(|i| matches!(i.witness, canary_consensus::Witness::Empty)));
+        assert_eq!(paid_to(&unsigned, &bob2), 300_000_000);
+        // lockUnspents locked the inputs it picked.
+        let locked = ok_rpc(&node, "listlockunspent", json!([]));
+        assert_eq!(locked.as_array().unwrap().len(), unsigned.inputs.len());
+        // Signing needs the wallet unlocked.
+        ok_rpc(&node, "walletlock", json!([]));
+        assert_eq!(
+            err_rpc(
+                &node,
+                "signrawtransactionwithwallet",
+                json!([funded["hex"]])
+            )["code"],
+            -13
+        );
+        ok_rpc(&node, "walletpassphrase", json!(["pw", 600]));
+        assert_eq!(
+            err_rpc(
+                &node,
+                "signrawtransactionwithwallet",
+                json!([funded["hex"], [], "NONE"])
+            )["code"],
+            -8
+        );
+        let signed = ok_rpc(
+            &node,
+            "signrawtransactionwithwallet",
+            json!([funded["hex"]]),
+        );
+        assert_eq!(signed["complete"], true, "{signed}");
+        let accepted = ok_rpc(&node, "testmempoolaccept", json!([[signed["hex"]]]));
+        assert_eq!(accepted[0]["allowed"], true, "{accepted}");
+        let sent = ok_rpc(&node, "sendrawtransaction", json!([signed["hex"]]));
+        let funded_tx = pool_tx(sent.as_str().unwrap());
+        assert_eq!(
+            funded["fee_feathers"].as_u64().unwrap(),
+            node.shared
+                .mempool
+                .lock()
+                .unwrap()
+                .fee(&node.shared.chain.lock().unwrap(), &funded_tx)
+                .unwrap()
+        );
+        ok_rpc(&node, "lockunspent", json!([true]));
+        assert_eq!(ok_rpc(&node, "listlockunspent", json!([])), json!([]));
+
+        // An input that is not the wallet's is reported, not signed.
+        let foreign = ok_rpc(
+            &node,
+            "createrawtransaction",
+            json!([[{"txid": "11".repeat(32), "vout": 0}], {bob1.clone(): 1}]),
+        );
+        let partial = ok_rpc(&node, "signrawtransactionwithwallet", json!([foreign]));
+        assert_eq!(partial["complete"], false);
+        assert_eq!(partial["errors"].as_array().unwrap().len(), 1, "{partial}");
+
+        // Mine everything so far, then spend one chosen coin only.
+        mine_blocks(&node, 1);
+        let coins = ok_rpc(&node, "listunspent", json!([]));
+        let coin = coins
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["amount_feathers"].as_u64().unwrap() > 400_000_000)
+            .expect("a coin over 4")
+            .clone();
+        let raw = ok_rpc(
+            &node,
+            "createrawtransaction",
+            json!([[{"txid": coin["txid"], "vout": coin["vout"]}], {bob3.clone(): 4}]),
+        );
+        let funded = ok_rpc(
+            &node,
+            "fundrawtransaction",
+            json!([raw, {"add_inputs": false, "subtractFeeFromOutputs": [0], "changeAddress": receive.clone()}]),
+        );
+        let chosen = tx_back(funded["hex"].as_str().unwrap());
+        assert_eq!(chosen.inputs.len(), 1);
+        assert_eq!(
+            hex::encode(chosen.inputs[0].prev.txid.0),
+            coin["txid"].as_str().unwrap()
+        );
+        assert_eq!(
+            paid_to(&chosen, &bob3),
+            400_000_000 - funded["fee_feathers"].as_u64().unwrap()
+        );
+        assert_eq!(
+            paid_to(&chosen, &receive),
+            coin["amount_feathers"].as_u64().unwrap() - 400_000_000
+        );
+
+        // lockunspent keeps coins out of every send and out of listunspent.
+        let mut all = Vec::new();
+        for c in coins.as_array().unwrap() {
+            all.push(json!({"txid": c["txid"], "vout": c["vout"]}));
+        }
+        let first = vec![all[0].clone()];
+        ok_rpc(&node, "lockunspent", json!([false, first.clone(), true]));
+        assert_eq!(
+            err_rpc(&node, "lockunspent", json!([false, first.clone()]))["code"],
+            -8
+        );
+        assert_eq!(
+            ok_rpc(&node, "listunspent", json!([]))
+                .as_array()
+                .unwrap()
+                .len(),
+            all.len() - 1
+        );
+        ok_rpc(&node, "lockunspent", json!([false, all[1..].to_vec()]));
+        assert_eq!(ok_rpc(&node, "listunspent", json!([])), json!([]));
+        assert_eq!(
+            err_rpc(&node, "sendmany", json!(["", {bob1.clone(): 1}]))["code"],
+            -6
+        );
+        assert!(node.send(&bob1, "1").is_err());
+        assert_eq!(
+            err_rpc(
+                &node,
+                "lockunspent",
+                json!([false, [{"txid": "22".repeat(32), "vout": 0}]])
+            )["code"],
+            -8
+        );
+        let unknown = json!([{"txid": "22".repeat(32), "vout": 0}]);
+        assert_eq!(
+            err_rpc(&node, "lockunspent", json!([true, unknown]))["code"],
+            -8
+        );
+        ok_rpc(&node, "lockunspent", json!([true, all[1..].to_vec()]));
+        assert_eq!(
+            ok_rpc(&node, "listlockunspent", json!([]))
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // History.
+        let start_hash = node.shared.chain.lock().unwrap().canon_hashes()[3];
+        let since = ok_rpc(&node, "listsinceblock", json!([hex::encode(start_hash.0)]));
+        let rows = since["transactions"].as_array().unwrap();
+        assert!(rows.iter().any(|r| r["txid"] == json!(txid)
+            && r["category"] == "send"
+            && r["address"] == json!(bob1)));
+        assert!(rows.iter().any(|r| r["category"] == "generate"));
+        assert_eq!(
+            since["lastblock"],
+            json!(hex::encode(node.shared.chain.lock().unwrap().tip().0))
+        );
+        assert_eq!(since["removed"], json!([]));
+        let deep = ok_rpc(&node, "listsinceblock", json!([null, 3]));
+        let tip = node.height();
+        assert_eq!(
+            deep["lastblock"],
+            json!(hex::encode(
+                node.shared.chain.lock().unwrap().canon_hashes()[(tip - 2) as usize].0
+            ))
+        );
+        assert_eq!(
+            err_rpc(&node, "listsinceblock", json!(["33".repeat(32)]))["code"],
+            -5
+        );
+        let received = ok_rpc(&node, "listreceivedbyaddress", json!([1, false]));
+        let row = received
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["address"] == json!(receive))
+            .expect("mining address listed")
+            .clone();
+        assert_eq!(
+            row["amount_feathers"],
+            ok_rpc(&node, "getreceivedbyaddress", json!([receive.clone()]))
+                .as_f64()
+                .map(|v| (v * 1e8).round() as u64)
+                .unwrap()
+        );
+        assert!(!row["txids"].as_array().unwrap().is_empty());
+        let with_empty = ok_rpc(&node, "listreceivedbyaddress", json!([1, true]));
+        assert!(with_empty.as_array().unwrap().len() >= received.as_array().unwrap().len());
+        let one = ok_rpc(
+            &node,
+            "listreceivedbyaddress",
+            json!([1, true, null, receive.clone()]),
+        );
+        assert_eq!(one.as_array().unwrap().len(), 1);
+
+        // Waiting payments survive a restart, and are announced again.
+        let waiting = node.send(&bob2, "1").unwrap();
+        let saved = ok_rpc(&node, "savemempool", json!([]));
+        assert!(saved["filename"].as_str().unwrap().ends_with("mempool.dat"));
+        assert_eq!(
+            ok_rpc(&node, "resendwallettransactions", json!([])),
+            json!([waiting.clone()])
+        );
+        drop(node);
+        let node = restart(|| config(dir.clone()));
+        assert_eq!(
+            ok_rpc(&node, "getrawmempool", json!([])),
+            json!([waiting.clone()])
+        );
+        assert_eq!(
+            ok_rpc(&node, "resendwallettransactions", json!([])),
+            json!([waiting.clone()])
+        );
+        // The persistent lock survived; the other locks did not exist anymore.
+        assert_eq!(ok_rpc(&node, "listlockunspent", json!([])), json!(first));
+        // Once mined, the saved copy is dropped on the next start.
+        ok_rpc(&node, "walletpassphrase", json!(["pw", 600]));
+        mine_blocks(&node, 1);
+        drop(node);
+        let node = restart(|| config(dir.clone()));
+        assert_eq!(ok_rpc(&node, "getrawmempool", json!([])), json!([]));
         drop(node);
         let _ = std::fs::remove_dir_all(&dir);
     }

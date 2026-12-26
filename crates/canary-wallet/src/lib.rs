@@ -1305,6 +1305,409 @@ pub fn one_canary() -> u64 {
     FEATHERS_PER_CANARY
 }
 
+/// One output of a payment built by [`Wallet::build_payment`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PayTo {
+    pub script: Script,
+    pub value: u64,
+    /// Pay an equal share of the fee out of this output (`subtractfeefrom`).
+    pub subtract_fee: bool,
+}
+
+/// An input the caller fixed, with the output it spends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChosenInput {
+    pub prev: OutPoint,
+    pub script: Script,
+    pub value: u64,
+    pub sequence: u32,
+}
+
+/// How [`Wallet::build_payment`] picks coins, change and fee.
+#[derive(Clone, Debug, Default)]
+pub struct BuildOptions {
+    /// Coins coin selection must leave alone: spent by the mempool, or locked.
+    pub skip: HashSet<OutPoint>,
+    /// Scheme of the coins to add. `None` picks as `sendtoaddress` does.
+    pub scheme: Option<SchemeId>,
+    /// Confirmations an added coin needs. 0 and 1 both mean confirmed, since
+    /// the wallet does not spend mempool outputs.
+    pub min_conf: u64,
+    /// Inputs fixed by the caller, spent whether or not they are needed.
+    pub inputs: Vec<ChosenInput>,
+    /// Add wallet coins when the fixed inputs do not cover the payment.
+    pub add_inputs: bool,
+    /// Where change goes. `None` takes a fresh address on the change chain.
+    pub change: Option<Script>,
+    /// Index of the change output. `None` puts it last.
+    pub change_position: Option<usize>,
+    /// Feathers per byte. Never below the network's relay fee.
+    pub fee_rate: Option<u64>,
+    /// Absolute lock height of the transaction.
+    pub lock_time: u32,
+}
+
+/// A payment from [`Wallet::build_payment`].
+#[derive(Clone, Debug)]
+pub struct Built {
+    pub tx: Tx,
+    /// Feathers the transaction pays as fee.
+    pub fee: u64,
+    /// Index of the change output, if there is one.
+    pub change_position: Option<usize>,
+}
+
+impl Wallet {
+    /// True when `script` is one of this wallet's addresses.
+    pub fn owns_script(&self, script: &Script) -> bool {
+        self.known_for(script).is_some()
+    }
+
+    fn known_for(&self, script: &Script) -> Option<&Known> {
+        self.meta
+            .known
+            .iter()
+            .find(|known| &script_of(known) == script)
+    }
+
+    /// Bytes one input adds once signed: outpoint, sequence and the largest
+    /// witness of its scheme (the SLH-DSA backup witness when the scheme is
+    /// disabled and only the backup key spends).
+    fn input_bytes(chain: &Chain, script: &Script) -> Result<u64, WalletError> {
+        let Script::PayToKey { scheme, .. } = script else {
+            return Err(WalletError::Message(
+                "only standard (pay-to-key) inputs can be added or signed".into(),
+            ));
+        };
+        let scheme = if chain.canary().disabled[*scheme as u8 as usize] {
+            SchemeId::SlhDsaShake128s
+        } else {
+            *scheme
+        };
+        Ok(48 + public_len(scheme) as u64 + max_sig_len(scheme) as u64)
+    }
+
+    /// Builds a payment to several outputs: the fixed inputs, plus wallet
+    /// coins of one scheme (largest first) when `add_inputs` is set, and change
+    /// when anything is left. The fee is `fee_rate` times the size with the
+    /// largest signatures, so the signed transaction never pays less than the
+    /// relay rate. With `sign`, every input must be the wallet's and the
+    /// transaction comes back signed; without it the witnesses are left empty
+    /// (`fundrawtransaction`). A fresh change address is only kept when the
+    /// payment uses it.
+    pub fn build_payment(
+        &mut self,
+        chain: &Chain,
+        outputs: &[PayTo],
+        opts: &BuildOptions,
+        sign: bool,
+    ) -> Result<Built, WalletError> {
+        if outputs.is_empty() {
+            return Err(WalletError::Message("no outputs".into()));
+        }
+        if outputs.iter().any(|o| o.value == 0) {
+            return Err(WalletError::Message(
+                "an output amount must be more than zero".into(),
+            ));
+        }
+        let send_total = outputs
+            .iter()
+            .try_fold(0u64, |sum, o| sum.checked_add(o.value))
+            .ok_or_else(|| WalletError::Message("amounts overflow".into()))?;
+        let subtract: Vec<usize> = (0..outputs.len())
+            .filter(|&i| outputs[i].subtract_fee)
+            .collect();
+        let relay = chain.params().relay_fee_feathers_per_byte;
+        let rate = opts.fee_rate.unwrap_or(relay).max(relay);
+        let mut seen = HashSet::new();
+        for input in &opts.inputs {
+            if !seen.insert(input.prev.clone()) {
+                return Err(WalletError::Message("an input is listed twice".into()));
+            }
+        }
+
+        // Fixed inputs first; with `sign` they must all be the wallet's.
+        let mut inputs: Vec<(ChosenInput, u64)> = Vec::new();
+        for input in &opts.inputs {
+            if sign && self.known_for(&input.script).is_none() {
+                return Err(WalletError::Message(format!(
+                    "input {}:{} is not this wallet's",
+                    hex::encode(input.prev.txid.0),
+                    input.prev.vout
+                )));
+            }
+            inputs.push((input.clone(), Self::input_bytes(chain, &input.script)?));
+        }
+        let mut sum_in = inputs
+            .iter()
+            .try_fold(0u64, |sum, (i, _)| sum.checked_add(i.value))
+            .ok_or_else(|| WalletError::Message("input amounts overflow".into()))?;
+
+        // Scheme of the added coins and of the change address: the caller's,
+        // else that of the first fixed wallet input, else sendtoaddress's pick.
+        let wallet_scheme = opts.inputs.iter().find_map(|i| match &i.script {
+            Script::PayToKey { scheme, .. } if self.known_for(&i.script).is_some() => Some(*scheme),
+            _ => None,
+        });
+        let only = match (opts.scheme, wallet_scheme) {
+            (Some(scheme), _) => Some(scheme),
+            (None, Some(scheme)) => Some(scheme),
+            (None, None) if opts.add_inputs => self.spend_scheme(
+                chain,
+                send_total.saturating_sub(sum_in).max(1),
+                &opts.skip,
+                None,
+            )?,
+            (None, None) => None,
+        };
+        let mut candidates: Vec<(OutPoint, UtxoEntry, Known)> = Vec::new();
+        if opts.add_inputs {
+            let tip = chain.height();
+            for known in &self.meta.known {
+                if only.is_some_and(|scheme| known.scheme != scheme as u8) {
+                    continue;
+                }
+                for (op, entry) in chain.unspent(&script_of(known)) {
+                    if opts.skip.contains(&op) || seen.contains(&op) {
+                        continue;
+                    }
+                    if entry.coinbase
+                        && chain.height() - entry.height < chain.params().coinbase_maturity
+                    {
+                        continue;
+                    }
+                    if tip.saturating_sub(entry.height) + 1 < opts.min_conf.max(1) {
+                        continue;
+                    }
+                    candidates.push((op, entry, known.clone()));
+                }
+            }
+            // Largest first: fewer inputs, a smaller transaction and fee.
+            candidates.sort_by(|a, b| {
+                b.1.value
+                    .cmp(&a.1.value)
+                    .then(a.0.txid.cmp(&b.0.txid))
+                    .then(a.0.vout.cmp(&b.0.vout))
+            });
+        }
+        let size_of = |inputs: &[(ChosenInput, u64)], outs: usize| -> u64 {
+            96 + inputs.iter().map(|(_, bytes)| *bytes).sum::<u64>() + outs as u64 * 80
+        };
+        let fee_at = |bytes: u64| {
+            fee_feathers(bytes, rate).ok_or_else(|| WalletError::Message("fee".into()))
+        };
+        let mut next = candidates.into_iter();
+        loop {
+            let fee = fee_at(size_of(&inputs, outputs.len() + 1))?;
+            let need = if subtract.is_empty() {
+                send_total.saturating_add(fee)
+            } else {
+                send_total
+            };
+            if sum_in >= need {
+                break;
+            }
+            if !opts.add_inputs {
+                return Err(WalletError::Funds);
+            }
+            let Some((op, entry, _known)) = next.next() else {
+                return Err(WalletError::Funds);
+            };
+            sum_in = sum_in.saturating_add(entry.value);
+            let bytes = Self::input_bytes(chain, &entry.script)?;
+            inputs.push((
+                ChosenInput {
+                    prev: op,
+                    script: entry.script.clone(),
+                    value: entry.value,
+                    sequence: 0,
+                },
+                bytes,
+            ));
+            if size_of(&inputs, outputs.len() + 1) > MAX_TX_BYTES as u64 {
+                return Err(too_large(inputs.len()));
+            }
+        }
+        if inputs.is_empty() {
+            return Err(WalletError::Funds);
+        }
+
+        // Change, if anything is left after the outputs and the fee.
+        let with_change_fee = fee_at(size_of(&inputs, outputs.len() + 1))?;
+        let (fee, change) = if subtract.is_empty() {
+            let left = sum_in - send_total - with_change_fee;
+            if left > 0 {
+                (with_change_fee, left)
+            } else {
+                (sum_in - send_total, 0)
+            }
+        } else {
+            let left = sum_in - send_total;
+            let fee = if left > 0 {
+                with_change_fee
+            } else {
+                fee_at(size_of(&inputs, outputs.len()))?
+            };
+            (fee, left)
+        };
+        let mut paid: Vec<TxOut> = outputs
+            .iter()
+            .map(|o| TxOut {
+                value: o.value,
+                script: o.script.clone(),
+            })
+            .collect();
+        if !subtract.is_empty() {
+            let share = fee / subtract.len() as u64;
+            let mut rest = fee % subtract.len() as u64;
+            for &i in &subtract {
+                let take = share + std::mem::take(&mut rest);
+                paid[i].value = paid[i]
+                    .value
+                    .checked_sub(take)
+                    .filter(|v| *v > 0)
+                    .ok_or_else(|| {
+                        WalletError::Message(format!(
+                            "the fee share is larger than output {i}; send more or pay the fee from other outputs"
+                        ))
+                    })?;
+            }
+        }
+        let change_scheme = only
+            .or(wallet_scheme)
+            .or_else(|| {
+                inputs.iter().find_map(|(i, _)| match &i.script {
+                    Script::PayToKey { scheme, .. } => Some(*scheme),
+                    _ => None,
+                })
+            })
+            .unwrap_or(SchemeId::Falcon512);
+        let mut change_known = None;
+        let mut change_position = None;
+        if change > 0 {
+            let script = match &opts.change {
+                Some(script) => script.clone(),
+                None => {
+                    let known =
+                        self.known_hd(change_scheme, HD_CHANGE, self.meta.next_change, "change")?;
+                    let script = script_of(&known);
+                    change_known = Some(known);
+                    script
+                }
+            };
+            let at = opts.change_position.unwrap_or(paid.len());
+            if at > paid.len() {
+                return Err(WalletError::Message("changePosition out of bounds".into()));
+            }
+            paid.insert(
+                at,
+                TxOut {
+                    value: change,
+                    script,
+                },
+            );
+            change_position = Some(at);
+        }
+        let mut tx = Tx {
+            version: 1,
+            inputs: inputs
+                .iter()
+                .map(|(i, _)| TxIn {
+                    prev: i.prev.clone(),
+                    sequence: i.sequence,
+                    witness: Witness::Empty,
+                })
+                .collect(),
+            outputs: paid,
+            lock_time: opts.lock_time,
+            extra: 0,
+        };
+        if sign {
+            let prevouts: Vec<Option<(Script, u64)>> = inputs
+                .iter()
+                .map(|(i, _)| Some((i.script.clone(), i.value)))
+                .collect();
+            let errors = self.sign_inputs(chain, &mut tx, &prevouts)?;
+            if let Some((index, err)) = errors.into_iter().next() {
+                return Err(WalletError::Message(format!("input {index}: {err}")));
+            }
+            let size = tx.encode().len();
+            if size > MAX_TX_BYTES {
+                return Err(too_large(inputs.len()));
+            }
+            // The estimate used the largest signatures, so this holds; checked
+            // so a wrong estimate can never hand the node a low-fee spend.
+            if fee < fee_at(size as u64)? {
+                return Err(WalletError::Message("fee did not settle".into()));
+            }
+        }
+        if let Some(known) = change_known {
+            self.meta.next_change = self.meta.next_change.saturating_add(1);
+            self.meta.known.push(known);
+        }
+        Ok(Built {
+            tx,
+            fee,
+            change_position,
+        })
+    }
+
+    /// Signs every input of `tx` that spends one of this wallet's addresses.
+    /// `prevouts[i]` is the output input `i` spends, `None` when it is not
+    /// known. Inputs of other keys keep their witness. Returns the inputs that
+    /// could not be signed, with the reason; signs with the SLH-DSA backup key
+    /// where the input's scheme is disabled.
+    pub fn sign_inputs(
+        &mut self,
+        chain: &Chain,
+        tx: &mut Tx,
+        prevouts: &[Option<(Script, u64)>],
+    ) -> Result<Vec<(usize, String)>, WalletError> {
+        if !self.is_unlocked() {
+            return Err(WalletError::Locked);
+        }
+        let mut errors = Vec::new();
+        for index in 0..tx.inputs.len() {
+            let Some((script, value)) = prevouts.get(index).cloned().flatten() else {
+                errors.push((index, "Input not found or already spent".to_string()));
+                continue;
+            };
+            let Some(known) = self.known_for(&script).cloned() else {
+                if matches!(tx.inputs[index].witness, Witness::Empty) {
+                    errors.push((
+                        index,
+                        "Unable to sign input: not a key of this wallet".to_string(),
+                    ));
+                }
+                continue;
+            };
+            let scheme = SchemeId::from_u8(known.scheme)
+                .ok_or_else(|| WalletError::Message("scheme".into()))?;
+            let msg = sighash(&chain.genesis(), tx, index, value, &script);
+            if chain.canary().disabled[scheme as u8 as usize] {
+                let backup =
+                    self.keypair(SchemeId::SlhDsaShake128s, known.index, known.hd_chain)?;
+                let sig = sign(SchemeId::SlhDsaShake128s, &backup.secret, &msg.0)
+                    .map_err(|e| WalletError::Message(e.to_string()))?;
+                tx.inputs[index].witness = Witness::Emergency {
+                    public: backup.public.clone(),
+                    signature: sig,
+                };
+            } else {
+                let key = self.keypair(scheme, known.index, known.hd_chain)?;
+                let sig = sign(scheme, &key.secret, &msg.0)
+                    .map_err(|e| WalletError::Message(e.to_string()))?;
+                tx.inputs[index].witness = Witness::Standard {
+                    scheme,
+                    public: key.public.clone(),
+                    signature: sig,
+                };
+            }
+        }
+        Ok(errors)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
