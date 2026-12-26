@@ -261,6 +261,9 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError
     if let Some(result) = crate::rpc_wallet::call(shared, method, params) {
         return result;
     }
+    if let Some(result) = crate::rpc_spend::call(shared, method, params) {
+        return result;
+    }
     let p = |i: usize| params.get(i).cloned().unwrap_or(Value::Null);
     let text = |i: usize| -> Result<String, String> {
         params
@@ -937,7 +940,7 @@ fn preview_send(shared: &Shared, amount: &str, scheme: Option<&str>) -> Result<V
     } else {
         canary_primitives::parse_coin(amount).map_err(|_| "bad amount".to_string())?
     };
-    let skip = shared.reserved();
+    let skip = shared.spend_skip();
     let slot = shared.wallet.lock().unwrap();
     let wallet = slot.as_ref().ok_or("no wallet")?;
     let chain = shared.chain.lock().unwrap();

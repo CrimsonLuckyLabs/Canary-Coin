@@ -71,11 +71,11 @@ pub(crate) fn call(
     })
 }
 
-fn no_wallet() -> RpcError {
+pub(crate) fn no_wallet() -> RpcError {
     RpcError::new(RPC_WALLET_NOT_FOUND, "no wallet")
 }
 
-fn text_param(value: &Value, name: &str) -> Result<String, RpcError> {
+pub(crate) fn text_param(value: &Value, name: &str) -> Result<String, RpcError> {
     value
         .as_str()
         .map(|text| text.to_string())
@@ -83,14 +83,14 @@ fn text_param(value: &Value, name: &str) -> Result<String, RpcError> {
 }
 
 /// The wallet's addresses, copied so the wallet lock is released.
-fn records(shared: &Shared) -> Result<Vec<AddressRecord>, RpcError> {
+pub(crate) fn records(shared: &Shared) -> Result<Vec<AddressRecord>, RpcError> {
     let slot = shared.wallet.lock().unwrap();
     let wallet = slot.as_ref().ok_or_else(no_wallet)?;
     Ok(wallet.address_records())
 }
 
 /// Script of each wallet address, with its record.
-fn owned_scripts(records: &[AddressRecord]) -> HashMap<Script, AddressRecord> {
+pub(crate) fn owned_scripts(records: &[AddressRecord]) -> HashMap<Script, AddressRecord> {
     records
         .iter()
         .filter_map(|record| {
@@ -102,7 +102,10 @@ fn owned_scripts(records: &[AddressRecord]) -> HashMap<Script, AddressRecord> {
 }
 
 /// A Canary address for this network, as its script.
-fn network_script(shared: &Shared, address: &Value) -> Result<(String, Script), RpcError> {
+pub(crate) fn network_script(
+    shared: &Shared,
+    address: &Value,
+) -> Result<(String, Script), RpcError> {
     let text = text_param(address, "address")?;
     let text = text.trim().to_string();
     let invalid = || RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Invalid Canary address");
@@ -116,7 +119,7 @@ fn network_script(shared: &Shared, address: &Value) -> Result<(String, Script), 
 
 /// Unconfirmed outputs (mempool) can be spent once the next block is mined;
 /// a coinbase output only once it is `coinbase_maturity` blocks deep.
-fn mature(chain: &Chain, height: u64, coinbase: bool) -> bool {
+pub(crate) fn mature(chain: &Chain, height: u64, coinbase: bool) -> bool {
     !coinbase || (chain.height() + 1).saturating_sub(height) >= chain.params().coinbase_maturity
 }
 
@@ -128,7 +131,7 @@ fn unix_now() -> u64 {
 }
 
 /// Signed amount in CANARY, for `gettransaction` (sends are negative).
-fn signed_coins(feathers: i128) -> Value {
+pub(crate) fn signed_coins(feathers: i128) -> Value {
     let magnitude = coins(feathers.unsigned_abs().min(u64::MAX as u128) as u64);
     if feathers >= 0 {
         return magnitude;
@@ -259,7 +262,7 @@ fn list_unspent(
     } else if !addresses.is_null() {
         return Err(RpcError::new(RPC_TYPE_ERROR, "addresses must be an array"));
     }
-    let skip = shared.reserved();
+    let skip = shared.spend_skip();
     let records = records(shared)?;
     let owned = owned_scripts(&records);
     let wanted = |script: &Script| only.as_ref().is_none_or(|set| set.contains(script));
@@ -451,13 +454,33 @@ fn wallet_transaction(shared: &Shared, txid: &Value) -> Result<Value, RpcError> 
         }
         None => (pool.get(&id).cloned().ok_or_else(not_ours)?, None),
     };
-    let coinbase = is_coinbase(&tx);
+    let mut value = wallet_tx_view(shared.params.hrp, &chain, &pool, &owned, &tx, place)
+        .ok_or_else(not_ours)?;
+    value["txid"] = json!(text.trim().to_lowercase());
+    Ok(value)
+}
+
+/// Where a confirmed transaction sits: block hash, height, block time and
+/// its index in the block.
+pub(crate) type TxPlace = (Hash, u64, u64, usize);
+
+/// A transaction from the wallet's point of view, in `gettransaction`'s
+/// shape. `None` when it neither pays nor spends a wallet address.
+pub(crate) fn wallet_tx_view(
+    hrp: &str,
+    chain: &Chain,
+    pool: &canary_mempool::Mempool,
+    owned: &HashMap<Script, AddressRecord>,
+    tx: &Tx,
+    place: Option<TxPlace>,
+) -> Option<Value> {
+    let coinbase = is_coinbase(tx);
     let (mut debit, mut all_inputs_ours) = (0u64, !coinbase);
     if !coinbase {
         for input in &tx.inputs {
             match crate::explorer_http::resolve_prevout(
-                &chain,
-                Some(&pool),
+                chain,
+                Some(pool),
                 &input.prev.txid,
                 input.prev.vout,
             ) {
@@ -475,17 +498,17 @@ fn wallet_transaction(shared: &Shared, txid: &Value) -> Result<Value, RpcError> 
         .map(|output| output.value)
         .sum();
     if debit == 0 && credit == 0 {
-        return Err(not_ours());
+        return None;
     }
     let output_total: u64 = tx.outputs.iter().map(|output| output.value).sum();
     let fee = (all_inputs_ours && debit > 0).then(|| debit.saturating_sub(output_total));
     let confirmations = place.map_or(0, |(_, height, _, _)| {
         chain.height().saturating_sub(height) + 1
     });
-    let is_mature = place.is_some_and(|(_, height, _, _)| mature(&chain, height, true));
+    let is_mature = place.is_some_and(|(_, height, _, _)| mature(chain, height, true));
     let mut details = Vec::new();
     for (vout, output) in tx.outputs.iter().enumerate() {
-        let address = script_pubkey_json(shared.params.hrp, &output.script)["address"].clone();
+        let address = script_pubkey_json(hrp, &output.script)["address"].clone();
         match owned.get(&output.script) {
             // Change back to this wallet is not shown, as in Bitcoin Core.
             Some(record) if debit > 0 && record.kind == "Change" => {}
@@ -547,7 +570,7 @@ fn wallet_transaction(shared: &Shared, txid: &Value) -> Result<Value, RpcError> 
         "amount": signed_coins(net),
         "amount_feathers": net,
         "confirmations": confirmations,
-        "txid": text.trim().to_lowercase(),
+        "txid": hex::encode(tx.txid().0),
         "details": details,
         "hex": hex::encode(tx.encode()),
     });
@@ -570,10 +593,10 @@ fn wallet_transaction(shared: &Shared, txid: &Value) -> Result<Value, RpcError> 
             value["trusted"] = json!(all_inputs_ours && debit > 0);
         }
     }
-    Ok(value)
+    Some(value)
 }
 
-fn parse_hash(text: &str) -> Result<Hash, RpcError> {
+pub(crate) fn parse_hash(text: &str) -> Result<Hash, RpcError> {
     let bytes = hex::decode(text.trim())
         .ok()
         .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
