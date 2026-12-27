@@ -919,6 +919,11 @@ const HELP: &[(&str, &str, &str)] = &[
         "\"address\"",
         "Whether an address is this wallet's, with its label and kind.",
     ),
+    (
+        "dumpprivkey",
+        "\"address\"",
+        "Private key of a wallet address (web wallet format). Needs the wallet unlocked.",
+    ),
     ("getbalance", "", "Wallet balance."),
     (
         "getbalances",
@@ -941,6 +946,11 @@ const HELP: &[(&str, &str, &str)] = &[
         "getwalletinfo",
         "",
         "Balances, lock state and auto-lock time.",
+    ),
+    (
+        "importprivkey",
+        "\"privkey\" ( \"label\" rescan )",
+        "Add a key from dumpprivkey or the web wallet. The recovery words do not back it up.",
     ),
     ("listaddresses", "", "Wallet addresses with balances."),
     ("listlabels", "", "Labels of this wallet's addresses."),

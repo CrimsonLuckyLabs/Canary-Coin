@@ -30,6 +30,18 @@ pub const HD_RECEIVE: u8 = 0;
 pub const HD_CHANGE: u8 = 1;
 /// Cache tag for addresses derived with the original sequential sub-seed.
 const LEGACY_CHAIN: u8 = 255;
+/// Keys added with [`Wallet::import_key`]. Their `index` is the position in
+/// the wallet's imported list; they are not derived from the recovery words.
+/// The web wallet uses the same tag.
+pub const IMPORTED: u8 = 254;
+/// Exported key text: `<hrp>-key-` + hex(version, scheme, primary seed,
+/// backup seed, checksum), the web wallet's format. The checksum covers the
+/// network, so a key cannot be imported on the wrong network by mistake.
+const KEY_VERSION: u8 = 1;
+const KEY_DOMAIN: &[u8] = b"canary-key-export-v1";
+/// Imported keys are sealed under a key derived from the wallet's seed, so
+/// importing needs an unlocked wallet but not the password again.
+const IMPORTED_KEYS_DOMAIN: &[u8] = b"canary-imported-keys-v1";
 
 #[derive(Debug, Error)]
 pub enum WalletError {
@@ -101,6 +113,28 @@ struct Meta {
     /// Pinned mining payout. Sends and change never rewrite this.
     #[serde(default)]
     mining_payout: Option<String>,
+    /// Imported private keys, encrypted. Left out of the file while there
+    /// are none, so a wallet that never imports writes the same file as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    imported_keys: Option<SealedKeys>,
+}
+
+/// The imported key texts as one encrypted list.
+#[derive(Clone, Serialize, Deserialize)]
+struct SealedKeys {
+    kdf_m: u32,
+    kdf_t: u32,
+    kdf_p: u32,
+    salt: String,
+    nonce: String,
+    ciphertext: String,
+}
+
+/// One imported key: its scheme and the two 32-byte key seeds.
+struct ImportedKey {
+    scheme: SchemeId,
+    primary: Zeroizing<[u8; 32]>,
+    backup: Zeroizing<[u8; 32]>,
 }
 
 fn default_hrp() -> String {
@@ -122,6 +156,8 @@ struct Opened {
     phrase: Zeroizing<String>,
     passphrase: Zeroizing<String>,
     cache: HashMap<(u8, u8, u32), Keypair>,
+    /// Imported keys, in the order of their `index`.
+    imported: Vec<ImportedKey>,
 }
 
 pub struct Wallet {
@@ -181,6 +217,7 @@ impl Wallet {
                 phrase: Zeroizing::new(phrase.to_string()),
                 passphrase: Zeroizing::new(passphrase.to_string()),
                 cache: HashMap::new(),
+                imported: Vec::new(),
             }),
             blob,
         })
@@ -259,12 +296,206 @@ impl Wallet {
                 "passphrase does not match this wallet".into(),
             ));
         }
+        let imported = self.open_imported(&master)?;
         self.opened = Some(Opened {
             phrase: Zeroizing::new(phrase),
             passphrase: Zeroizing::new(passphrase.to_string()),
             cache: HashMap::new(),
+            imported,
         });
         Ok(())
+    }
+
+    /// Decrypt the imported key list with the key derived from `master`.
+    fn open_imported(&self, master: &[u8; 64]) -> Result<Vec<ImportedKey>, WalletError> {
+        let Some(sealed) = &self.meta.imported_keys else {
+            return Ok(Vec::new());
+        };
+        let blob = EncryptedBlob {
+            kdf: KdfParams {
+                m_kib: sealed.kdf_m,
+                t: sealed.kdf_t,
+                p: sealed.kdf_p,
+            },
+            salt: hex_array::<16>(&sealed.salt)?,
+            nonce: hex_array::<24>(&sealed.nonce)?,
+            ciphertext: hex::decode(&sealed.ciphertext)
+                .map_err(|e| WalletError::Message(e.to_string()))?,
+        };
+        let secret = imported_secret(master);
+        let plain = decrypt_blob(secret.as_ref(), &blob)
+            .map_err(|_| WalletError::Message("the imported keys could not be opened".into()))?;
+        let texts: Vec<Zeroizing<String>> = serde_json::from_slice::<Vec<String>>(&plain)
+            .map_err(|_| WalletError::Message("the imported keys could not be read".into()))?
+            .into_iter()
+            .map(Zeroizing::new)
+            .collect();
+        let hrp = self.hrp();
+        texts
+            .iter()
+            .map(|text| {
+                let (scheme, primary, backup) = parse_key(&hrp, text)?;
+                Ok(ImportedKey {
+                    scheme,
+                    primary,
+                    backup,
+                })
+            })
+            .collect()
+    }
+
+    /// Encrypt the imported key list again after a key is added.
+    fn seal_imported(&mut self) -> Result<(), WalletError> {
+        let hrp = self.hrp();
+        let opened = self.opened.as_ref().ok_or(WalletError::Locked)?;
+        let texts: Vec<Zeroizing<String>> = opened
+            .imported
+            .iter()
+            .map(|key| key_text(&hrp, key.scheme, &key.primary, &key.backup))
+            .collect();
+        let list: Vec<&str> = texts.iter().map(|text| text.as_str()).collect();
+        let plain = Zeroizing::new(
+            serde_json::to_vec(&list).map_err(|e| WalletError::Message(e.to_string()))?,
+        );
+        let master = self.master()?;
+        let secret = imported_secret(&master);
+        // The secret is already 256 random-looking bits, so Argon2 here only
+        // has to mix in the salt; the slow password stretch is on the seed.
+        let blob = encrypt_blob(
+            secret.as_ref(),
+            &plain,
+            KdfParams {
+                m_kib: 64,
+                t: 1,
+                p: 1,
+            },
+        )
+        .map_err(|e| WalletError::Message(e.to_string()))?;
+        self.meta.imported_keys = Some(SealedKeys {
+            kdf_m: blob.kdf.m_kib,
+            kdf_t: blob.kdf.t,
+            kdf_p: blob.kdf.p,
+            salt: hex::encode(blob.salt),
+            nonce: hex::encode(blob.nonce),
+            ciphertext: hex::encode(&blob.ciphertext),
+        });
+        Ok(())
+    }
+
+    /// The BIP39 seed of the unlocked wallet.
+    fn master(&self) -> Result<Zeroizing<[u8; 64]>, WalletError> {
+        let opened = self.opened.as_ref().ok_or(WalletError::Locked)?;
+        let mnemonic = mnemonic_from_phrase(&opened.phrase)
+            .map_err(|e| WalletError::Message(e.to_string()))?;
+        Ok(mnemonic.to_seed(&opened.passphrase))
+    }
+
+    fn hrp(&self) -> String {
+        if self.meta.hrp.is_empty() {
+            default_hrp()
+        } else {
+            self.meta.hrp.clone()
+        }
+    }
+
+    /// Private key of one of this wallet's addresses, as `<hrp>-key-<hex>`
+    /// (the web wallet's format), for `dumpprivkey`. The text holds both key
+    /// seeds of the address: the signing key and its SLH-DSA backup key.
+    pub fn export_key(&mut self, address: &str) -> Result<Zeroizing<String>, WalletError> {
+        let known = self
+            .meta
+            .known
+            .iter()
+            .find(|known| known.address == address.trim())
+            .cloned()
+            .ok_or_else(|| WalletError::Message("address is not in this wallet".into()))?;
+        let scheme =
+            SchemeId::from_u8(known.scheme).ok_or_else(|| WalletError::Message("scheme".into()))?;
+        let hrp = self.hrp();
+        if known.hd_chain == Some(IMPORTED) {
+            let opened = self.opened.as_ref().ok_or(WalletError::Locked)?;
+            let key = opened
+                .imported
+                .get(known.index as usize)
+                .ok_or_else(|| WalletError::Message("imported key is missing".into()))?;
+            return Ok(key_text(&hrp, key.scheme, &key.primary, &key.backup));
+        }
+        let master = self.master()?;
+        let seed = |scheme: SchemeId| {
+            Zeroizing::new(match known.hd_chain {
+                Some(chain) => subseed_hd(&master, scheme, chain, known.index),
+                None => subseed(&master, scheme, known.index),
+            })
+        };
+        let primary = seed(scheme);
+        let backup = seed(SchemeId::SlhDsaShake128s);
+        Ok(key_text(&hrp, scheme, &primary, &backup))
+    }
+
+    /// Add a key exported by [`Wallet::export_key`] or the web wallet, for
+    /// `importprivkey`. Returns the address and whether it was new; a key the
+    /// wallet already holds only gets `label` (when one is given).
+    ///
+    /// The recovery words do not cover imported keys. Restoring from the words
+    /// alone brings back only derived addresses.
+    pub fn import_key(&mut self, text: &str, label: &str) -> Result<(String, bool), WalletError> {
+        if self.opened.is_none() {
+            return Err(WalletError::Locked);
+        }
+        let hrp = self.hrp();
+        let (scheme, primary, backup) = parse_key(&hrp, text)?;
+        let primary_kp =
+            keygen(scheme, &primary).map_err(|e| WalletError::Message(e.to_string()))?;
+        let backup_kp = if scheme == SchemeId::SlhDsaShake128s {
+            primary_kp.clone()
+        } else {
+            keygen(SchemeId::SlhDsaShake128s, &backup)
+                .map_err(|e| WalletError::Message(e.to_string()))?
+        };
+        let pk = pk_hash(scheme, &primary_kp.public);
+        let bak = backup_hash(&backup_kp.public);
+        let address = address_for(&hrp, AddressKind::Standard, scheme, pk, bak)
+            .map_err(|e| WalletError::Message(e.to_string()))?;
+        let label = label.trim();
+        if let Some(known) = self.meta.known.iter_mut().find(|k| k.address == address) {
+            if !label.is_empty() {
+                known.label = label.to_string();
+            }
+            return Ok((address, false));
+        }
+        let opened = self.opened.as_mut().ok_or(WalletError::Locked)?;
+        let index = u32::try_from(opened.imported.len())
+            .map_err(|_| WalletError::Message("too many imported keys".into()))?;
+        opened.imported.push(ImportedKey {
+            scheme,
+            primary,
+            backup,
+        });
+        if let Err(err) = self.seal_imported() {
+            if let Some(opened) = self.opened.as_mut() {
+                opened.imported.pop();
+            }
+            return Err(err);
+        }
+        let opened = self.opened.as_mut().ok_or(WalletError::Locked)?;
+        opened
+            .cache
+            .insert((scheme as u8, IMPORTED, index), primary_kp);
+        opened.cache.insert(
+            (SchemeId::SlhDsaShake128s as u8, IMPORTED, index),
+            backup_kp,
+        );
+        self.meta.known.push(Known {
+            index,
+            scheme: scheme as u8,
+            address: address.clone(),
+            pk_hash: pk.0,
+            backup_hash: bak.0,
+            kind: "imported".into(),
+            hd_chain: Some(IMPORTED),
+            label: label.to_string(),
+        });
+        Ok((address, true))
     }
 
     pub fn lock(&mut self) {
@@ -382,7 +613,19 @@ impl Wallet {
         }
         // Legacy wallets never tagged receive vs change. The first saved
         // address is the original receive; later entries are often change.
-        self.meta.known.first()
+        // A rescan sorts HD change and imported keys ahead of them, so take
+        // the first original (pre-HD) address; neither change nor an
+        // imported key is the wallet's own receive address.
+        self.meta
+            .known
+            .iter()
+            .find(|known| known.hd_chain.is_none())
+            .or_else(|| {
+                self.meta
+                    .known
+                    .iter()
+                    .find(|known| known.hd_chain != Some(IMPORTED))
+            })
     }
 
     pub fn mining_payout(&self) -> Option<String> {
@@ -1166,6 +1409,25 @@ impl Wallet {
         if let Some(hit) = opened.cache.get(&(scheme as u8, tag, index)) {
             return Ok(hit.clone());
         }
+        if tag == IMPORTED {
+            let key = opened
+                .imported
+                .get(index as usize)
+                .ok_or_else(|| WalletError::Message("imported key is missing".into()))?;
+            let seed = if scheme == SchemeId::SlhDsaShake128s {
+                &key.backup
+            } else if scheme == key.scheme {
+                &key.primary
+            } else {
+                return Err(WalletError::Message(format!(
+                    "imported key {index} is {}, not {scheme}",
+                    key.scheme
+                )));
+            };
+            let kp = keygen(scheme, seed).map_err(|e| WalletError::Message(e.to_string()))?;
+            opened.cache.insert((scheme as u8, tag, index), kp.clone());
+            return Ok(kp);
+        }
         let mnemonic = mnemonic_from_phrase(&opened.phrase)
             .map_err(|e| WalletError::Message(e.to_string()))?;
         let master = mnemonic.to_seed(&opened.passphrase);
@@ -1183,8 +1445,94 @@ fn display_kind(known: &Known) -> String {
     match known.kind.as_str() {
         "receive" => "Receive".into(),
         "change" => "Change".into(),
+        "imported" => "Imported".into(),
         _ => "Legacy".into(),
     }
+}
+
+/// Key for the sealed imported-key list: a hash of the wallet's seed.
+fn imported_secret(master: &[u8; 64]) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(Hash::sha3(IMPORTED_KEYS_DOMAIN, &[master]).0)
+}
+
+fn key_checksum(hrp: &str, body: &[u8]) -> [u8; 4] {
+    let h = Hash::sha3(KEY_DOMAIN, &[hrp.as_bytes(), body]).0;
+    [h[0], h[1], h[2], h[3]]
+}
+
+/// `<hrp>-key-<hex>`: version, scheme id, primary seed, backup seed, then a
+/// 4-byte checksum over the network prefix and those bytes. Same text as the
+/// web wallet's key export.
+pub fn key_text(
+    hrp: &str,
+    scheme: SchemeId,
+    primary: &[u8; 32],
+    backup: &[u8; 32],
+) -> Zeroizing<String> {
+    let mut body = Zeroizing::new(Vec::with_capacity(70));
+    body.push(KEY_VERSION);
+    body.push(scheme as u8);
+    body.extend_from_slice(primary);
+    body.extend_from_slice(backup);
+    let sum = key_checksum(hrp, &body);
+    body.extend_from_slice(&sum);
+    Zeroizing::new(format!("{hrp}-key-{}", hex::encode(&body[..])))
+}
+
+/// Read a key written by [`key_text`]. Spaces and line breaks are ignored,
+/// so a key copied across lines still reads. Returns the scheme and the
+/// primary and backup key seeds.
+#[allow(clippy::type_complexity)]
+pub fn parse_key(
+    hrp: &str,
+    text: &str,
+) -> Result<(SchemeId, Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>), WalletError> {
+    let bad = |text: &str| WalletError::Message(text.to_string());
+    let clean: Zeroizing<String> = Zeroizing::new(
+        text.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_lowercase(),
+    );
+    let Some(at) = clean.find("-key-") else {
+        return Err(if decode_address(&clean).is_ok() {
+            bad("that is an address, not a private key")
+        } else {
+            WalletError::Message(format!("a private key starts with {hrp}-key-"))
+        });
+    };
+    let net = &clean[..at];
+    if net != hrp {
+        return Err(WalletError::Message(format!(
+            "this key is for another network ({net}); this wallet uses {hrp}"
+        )));
+    }
+    let body = Zeroizing::new(
+        hex::decode(&clean[at + 5..]).map_err(|_| bad("this key has a typo (it is not hex)"))?,
+    );
+    if body.len() != 70 {
+        return Err(bad("this key is too short or too long; copy all of it"));
+    }
+    if body[66..] != key_checksum(hrp, &body[..66]) {
+        return Err(bad("this key has a typo (its checksum does not match)"));
+    }
+    if body[0] != KEY_VERSION {
+        return Err(WalletError::Message(format!(
+            "this key uses format {}; this wallet reads format {KEY_VERSION}",
+            body[0]
+        )));
+    }
+    let scheme = SchemeId::from_u8(body[1])
+        .ok_or_else(|| bad("this key names an unknown signature scheme"))?;
+    let mut primary = Zeroizing::new([0u8; 32]);
+    let mut backup = Zeroizing::new([0u8; 32]);
+    primary.copy_from_slice(&body[2..34]);
+    backup.copy_from_slice(&body[34..66]);
+    // An SLH-DSA address signs with its backup key, so both seeds are one key.
+    if scheme == SchemeId::SlhDsaShake128s && primary[..] != backup[..] {
+        return Err(bad("this key is damaged (its two SLH-DSA seeds differ)"));
+    }
+    Ok((scheme, primary, backup))
 }
 
 fn seed_tag(master: &[u8]) -> String {
@@ -1712,6 +2060,164 @@ impl Wallet {
 mod tests {
     use super::*;
 
+    const ART: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+
+    #[test]
+    fn exported_keys_match_the_web_wallet() {
+        // Produced by the web wallet's `export_key` for the same words.
+        let mut wallet = Wallet::restore(ART, "pw", KdfParams::fast_for_tests()).unwrap();
+        wallet.set_hrp("dcanary");
+        let receive = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let change = wallet
+            .known_hd(SchemeId::MlDsa65, HD_CHANGE, 1, "change")
+            .unwrap();
+        let slh = wallet
+            .known_hd(SchemeId::SlhDsaShake128s, HD_RECEIVE, 2, "receive")
+            .unwrap();
+        let legacy = wallet.known_legacy(SchemeId::Falcon512, 0).unwrap();
+        let (change, slh, legacy) = (change.address.clone(), slh.address.clone(), {
+            let address = legacy.address.clone();
+            wallet.meta.known.extend([change, slh, legacy]);
+            address
+        });
+        let cases = [
+            (
+                receive,
+                "dcanary1qqqym3jyy73ntdrc2mlsftej67gsfj5fdwxfnurxn4u9xmvtveafp3jf2dj4d34ytvqjd3rgyrqaq3dlkjn0nndzacayh0ven82j05s62uf58cl4",
+                "dcanary-key-01004d831b134c7e340cb39665b315a3c799e9e4b1986a7109a942838200365df545691eaca4538c01306fd19a04913d5bef234ee4717cef2837a3e2abaf5ee16c424e5ad8a8",
+            ),
+            (
+                change,
+                "dcanary1qqq6lfc5deq30zs8hxtdmpyr6nh65wrccppssfmwfamn73uw6x4at6uuthm6rxmav0ureddra8wvawxpl5trnzwacmtvx039z0732z63ysl2nwkv",
+                "dcanary-key-01017bd300fec53f351445d7a796fe5d8c00dccf76504662932049a71bf648273a0d50499ce13d4ac65d78c92f1896a4890d03acaac86d28b194503b3ea16108b5175467520e",
+            ),
+            (
+                slh,
+                "dcanary1qqpkfl8w8gvceyvmt7t3w4r3jl5st2xfxd78c0504xfmuvmhrnq9yc6s7erwvxy9mq0s6ysfguvnvlnuuhs96kc62a4r799lvr2tu6xdcv9kyh2n",
+                "dcanary-key-01036a2d837beb7bd409deed60568f6e8feea15c59519f8067340996dbf07e8f5a736a2d837beb7bd409deed60568f6e8feea15c59519f8067340996dbf07e8f5a7396ded1fc",
+            ),
+            (
+                legacy,
+                "dcanary1qqqtkj6zf8ey4eqy59d4nxk9uhv3jf5znjns93dvpjz92sxqpkr4t0q5gktwg5gtr85mu8qvx2tz80wjrkmnaux4nj9pysfxt36t3sqtlgj3yydn",
+                "dcanary-key-01003e98e4d48a866f32e2ee2a7a7e6180fad07f6a7a0a800db79e91dca3e54650f9a7594a4951709028aade3182bd4f54bcaf220c0b825585ebb61e13c38ce4eed34da72af6",
+            ),
+        ];
+        for (address, expected_address, expected_key) in cases {
+            assert_eq!(address, expected_address);
+            assert_eq!(wallet.export_key(&address).unwrap().as_str(), expected_key);
+        }
+    }
+
+    #[test]
+    fn an_imported_key_survives_save_and_unlock_and_spends() {
+        use canary_consensus::{Chain, NetworkParams};
+
+        let params = NetworkParams::devnet();
+        let mut chain = Chain::open(params.clone());
+        let (mut alice, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        alice.set_hrp(params.hrp);
+        let shared = alice.new_address(SchemeId::Falcon512).unwrap();
+        let key = alice.export_key(&shared).unwrap();
+        let script = script_from_address(&shared).unwrap();
+        for extra in 1..3 {
+            let time = chain.tip_time() + params.target_spacing_ms;
+            let block = chain.mine(script.clone(), extra, time, vec![], 48).unwrap();
+            chain.consider(block.clone(), block.header.time).unwrap();
+        }
+
+        let (mut bob, _) = Wallet::create("bob-pw", KdfParams::fast_for_tests()).unwrap();
+        bob.set_hrp(params.hrp);
+        let own = bob.new_address(SchemeId::Falcon512).unwrap();
+        // a key copied across lines, in capitals, still reads
+        let messy = format!("  {}\n{}  ", key[..40].to_uppercase(), &key[40..]);
+        let (address, added) = bob.import_key(&messy, "from alice").unwrap();
+        assert_eq!(address, shared);
+        assert!(added);
+        assert_eq!(bob.balance(&chain), alice.balance(&chain));
+        let record = bob
+            .address_records()
+            .into_iter()
+            .find(|row| row.address == shared)
+            .unwrap();
+        assert_eq!(record.kind, "Imported");
+        assert_eq!(record.label, "from alice");
+        assert_eq!(bob.export_key(&shared).unwrap().as_str(), key.as_str());
+        // importing it again adds nothing
+        assert_eq!(bob.import_key(&key, "").unwrap(), (shared.clone(), false));
+        assert_eq!(bob.address_records().len(), 2);
+
+        let dir = std::env::temp_dir().join(format!("canary-import-{}", std::process::id()));
+        let path = dir.join("wallet.json");
+        bob.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("imported_keys"));
+        assert!(!text.contains(&key[12..]), "the key is stored encrypted");
+        let mut bob = Wallet::load(&path).unwrap();
+        assert_eq!(
+            bob.export_key(&shared).unwrap_err().to_string(),
+            "wallet is locked"
+        );
+        assert!(matches!(bob.import_key(&key, ""), Err(WalletError::Locked)));
+        bob.unlock("bob-pw").unwrap();
+        assert_eq!(bob.export_key(&shared).unwrap().as_str(), key.as_str());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // the imported key signs a message and a payment the chain accepts
+        let signature = bob.sign_message(&shared, b"mine now").unwrap();
+        assert!(verify_message(&shared, &signature, b"mine now").unwrap());
+        let tx = bob.send(&chain, &own, 1_000_000).unwrap();
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain
+            .mine(script_from_address(&own).unwrap(), 9, time, vec![tx], 48)
+            .unwrap();
+        chain.consider(block.clone(), block.header.time).unwrap();
+        assert_eq!(chain.height(), 3);
+        assert!(bob.address_balance(&chain, &own).unwrap().0 >= 1_000_000);
+
+        // the recovery words alone do not bring the imported key back
+        let saved_without = {
+            let (mut fresh, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+            fresh.set_hrp(params.hrp);
+            fresh.new_address(SchemeId::Falcon512).unwrap();
+            let dir = std::env::temp_dir().join(format!("canary-noimport-{}", std::process::id()));
+            let path = dir.join("wallet.json");
+            fresh.save(&path).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            text
+        };
+        assert!(
+            !saved_without.contains("imported_keys"),
+            "a wallet that never imports writes the same file as before"
+        );
+    }
+
+    #[test]
+    fn bad_keys_are_refused_with_a_reason() {
+        let (mut wallet, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        wallet.set_hrp("dcanary");
+        let address = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let key = wallet.export_key(&address).unwrap().to_string();
+        let refuse = |text: &str| parse_key("dcanary", text).unwrap_err().to_string();
+        assert!(refuse(&address).contains("address, not a private key"));
+        assert!(refuse("hello").contains("starts with dcanary-key-"));
+        assert!(parse_key("canary", &key)
+            .unwrap_err()
+            .to_string()
+            .contains("another network (dcanary)"));
+        let mut typo = key.clone();
+        let last = typo.pop().unwrap();
+        typo.push(if last == '0' { '1' } else { '0' });
+        assert!(refuse(&typo).contains("checksum"));
+        assert!(refuse(&key[..key.len() - 2]).contains("too short"));
+        assert!(refuse(&format!("{}zz", &key[..key.len() - 2])).contains("not hex"));
+        // a key on another network cannot be imported here
+        let mut main = Wallet::restore(ART, "pw", KdfParams::fast_for_tests()).unwrap();
+        main.set_hrp("canary");
+        assert!(main.import_key(&key, "").is_err());
+        assert_eq!(main.known_len(), 0);
+    }
+
     #[test]
     fn signed_messages_verify_only_for_their_address_and_text() {
         let (mut wallet, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
@@ -2042,6 +2548,19 @@ mod tests {
         let block = chain.mine(script, 3, time, vec![tx], 48).unwrap();
         chain.consider(block.clone(), block.header.time).unwrap();
         assert!(loaded.balance(&chain) > 0);
+
+        // An imported key sorts before legacy addresses but never becomes
+        // the receive address of an old wallet.
+        let key = bob.export_key(&dest).unwrap();
+        loaded.import_key(&key, "").unwrap();
+        loaded.rescan(&chain).unwrap();
+        let kinds: Vec<String> = loaded
+            .address_records()
+            .into_iter()
+            .map(|row| row.kind)
+            .collect();
+        assert_eq!(kinds, ["Change", "Imported", "Legacy"]);
+        assert_eq!(loaded.receive_address().as_deref(), Some(legacy.as_str()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

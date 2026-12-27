@@ -3115,6 +3115,163 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `dumpprivkey` on one node, `importprivkey` on another: the second
+    /// node's wallet then holds, spends and (after a restart) still exports
+    /// that address.
+    #[test]
+    fn private_keys_move_between_wallets() {
+        use serde_json::json;
+        let root = std::env::temp_dir().join(format!(
+            "canary-keys-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = |name: &str| NodeConfig {
+            datadir: root.join(name),
+            rpc_port: 0,
+            params: NetworkParams::devnet(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        };
+        let a = Node::start(mk("a")).unwrap();
+        assert_eq!(err_rpc(&a, "dumpprivkey", json!(["x"]))["code"], -5);
+        a.create_wallet("pw").unwrap();
+        mine_blocks(&a, 3);
+        let alice = ok_rpc(&a, "getreceivingaddress", json!([]))
+            .as_str()
+            .unwrap()
+            .to_string();
+        let key = ok_rpc(&a, "dumpprivkey", json!([alice.clone()]))
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(key.starts_with("dcanary-key-01"), "{key}");
+        assert_eq!(key.len(), "dcanary-key-".len() + 140);
+        let outsider = {
+            let mut other =
+                canary_wallet::Wallet::create("pw", canary_crypto::KdfParams::fast_for_tests())
+                    .unwrap()
+                    .0;
+            other.set_hrp("dcanary");
+            other
+                .new_address(canary_primitives::SchemeId::Falcon512)
+                .unwrap()
+        };
+        assert_eq!(err_rpc(&a, "dumpprivkey", json!([outsider]))["code"], -4);
+        assert_eq!(err_rpc(&a, "dumpprivkey", json!(["nope"]))["code"], -5);
+        ok_rpc(&a, "walletlock", json!([]));
+        assert_eq!(
+            err_rpc(&a, "dumpprivkey", json!([alice.clone()]))["code"],
+            -13
+        );
+        ok_rpc(&a, "unlock", json!(["pw"]));
+
+        let b = Node::start(mk("b")).unwrap();
+        assert_eq!(
+            err_rpc(&b, "importprivkey", json!([key.clone()]))["code"],
+            -18
+        );
+        b.create_wallet("pw-b").unwrap();
+        let bob = b.new_address().unwrap();
+        b.dial(a.listen());
+        let target = a.height();
+        wait_until("b syncs", || b.height() >= target && b.peer_count() >= 1).unwrap();
+        let before = ok_rpc(&b, "getbalance", json!([]))["feathers"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(before, 0);
+
+        // Refused: a typo, an address, wrong types, a locked wallet.
+        let mut typo = key.clone();
+        let last = typo.pop().unwrap();
+        typo.push(if last == '0' { '1' } else { '0' });
+        let refused = err_rpc(&b, "importprivkey", json!([typo]));
+        assert_eq!(refused["code"], -5);
+        assert!(refused["message"].as_str().unwrap().contains("checksum"));
+        assert_eq!(
+            err_rpc(&b, "importprivkey", json!([alice.clone()]))["code"],
+            -5
+        );
+        assert_eq!(
+            err_rpc(&b, "importprivkey", json!([key.clone(), 7]))["code"],
+            -3
+        );
+        assert_eq!(
+            err_rpc(&b, "importprivkey", json!([key.clone(), "", "yes"]))["code"],
+            -3
+        );
+        ok_rpc(&b, "walletlock", json!([]));
+        assert_eq!(
+            err_rpc(&b, "importprivkey", json!([key.clone()]))["code"],
+            -13
+        );
+        ok_rpc(&b, "unlock", json!(["pw-b"]));
+
+        assert!(ok_rpc(&b, "importprivkey", json!([key.clone(), "alice", false])).is_null());
+        let info = ok_rpc(&b, "getaddressinfo", json!([alice.clone()]));
+        assert_eq!(info["ismine"], true);
+        assert_eq!(info["kind"], "imported");
+        assert_eq!(info["label"], "alice");
+        let held = ok_rpc(&b, "getbalance", json!([]))["feathers"]
+            .as_u64()
+            .unwrap();
+        assert!(held > 0, "the imported address's coins count at once");
+        assert!(
+            ok_rpc(&b, "listunspent", json!([1, 9_999_999, [alice.clone()]]))
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+        );
+        // Importing it again is accepted and changes nothing.
+        assert!(ok_rpc(&b, "importprivkey", json!([key.clone()])).is_null());
+        assert_eq!(
+            ok_rpc(&b, "getaddressinfo", json!([alice.clone()]))["label"],
+            "alice"
+        );
+
+        // b pays from the imported address; the chain accepts it.
+        let txid = ok_rpc(&b, "sendtoaddress", json!([bob.clone(), "1"]));
+        let txid = txid
+            .as_str()
+            .or_else(|| txid["txid"].as_str())
+            .unwrap()
+            .to_string();
+        mine_blocks(&b, 1);
+        let paid = ok_rpc(&b, "gettransaction", json!([txid]));
+        assert!(paid["confirmations"].as_u64().unwrap() >= 1, "{paid}");
+
+        // After a restart the key is still there, and still exports the same.
+        drop(b);
+        let b = restart(|| mk("b"));
+        assert_eq!(
+            err_rpc(&b, "dumpprivkey", json!([alice.clone()]))["code"],
+            -13
+        );
+        ok_rpc(&b, "unlock", json!(["pw-b"]));
+        assert_eq!(
+            ok_rpc(&b, "dumpprivkey", json!([alice.clone()])).as_str(),
+            Some(key.as_str())
+        );
+        let text = std::fs::read_to_string(root.join("b").join("wallet.json")).unwrap();
+        assert!(
+            !text.contains(&key["dcanary-key-".len()..]),
+            "stored encrypted"
+        );
+        drop(a);
+        drop(b);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn ok_rpc(node: &Node, method: &str, params: serde_json::Value) -> serde_json::Value {
         let reply = node.rpc(method, params).unwrap();
         assert!(reply["error"].is_null(), "{method}: {reply}");

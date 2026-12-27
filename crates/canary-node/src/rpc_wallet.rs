@@ -58,6 +58,8 @@ pub(crate) fn call(
         "getreceivedbyaddress" => received_by_address(shared, &p(0), &p(1), &p(2)),
         "gettransaction" => wallet_transaction(shared, &p(0)),
         "signmessage" => sign_message(shared, &p(0), &p(1)),
+        "dumpprivkey" => dump_priv_key(shared, &p(0)),
+        "importprivkey" => import_priv_key(shared, &p(0), &p(1), &p(2)),
         "verifymessage" => verify_message(shared, &p(0), &p(1), &p(2)),
         "walletpassphrase" => wallet_passphrase(shared, &p(0), &p(1)),
         "walletlock" => {
@@ -623,6 +625,89 @@ fn sign_message(shared: &Shared, address: &Value, message: &Value) -> Result<Val
     drop(slot);
     shared.touch();
     Ok(json!(base64_encode(&signature)))
+}
+
+fn unlock_needed() -> RpcError {
+    RpcError::new(
+        RPC_WALLET_UNLOCK_NEEDED,
+        "Please enter the wallet passphrase with walletpassphrase first.",
+    )
+}
+
+/// `dumpprivkey "address"`: the private key of one of this wallet's
+/// addresses, as `<hrp>-key-<hex>` (the web wallet's key format). It holds
+/// the address's signing key seed and its SLH-DSA backup key seed.
+fn dump_priv_key(shared: &Shared, address: &Value) -> Result<Value, RpcError> {
+    let (text, _) = network_script(shared, address)?;
+    let mut slot = shared.wallet.lock().unwrap();
+    let wallet = slot.as_mut().ok_or_else(no_wallet)?;
+    if !wallet.is_unlocked() {
+        return Err(unlock_needed());
+    }
+    if !wallet
+        .address_records()
+        .iter()
+        .any(|record| record.address == text)
+    {
+        return Err(RpcError::new(
+            RPC_WALLET_ERROR,
+            format!("Private key for address {text} is not known"),
+        ));
+    }
+    let key = wallet
+        .export_key(&text)
+        .map_err(|err| RpcError::new(RPC_WALLET_ERROR, err.to_string()))?;
+    drop(slot);
+    shared.touch();
+    Ok(json!(key.as_str()))
+}
+
+/// `importprivkey "privkey" ( "label" rescan )`: add a key from
+/// `dumpprivkey` or the web wallet. Returns null, as in Bitcoin Core.
+///
+/// `rescan` is accepted for compatibility. Nothing needs it: balances,
+/// unspent outputs and history are read from the chain for every wallet
+/// address each time. The recovery words do not back up imported keys.
+fn import_priv_key(
+    shared: &Shared,
+    key: &Value,
+    label: &Value,
+    rescan: &Value,
+) -> Result<Value, RpcError> {
+    let key = zeroize::Zeroizing::new(text_param(key, "privkey")?);
+    let label = match label {
+        Value::Null => String::new(),
+        Value::String(label) => label.clone(),
+        _ => return Err(RpcError::new(RPC_TYPE_ERROR, "label must be a string")),
+    };
+    if !matches!(rescan, Value::Null | Value::Bool(_)) {
+        return Err(RpcError::new(
+            RPC_TYPE_ERROR,
+            "rescan must be true or false",
+        ));
+    }
+    // Check the text before touching the wallet, so a typo is reported as a
+    // bad key and not as a wallet failure.
+    canary_wallet::parse_key(shared.params.hrp, &key).map_err(|err| {
+        RpcError::new(
+            RPC_INVALID_ADDRESS_OR_KEY,
+            format!("Invalid private key encoding: {err}"),
+        )
+    })?;
+    let mut slot = shared.wallet.lock().unwrap();
+    let wallet = slot.as_mut().ok_or_else(no_wallet)?;
+    if !wallet.is_unlocked() {
+        return Err(unlock_needed());
+    }
+    wallet
+        .import_key(&key, &label)
+        .map_err(|err| RpcError::new(RPC_WALLET_ERROR, err.to_string()))?;
+    wallet
+        .save(&shared.wallet_path)
+        .map_err(|err| RpcError::new(RPC_WALLET_ERROR, err.to_string()))?;
+    drop(slot);
+    shared.touch();
+    Ok(Value::Null)
 }
 
 /// `verifymessage "address" "signature" "message"`.
