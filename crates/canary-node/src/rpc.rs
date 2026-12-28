@@ -1175,7 +1175,9 @@ fn get_balance(shared: &Shared) -> Result<Value, String> {
         "schemes": schemes,
         "tokens": tokens,
         "tokens_active": chain.tokens_active(),
+        "tokens_activation_mtp_ms": chain.params().tokens_activation_mtp_ms,
         "contracts_active": chain.contracts_active(),
+        "contracts_activation_mtp_ms": chain.params().contracts_activation_mtp_ms,
     }))
 }
 

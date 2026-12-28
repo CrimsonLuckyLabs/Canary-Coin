@@ -679,6 +679,7 @@ impl Shared {
             for tx in apply.disconnected {
                 let _ = mem.insert(&chain, tx);
             }
+            mem.drop_inactive(&chain);
             drop(mem);
         }
         let grew = matches!(apply.result, ApplyResult::Extended | ApplyResult::Reorg);
@@ -1139,6 +1140,7 @@ impl Shared {
             .collect();
         Ok(serde_json::json!({
             "contracts_active": chain.contracts_active(),
+            "contracts_activation_mtp_ms": chain.params().contracts_activation_mtp_ms,
             "contracts": rows,
         }))
     }
@@ -2540,10 +2542,22 @@ mod tests {
         let overview = http_json(&bound, "/api/explorer");
         assert_eq!(overview["tokens_active"], false);
         assert_eq!(overview["contracts_active"], false);
-        assert!(NetworkParams::mainnet_draft().tokens_activation_mtp_ms.is_none());
-        assert!(NetworkParams::mainnet_draft().contracts_activation_mtp_ms.is_none());
-        assert!(NetworkParams::testnet().tokens_activation_mtp_ms.is_none());
-        assert!(NetworkParams::testnet().contracts_activation_mtp_ms.is_none());
+        assert_eq!(
+            NetworkParams::mainnet_draft().tokens_activation_mtp_ms,
+            Some(canary_consensus::TOKEN_CONTRACT_ACTIVATION_MTP_MS)
+        );
+        assert_eq!(
+            NetworkParams::mainnet_draft().contracts_activation_mtp_ms,
+            Some(canary_consensus::TOKEN_CONTRACT_ACTIVATION_MTP_MS)
+        );
+        assert_eq!(
+            NetworkParams::testnet().tokens_activation_mtp_ms,
+            Some(canary_consensus::TOKEN_CONTRACT_ACTIVATION_MTP_MS)
+        );
+        assert_eq!(
+            NetworkParams::testnet().contracts_activation_mtp_ms,
+            Some(canary_consensus::TOKEN_CONTRACT_ACTIVATION_MTP_MS)
+        );
         assert!(NetworkParams::devnet().tokens_activation_mtp_ms.is_none());
         assert!(NetworkParams::devnet().contracts_activation_mtp_ms.is_none());
         let denied = http_get(&bound, "POST", "/api/explorer");

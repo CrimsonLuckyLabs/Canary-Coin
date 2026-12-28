@@ -2169,12 +2169,16 @@ async function refreshAssets(overview) {
   if (tokenNote) {
     tokenNote.textContent = overview && overview.tokens_active
       ? "Newest issued tokens. Tap a ticker to open it."
-      : "Native tokens stay off until an activation time is chosen.";
+      : overview && overview.tokens_activation_mtp_ms
+        ? "Native tokens activate when median time past reaches 12:00 UTC on 14 January 2027."
+        : "Native tokens are not active on this network.";
   }
   if (contractNote) {
     contractNote.textContent = overview && overview.contracts_active
       ? "Open escrow, multi-approval, and swap outputs, then recent settlements."
-      : "Escrow, multi-approval payments, and atomic swaps stay off until an activation time is chosen.";
+      : overview && overview.contracts_activation_mtp_ms
+        ? "Escrow, multi-approval payments, and atomic swaps activate when median time past reaches 12:00 UTC on 14 January 2027."
+        : "Built-in contracts are not active on this network.";
   }
   try {
     const tokenResponse = await fetch("/api/tokens", { cache: "no-store" });

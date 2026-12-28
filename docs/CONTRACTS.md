@@ -2,15 +2,15 @@
 
 This is the first version of built-in contracts on Canary. There is no virtual machine and no general smart-contract language. Escrow, M-of-N payments, and atomic swaps are fixed output scripts, next to native tokens.
 
-Activation is off. `NetworkParams::contracts_activation_mtp_ms` is `None` on mainnet, testnet, and devnet. Tests set `Some(0)`. Jack chooses the activation time later. Until then, upgraded nodes reject contract outputs and contract spends.
+Mainnet and testnet activate these contracts at `TOKEN_CONTRACT_ACTIVATION_MTP_MS = 1_799_928_000_000` (2027-01-14 12:00:00 UTC), the same median-time-past switch as native tokens. A block may carry contract outputs and contract spends when its parent's median time past is at least that value. Devnet leaves `contracts_activation_mtp_ms` unset. Tests set `Some(0)`. Until the switch, upgraded nodes reject contract outputs and contract spends. The operator steps are in [UPGRADE.md](UPGRADE.md).
 
-Tokens and contracts have separate activation flags. A contract can lock CANARY, and after tokens are also active it can lock a native token. Fees are paid in CANARY.
+Tokens and contracts have separate activation flags, and this release sets both to the same time on mainnet and testnet. A contract can lock CANARY, and once tokens are also active it can lock a native token. Fees are paid in CANARY.
 
 ## Design
 
 Terms live in the output script, so the txid and the signature hash cover them. A party is the same identity as a wallet address, including the SLH-DSA backup. After a scheme is disabled, that backup can still authorize the contract, so a migration does not freeze the funds.
 
-There is no admin key, freeze, or extra mint. Old nodes reject the new script tags and the new witness tag, so this is a hard fork. Do not turn activation on in this release.
+There is no admin key, freeze, or extra mint. Old nodes reject the new script tags and the new witness tag, so this is a hard fork.
 
 A contract output is an ordinary UTXO. Restart and reorg follow the existing undo and replay path.
 
@@ -43,4 +43,3 @@ The maker can cancel at any time, including after expiry, and must receive the o
 - A general smart-contract system
 - More than five multisig signers
 - Partial fills or order books
-- A mainnet, testnet, or devnet activation time

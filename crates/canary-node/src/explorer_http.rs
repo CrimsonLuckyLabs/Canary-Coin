@@ -92,6 +92,9 @@ fn explorer_json(shared: &Shared) -> String {
     let mut value = view_json(&view);
     value["tokens_active"] = json!(chain.tokens_active());
     value["contracts_active"] = json!(chain.contracts_active());
+    value["tokens_activation_mtp_ms"] = json!(chain.params().tokens_activation_mtp_ms);
+    value["contracts_activation_mtp_ms"] = json!(chain.params().contracts_activation_mtp_ms);
+    value["mediantime"] = json!(chain.tip_median_time_past());
     value.to_string()
 }
 

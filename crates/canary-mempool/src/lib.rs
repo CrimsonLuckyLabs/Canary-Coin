@@ -200,9 +200,37 @@ impl Mempool {
         }
     }
 
+    /// Drop transactions the current tip cannot include. A reorg can move
+    /// median time past back below the token or contract activation time.
+    /// Those transactions must leave the pool, or the next template fails
+    /// as a whole and mining stops.
+    pub fn drop_inactive(&mut self, chain: &Chain) {
+        loop {
+            let drop_ids: Vec<Hash> = self
+                .txs
+                .iter()
+                .filter(|(_, tx)| !self.allowed_now(chain, tx))
+                .map(|(id, _)| *id)
+                .collect();
+            if drop_ids.is_empty() {
+                break;
+            }
+            for id in drop_ids {
+                self.remove_one(&id);
+            }
+        }
+    }
+
     /// Transactions in an order a block can apply: a mempool parent comes first.
+    /// Transactions the current tip cannot include are left out, so one stale
+    /// version 2 or contract transaction cannot make the whole template fail.
     pub fn candidates(&self, chain: &Chain) -> Vec<Tx> {
-        let mut left: Vec<Tx> = self.txs.values().cloned().collect();
+        let mut left: Vec<Tx> = self
+            .txs
+            .values()
+            .filter(|tx| self.allowed_now(chain, tx))
+            .cloned()
+            .collect();
         left.sort_by(|a, b| a.txid().cmp(&b.txid()));
         let mut out = Vec::new();
         let mut ready: HashSet<Hash> = HashSet::new();
@@ -261,6 +289,38 @@ impl Mempool {
         }
         ordered.reverse();
         ordered
+    }
+
+    fn allowed_now(&self, chain: &Chain, tx: &Tx) -> bool {
+        if tx.version == 2 && !chain.tokens_active() {
+            return false;
+        }
+        if chain.contracts_active() {
+            return true;
+        }
+        if tx
+            .outputs
+            .iter()
+            .any(|out| canary_consensus::contract_script_ok(&out.script))
+        {
+            return false;
+        }
+        tx.inputs.iter().all(|input| {
+            self.output(chain, &input.prev)
+                .map(|entry| !canary_consensus::contract_script_ok(&entry.script))
+                .unwrap_or(true)
+        })
+    }
+
+    fn remove_one(&mut self, id: &Hash) {
+        if let Some(tx) = self.txs.remove(id) {
+            self.bytes = self.bytes.saturating_sub(tx.encode().len());
+            for input in &tx.inputs {
+                if self.spent.get(&input.prev) == Some(id) {
+                    self.spent.remove(&input.prev);
+                }
+            }
+        }
     }
 
     fn output(&self, chain: &Chain, op: &OutPoint) -> Result<UtxoEntry, MempoolError> {
@@ -762,5 +822,129 @@ mod tests {
         tx.output_tokens = vec![None];
         let mut pool = Mempool::new();
         assert_eq!(pool.insert(&chain, tx), Err(MempoolError::Consensus));
+    }
+
+    #[test]
+    fn a_reorg_below_activation_drops_version_two_and_keeps_templates_working() {
+        use canary_consensus::{token_id, ApplyResult, TokenHold, TokenOp, TOKEN_CARRIER_FEATHERS};
+
+        let user = keygen(SchemeId::Falcon512, &[6u8; 32]).unwrap();
+        let script = Script::PayToKey {
+            scheme: SchemeId::Falcon512,
+            pk_hash: canary_crypto::pk_hash(SchemeId::Falcon512, &user.public),
+            backup_hash: canary_primitives::Hash::zero(),
+        };
+        let mut params = NetworkParams::devnet();
+        let activation = params.genesis_time + params.target_spacing_ms * 6;
+        params.tokens_activation_mtp_ms = Some(activation);
+        let mut chain = Chain::open(params.clone());
+        let first_time = chain.tip_time() + params.target_spacing_ms;
+        let first = chain
+            .mine(script.clone(), 1, first_time, vec![], 48)
+            .unwrap();
+        chain.consider(first, first_time).unwrap();
+        let second_time = chain.tip_time() + params.target_spacing_ms;
+        let second = chain
+            .mine(script.clone(), 2, second_time, vec![], 48)
+            .unwrap();
+        chain.consider(second, second_time).unwrap();
+        let anchor = chain.tip();
+        let funded = chain
+            .unspent(&script)
+            .into_iter()
+            .find(|(_, item)| item.height == 1)
+            .unwrap();
+        let mut extra = 3u64;
+        while chain.tip_median_time_past() < activation {
+            let time = chain.tip_time() + params.target_spacing_ms;
+            let block = chain
+                .mine(script.clone(), extra, time, vec![], 48)
+                .unwrap();
+            extra += 1;
+            chain.consider(block, time).unwrap();
+        }
+        assert!(chain.tokens_active());
+        let id = token_id(
+            &chain.genesis(),
+            &funded.0.txid,
+            funded.0.vout,
+            "Pool",
+            "POOL",
+            4,
+            &script,
+        );
+        let mut issue = Tx {
+            version: 2,
+            inputs: vec![TxIn {
+                prev: funded.0.clone(),
+                sequence: 0,
+                witness: Witness::Empty,
+            }],
+            outputs: vec![
+                TxOut {
+                    value: TOKEN_CARRIER_FEATHERS,
+                    script: script.clone(),
+                },
+                TxOut {
+                    value: funded.1.value - TOKEN_CARRIER_FEATHERS - 20_000,
+                    script: script.clone(),
+                },
+            ],
+            lock_time: 0,
+            extra: 0,
+            output_tokens: vec![Some(TokenHold { id, amount: 4 }), None],
+            token_op: TokenOp::Issue {
+                name: "Pool".into(),
+                ticker: "POOL".into(),
+                supply: 4,
+            },
+        };
+        let msg = sighash(&chain.genesis(), &issue, 0, funded.1.value, &funded.1.script);
+        issue.inputs[0].witness = Witness::Standard {
+            scheme: user.scheme,
+            public: user.public.clone(),
+            signature: sign(user.scheme, &user.secret, &msg.0).unwrap(),
+        };
+        let mut pool = Mempool::new();
+        pool.insert(&chain, issue.clone()).unwrap();
+        let main_height = chain.height();
+
+        let mut alt = Chain::open(params);
+        for hash in chain.canon_hashes() {
+            if *hash == chain.genesis() {
+                continue;
+            }
+            let block = chain.block(hash).unwrap().clone();
+            let now = block.header.time;
+            alt.consider_stored(block, now).unwrap();
+            if alt.tip() == anchor {
+                break;
+            }
+        }
+        let mut side_extra = 40u64;
+        let mut saw_reorg = false;
+        while alt.height() <= main_height {
+            let time = alt.tip_time() + 1;
+            let block = alt
+                .mine(script.clone(), side_extra, time, vec![], 48)
+                .unwrap();
+            side_extra += 1;
+            alt.consider(block.clone(), time).unwrap();
+            assert!(alt.tip_median_time_past() < activation);
+            let applied = chain.consider(block, time).unwrap();
+            if applied.result == ApplyResult::Reorg {
+                saw_reorg = true;
+            }
+        }
+        assert!(saw_reorg);
+        assert!(!chain.tokens_active());
+        assert_eq!(pool.len(), 1);
+        assert!(pool.candidates(&chain).is_empty());
+        let time = chain.tip_time() + 1;
+        chain
+            .template(script.clone(), side_extra, time, pool.candidates(&chain))
+            .expect("template skips the inactive token transaction");
+        pool.drop_inactive(&chain);
+        assert!(pool.is_empty());
     }
 }

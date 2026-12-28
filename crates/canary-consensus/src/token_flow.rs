@@ -112,11 +112,19 @@ fn token_utxo(chain: &Chain, owner: &Script, id: Hash) -> (OutPoint, UtxoEntry) 
 }
 
 #[test]
-fn mainnet_leaves_token_activation_unset() {
-    assert_eq!(NetworkParams::mainnet_draft().tokens_activation_mtp_ms, None);
-    assert_eq!(NetworkParams::testnet().tokens_activation_mtp_ms, None);
+fn mainnet_and_testnet_schedule_token_activation() {
+    assert_eq!(TOKEN_CONTRACT_ACTIVATION_MTP_MS, 1_799_928_000_000);
+    assert_eq!(
+        NetworkParams::mainnet_draft().tokens_activation_mtp_ms,
+        Some(TOKEN_CONTRACT_ACTIVATION_MTP_MS)
+    );
+    assert_eq!(
+        NetworkParams::testnet().tokens_activation_mtp_ms,
+        Some(TOKEN_CONTRACT_ACTIVATION_MTP_MS)
+    );
     assert_eq!(NetworkParams::devnet().tokens_activation_mtp_ms, None);
     assert!(!Chain::open(NetworkParams::mainnet_draft()).tokens_active());
+    assert!(!Chain::open(NetworkParams::testnet()).tokens_active());
 }
 
 #[test]
@@ -446,4 +454,175 @@ fn markup_names_unknown_versions_and_trailing_bytes_are_rejected() {
     let mut short = issue;
     short.outputs[0].value = TOKEN_CARRIER_FEATHERS - 1;
     assert!(Tx::decode(&short.encode()).is_err());
+}
+
+fn mine_at(chain: &Chain, payout: Script, extra: u64, time: u64, txs: Vec<Tx>) -> Block {
+    chain.mine(payout, extra, time, txs, 48).expect("seal")
+}
+
+fn tip_commitment_is_v2(chain: &Chain) -> bool {
+    let mut entries = Vec::new();
+    for (op, entry) in chain.utxos() {
+        entries.push((
+            op.txid,
+            op.vout,
+            entry.value,
+            &entry.script,
+            entry.height,
+            entry.coinbase,
+            entry.token.as_ref(),
+        ));
+    }
+    let tip = chain.block(&chain.tip()).unwrap();
+    tip.header.utxo_root == utxo_commitment_v2(&entries)
+}
+
+#[test]
+fn tokens_follow_parent_median_time_across_the_boundary() {
+    let key = keys(9);
+    let payout = script(&key);
+    let mut params = NetworkParams::devnet();
+    let activation = params.genesis_time + params.target_spacing_ms * 8;
+    params.tokens_activation_mtp_ms = Some(activation);
+    let mut chain = Chain::open(params);
+    let mut extra = 1u64;
+    while chain.tip_median_time_past() < activation {
+        let before = chain.tip_median_time_past();
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        let block = mine_at(&chain, payout.clone(), extra, time, vec![]);
+        extra += 1;
+        apply(&mut chain, block);
+        assert!(chain.tip_median_time_past() >= before);
+        if chain.tip_median_time_past() < activation {
+            assert!(!chain.tokens_active());
+            assert!(!tip_commitment_is_v2(&chain));
+            if chain.height() >= 2 {
+                let (prev, entry) = chain
+                    .unspent(&payout)
+                    .into_iter()
+                    .find(|(_, item)| chain.height() - item.height >= 1)
+                    .expect("mature");
+                let early = issue_tx(&chain, &key, prev, &entry, "Early", "EARLY", 1);
+                let next = chain.tip_time() + chain.params().target_spacing_ms;
+                assert!(chain
+                    .mine(payout.clone(), extra, next, vec![early], 48)
+                    .is_err());
+            }
+        }
+    }
+    assert!(chain.tokens_active());
+    assert!(chain.tip_median_time_past() >= activation);
+    // The block that first carries median time past across the activation
+    // time was built on a parent that was still below it, so that block
+    // keeps the old commitment. The next block uses the token commitment.
+    assert!(!tip_commitment_is_v2(&chain));
+    let time = chain.tip_time() + chain.params().target_spacing_ms;
+    let crossed = mine_at(&chain, payout.clone(), extra, time, vec![]);
+    extra += 1;
+    apply(&mut chain, crossed);
+    assert!(tip_commitment_is_v2(&chain));
+
+    let (prev, entry) = chain
+        .unspent(&payout)
+        .into_iter()
+        .find(|(_, item)| chain.height() - item.height >= 1)
+        .expect("spendable");
+    let issue = issue_tx(&chain, &key, prev, &entry, "Edge", "EDGE", 3);
+    let time = chain.tip_time() + chain.params().target_spacing_ms;
+    let block = mine_at(&chain, payout.clone(), extra, time, vec![issue]);
+    apply(&mut chain, block);
+    assert!(chain.tokens_active());
+
+    let mut replay = Chain::open(chain.params().clone());
+    for hash in chain.canon_hashes().iter().skip(1) {
+        let stored = chain.block(hash).unwrap().clone();
+        let now = stored.header.time;
+        replay.consider_stored(stored, now).unwrap();
+    }
+    assert_eq!(replay.tip(), chain.tip());
+    assert!(replay.tokens_active());
+    assert!(tip_commitment_is_v2(&replay));
+}
+
+#[test]
+fn a_reorg_below_the_token_boundary_turns_tokens_off() {
+    let key = keys(11);
+    let payout = script(&key);
+    let mut params = NetworkParams::devnet();
+    let activation = params.genesis_time + params.target_spacing_ms * 6;
+    params.tokens_activation_mtp_ms = Some(activation);
+    let mut chain = Chain::open(params.clone());
+    let first = mine_at(
+        &chain,
+        payout.clone(),
+        1,
+        chain.tip_time() + params.target_spacing_ms,
+        vec![],
+    );
+    apply(&mut chain, first);
+    let anchor_hash = chain.tip();
+    let mut extra = 2u64;
+    while chain.tip_median_time_past() < activation {
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = mine_at(&chain, payout.clone(), extra, time, vec![]);
+        extra += 1;
+        apply(&mut chain, block);
+    }
+    assert!(chain.tokens_active());
+    let (prev, entry) = chain
+        .unspent(&payout)
+        .into_iter()
+        .find(|(_, item)| chain.height() - item.height >= 1)
+        .expect("mature");
+    let issue = issue_tx(&chain, &key, prev, &entry, "Side", "SIDE", 2);
+    let time = chain.tip_time() + params.target_spacing_ms;
+    let issued = mine_at(&chain, payout.clone(), extra, time, vec![issue]);
+    apply(&mut chain, issued);
+    let main_height = chain.height();
+
+    let mut alt = Chain::open(params);
+    for hash in chain.canon_hashes() {
+        if *hash == chain.genesis() {
+            continue;
+        }
+        let block = chain.block(hash).unwrap().clone();
+        let now = block.header.time;
+        alt.consider_stored(block, now).unwrap();
+        if alt.tip() == anchor_hash {
+            break;
+        }
+    }
+    let mut side_blocks = Vec::new();
+    let mut side_extra = 40u64;
+    while alt.height() <= main_height {
+        let time = alt.tip_time() + 1;
+        let block = mine_at(&alt, payout.clone(), side_extra, time, vec![]);
+        side_extra += 1;
+        apply(&mut alt, block.clone());
+        side_blocks.push(block);
+        assert!(alt.tip_median_time_past() < activation);
+    }
+    let mut saw_reorg = false;
+    for block in side_blocks {
+        let now = block.header.time;
+        let applied = chain.consider(block, now).unwrap();
+        if applied.result == ApplyResult::Reorg {
+            saw_reorg = true;
+        }
+    }
+    assert!(saw_reorg);
+    assert_eq!(chain.tip(), alt.tip());
+    assert!(chain.tip_median_time_past() < activation);
+    assert!(!chain.tokens_active());
+    assert!(!tip_commitment_is_v2(&chain));
+    let (prev, entry) = chain
+        .unspent(&payout)
+        .into_iter()
+        .find(|(_, item)| chain.height() - item.height >= 1)
+        .expect("mature");
+    let again = issue_tx(&chain, &key, prev, &entry, "Back", "BACK", 2);
+    let time = chain.tip_time() + 1;
+    assert!(chain
+        .mine(payout, side_extra, time, vec![again], 48)
+        .is_err());
 }

@@ -108,6 +108,16 @@ pub const ASERT_RETUNE_MTP_MS: u64 = 1_798_200_000_000;
 /// of a block's parent and its ten ancestors reaches 2026-12-24 09:00:00 UTC.
 pub const DIFFICULTY_UPGRADE_MTP_MS: u64 = 1_798_102_800_000;
 
+/// Mainnet and testnet activate native tokens and built-in contracts when the
+/// median time of a block's parent and its ten ancestors reaches
+/// 2027-01-14 12:00:00 UTC. The wall clock is not the switch. A block may
+/// carry the new rules only when its parent's median time past is at least
+/// this value. Median time past never decreases along one valid chain, so
+/// once that chain is past the switch it stays past it. A reorg can still
+/// move the tip back to a branch whose median time past is below this value,
+/// and those rules turn off again on that tip.
+pub const TOKEN_CONTRACT_ACTIVATION_MTP_MS: u64 = 1_799_928_000_000;
+
 /// A one-time change to the difficulty rule, switched on by median time.
 ///
 /// Before it, the target is never harder than [`NetworkParams::target_min`]
@@ -295,12 +305,14 @@ pub struct NetworkParams {
     /// [`ASERT_HALF_LIFE_MS`].
     pub asert_retune: Option<AsertRetune>,
     /// Median time past at which native tokens become valid. `None` leaves
-    /// the upgrade off. Mainnet stays `None` until an activation time is chosen.
+    /// the upgrade off. Mainnet and testnet use
+    /// [`TOKEN_CONTRACT_ACTIVATION_MTP_MS`]. Devnet stays `None`.
     /// A block may carry tokens when its parent's median time past is at least
     /// this value. Tests set `Some(0)` to turn the rules on from height 1.
     pub tokens_activation_mtp_ms: Option<u64>,
     /// Median time past at which escrow, multisig, and swap outputs become
-    /// valid. `None` leaves the upgrade off on every network. Tests set
+    /// valid. `None` leaves the upgrade off. Mainnet and testnet use
+    /// [`TOKEN_CONTRACT_ACTIVATION_MTP_MS`]. Devnet stays `None`. Tests set
     /// `Some(0)`.
     pub contracts_activation_mtp_ms: Option<u64>,
     /// A block timestamp more than this far ahead of the node's clock is rejected.
@@ -372,6 +384,8 @@ impl NetworkParams {
         p.honeypot_public = test_honeypot_keys(TESTNET_ID);
         p.difficulty_upgrade = Some(DifficultyUpgrade::launch());
         p.asert_retune = Some(AsertRetune::launch());
+        p.tokens_activation_mtp_ms = Some(TOKEN_CONTRACT_ACTIVATION_MTP_MS);
+        p.contracts_activation_mtp_ms = Some(TOKEN_CONTRACT_ACTIVATION_MTP_MS);
         p.launchable = true;
         p
     }
@@ -383,6 +397,8 @@ impl NetworkParams {
         p.honeypot_public = MAINNET_HONEYPOT_PUBLIC.map(|key| key.to_vec());
         p.difficulty_upgrade = Some(DifficultyUpgrade::launch());
         p.asert_retune = Some(AsertRetune::launch());
+        p.tokens_activation_mtp_ms = Some(TOKEN_CONTRACT_ACTIVATION_MTP_MS);
+        p.contracts_activation_mtp_ms = Some(TOKEN_CONTRACT_ACTIVATION_MTP_MS);
         p.launchable =
             !MAINNET_HEADLINE.contains("PLACEHOLDER") && p.honeypot_keys_configured();
         p

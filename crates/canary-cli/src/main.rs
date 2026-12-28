@@ -1115,7 +1115,11 @@ fn run_wallet(command: WalletCommand) -> Result<(), String> {
         } => {
             let balance = rpc_wallet(&datadir, &network, rpc_port, "getbalance", json!([]))?;
             if balance["tokens_active"] != true {
-                println!("native tokens are not active on this network yet");
+                if balance["tokens_activation_mtp_ms"].as_u64() == Some(1_799_928_000_000) {
+                    println!("native tokens activate when median time past reaches 12:00 UTC on 14 January 2027");
+                } else {
+                    println!("native tokens are not active on this network");
+                }
             }
             if let Some(tokens) = balance["tokens"].as_array() {
                 if tokens.is_empty() {
@@ -1193,7 +1197,11 @@ fn run_wallet(command: WalletCommand) -> Result<(), String> {
         } => {
             let listed = rpc_wallet(&datadir, &network, rpc_port, "listcontracts", json!([]))?;
             if listed["contracts_active"] != true {
-                println!("built-in contracts are not active on this network yet");
+                if listed["contracts_activation_mtp_ms"].as_u64() == Some(1_799_928_000_000) {
+                    println!("built-in contracts activate when median time past reaches 12:00 UTC on 14 January 2027");
+                } else {
+                    println!("built-in contracts are not active on this network");
+                }
             }
             if let Some(rows) = listed["contracts"].as_array() {
                 if rows.is_empty() {

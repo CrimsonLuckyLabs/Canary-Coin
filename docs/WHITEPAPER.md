@@ -104,9 +104,9 @@ Coinbase maturity is 1 block on devnet and 100 on testnet and mainnet. A transac
 
 The mempool accepts a transaction whose inputs are already in a block or already in the pool. Ancestor chains are capped at 25 transactions. The pool is limited to 4,096 transactions or 8 MB. Two pool transactions cannot spend the same output; the first accepted transaction is kept. Encoded size above `MAX_TX_BYTES` (100_000) is refused.
 
-Native tokens are a later hard fork and are specified in [TOKENS.md](TOKENS.md). `tokens_activation_mtp_ms` is `None` on mainnet, testnet, and devnet, so version 2 transactions are rejected and the UTXO commitment stays `canary-utxo-v1`. Tests may set the activation to `Some(0)`. Token identity is a hash, supply is fixed at issue, and a version 1 transaction cannot spend an output that holds tokens.
+Native tokens are a hard fork specified in [TOKENS.md](TOKENS.md). Mainnet and testnet set `tokens_activation_mtp_ms` to `1_799_928_000_000` (2027-01-14 12:00:00 UTC). A block may carry version 2 transactions when its parent's median time past is at least that value. After that switch the UTXO commitment is `canary-utxo-v2`. Devnet leaves the activation unset. Tests may set the activation to `Some(0)`. Token identity is a hash, supply is fixed at issue, and a version 1 transaction cannot spend an output that holds tokens.
 
-Built-in contracts are a separate hard fork, specified in [CONTRACTS.md](CONTRACTS.md). `contracts_activation_mtp_ms` is `None` on every network. The contracts are escrow, M-of-N payments, and atomic swaps. They are fixed scripts, not a virtual machine.
+Built-in contracts are the same hard fork, specified in [CONTRACTS.md](CONTRACTS.md). Mainnet and testnet set `contracts_activation_mtp_ms` to the same median time past. Devnet leaves it unset. The contracts are escrow, M-of-N payments, and atomic swaps. They are fixed scripts, not a virtual machine. The switch, and the steps for operators, are in [UPGRADE.md](UPGRADE.md).
 
 ## Honeypot and canary trigger
 

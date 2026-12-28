@@ -10,7 +10,7 @@ import { clearRpcSecret, hasRpcSecret, rpc, setRpcSecret } from "./rpc";
 type Info = { network: string; blocks: number; canary: string; relay_fee: string; genesis: string };
 type SchemeBalance = { scheme: string; feathers: number; amount: string };
 type TokenBalance = { id: string; name: string; ticker: string; amount: number; creator_holds?: number };
-type Balance = { feathers: number; amount: string; schemes?: SchemeBalance[]; tokens?: TokenBalance[]; tokens_active?: boolean; contracts_active?: boolean };
+type Balance = { feathers: number; amount: string; schemes?: SchemeBalance[]; tokens?: TokenBalance[]; tokens_active?: boolean; contracts_active?: boolean; tokens_activation_mtp_ms?: number | null; contracts_activation_mtp_ms?: number | null };
 type ContractRow = { txid: string; vout: number; kind: string; height: number; feathers: number; detail: string; role: string };
 type WalletAddress = {
   address: string;
@@ -1075,7 +1075,7 @@ export default function App() {
       {screen === "tokens" && (
         <section className="card stack">
           <button className="btn btn-quiet" type="button" onClick={() => go("home")}>Back</button>
-          {!balance?.tokens_active && <p className="hero-foot">Native tokens are not active on this network yet.</p>}
+          {!balance?.tokens_active && <p className="hero-foot">{balance?.tokens_activation_mtp_ms ? "Native tokens activate when median time past reaches 12:00 UTC on 14 January 2027." : "Native tokens are not active on this network."}</p>}
           {(balance?.tokens ?? []).length === 0 && <p>No tokens in this wallet.</p>}
           {(balance?.tokens ?? []).map((row) => (
             <button
@@ -1221,7 +1221,7 @@ export default function App() {
       {screen === "contracts" && (
         <section className="card stack">
           <button className="btn btn-quiet" type="button" onClick={() => go("home")}>Back</button>
-          {!balance?.contracts_active && <p className="hero-foot">Built-in contracts are not active on this network yet.</p>}
+          {!balance?.contracts_active && <p className="hero-foot">{balance?.contracts_activation_mtp_ms ? "Built-in contracts activate when median time past reaches 12:00 UTC on 14 January 2027." : "Built-in contracts are not active on this network."}</p>}
           {contracts.length === 0 && <p>No open contracts.</p>}
           {contracts.map((row) => (
             <div key={row.txid + row.vout} className="stack">

@@ -251,14 +251,18 @@ fn fee_utxo(chain: &Chain, owner: &Script) -> (OutPoint, UtxoEntry) {
 }
 
 #[test]
-fn mainnet_leaves_contract_activation_unset() {
+fn mainnet_and_testnet_schedule_contract_activation() {
     assert_eq!(
         NetworkParams::mainnet_draft().contracts_activation_mtp_ms,
-        None
+        Some(TOKEN_CONTRACT_ACTIVATION_MTP_MS)
     );
-    assert_eq!(NetworkParams::testnet().contracts_activation_mtp_ms, None);
+    assert_eq!(
+        NetworkParams::testnet().contracts_activation_mtp_ms,
+        Some(TOKEN_CONTRACT_ACTIVATION_MTP_MS)
+    );
     assert_eq!(NetworkParams::devnet().contracts_activation_mtp_ms, None);
     assert!(!Chain::open(NetworkParams::mainnet_draft()).contracts_active());
+    assert!(!Chain::open(NetworkParams::testnet()).contracts_active());
 }
 
 #[test]
@@ -1248,4 +1252,101 @@ fn changing_escrow_terms_breaks_the_signature() {
         panic!("witness");
     };
     assert!(canary_crypto::verify(key.scheme, public, &msg.0, signature).is_err());
+}
+
+#[test]
+fn contracts_follow_parent_median_time_across_the_boundary() {
+    let key = keys(30);
+    let bak = bak_hash(30);
+    let payout = script(&key, bak);
+    let mut params = NetworkParams::devnet();
+    let activation = params.genesis_time + params.target_spacing_ms * 8;
+    params.contracts_activation_mtp_ms = Some(activation);
+    let mut chain = Chain::open(params);
+    let locked = escrow_script(
+        party(&key, bak),
+        party(&keys(31), bak_hash(31)),
+        party(&keys(32), bak_hash(32)),
+        40,
+        50,
+    );
+    let mut extra = 1u64;
+    while chain.tip_median_time_past() < activation {
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        let block = chain
+            .mine(payout.clone(), extra, time, vec![], 48)
+            .expect("seal");
+        extra += 1;
+        apply(&mut chain, block);
+        assert!(!chain.contracts_active() || chain.tip_median_time_past() >= activation);
+        if chain.height() >= 2 && !chain.contracts_active() {
+            let (prev, entry) = chain
+                .unspent(&payout)
+                .into_iter()
+                .find(|(_, item)| chain.height() - item.height >= 1)
+                .expect("mature");
+            let tx = pay(
+                &chain,
+                &key,
+                prev,
+                &entry,
+                vec![
+                    TxOut {
+                        value: 40_000,
+                        script: locked.clone(),
+                    },
+                    TxOut {
+                        value: entry.value - 60_000,
+                        script: payout.clone(),
+                    },
+                ],
+                vec![None, None],
+                1,
+            );
+            let next = chain.tip_time() + chain.params().target_spacing_ms;
+            assert!(chain
+                .mine(payout.clone(), extra, next, vec![tx], 48)
+                .is_err());
+        }
+    }
+    assert!(chain.contracts_active());
+    let (prev, entry) = chain
+        .unspent(&payout)
+        .into_iter()
+        .find(|(_, item)| chain.height() - item.height >= 1)
+        .expect("mature");
+    let tx = pay(
+        &chain,
+        &key,
+        prev,
+        &entry,
+        vec![
+            TxOut {
+                value: 40_000,
+                script: locked.clone(),
+            },
+            TxOut {
+                value: entry.value - 60_000,
+                script: payout.clone(),
+            },
+        ],
+        vec![None, None],
+        1,
+    );
+    let time = chain.tip_time() + chain.params().target_spacing_ms;
+    let block = chain
+        .mine(payout.clone(), extra, time, vec![tx], 48)
+        .expect("escrow after activation");
+    apply(&mut chain, block);
+    assert_eq!(chain.unspent(&locked).len(), 1);
+
+    let mut replay = Chain::open(chain.params().clone());
+    for hash in chain.canon_hashes().iter().skip(1) {
+        let stored = chain.block(hash).unwrap().clone();
+        let now = stored.header.time;
+        replay.consider_stored(stored, now).unwrap();
+    }
+    assert_eq!(replay.tip(), chain.tip());
+    assert!(replay.contracts_active());
+    assert_eq!(replay.unspent(&locked).len(), 1);
 }
