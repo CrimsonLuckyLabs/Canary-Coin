@@ -2,8 +2,9 @@
 //!
 //! A pool hands miners the header of a `getblocktemplate` block. A miner
 //! returns a nonce. The pool re-runs that one nonce here: the proof is the
-//! vector `find_vector` returns for the nonce's lattice seed, so a share is
-//! checked by repeating the work, never by trusting a submitted vector.
+//! vector the miner search returns for the nonce's lattice seed, so a share is
+//! checked by repeating the work, never by trusting a submitted vector. That
+//! search returns the same vector as `find_vector`.
 //!
 //! Repeating the work costs the pool as much as the miner's attempt. A miner
 //! may also send the vector it found; [`canary_precheck`] then refuses junk

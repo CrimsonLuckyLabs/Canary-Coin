@@ -10,7 +10,7 @@
 //! built: the solved dimension is public in the header immediately.
 
 use crate::error::Error;
-use canary_pow::find_vector;
+use canary_pow::find_vector_mine;
 use canary_primitives::{
     put_bytes, put_hash, put_i64, put_u16, put_u32, put_u64, put_u8, take_bytes, take_hash,
     take_i64, take_u16, take_u32, take_u64, take_u8, Hash, SchemeId,
@@ -197,7 +197,7 @@ impl Header {
             self.nonce = n;
             self.vector.clear();
             let seed = self.lattice_seed();
-            if let Some(v) = find_vector(&seed.0, self.dimension, self.f_millis) {
+            if let Some(v) = find_vector_mine(&seed.0, self.dimension, self.f_millis) {
                 self.vector = v;
                 if self.hash().below_target(&self.lottery_target) {
                     return true;
@@ -213,7 +213,7 @@ impl Header {
         self.nonce = nonce;
         self.vector.clear();
         let seed = self.lattice_seed();
-        match find_vector(&seed.0, self.dimension, self.f_millis) {
+        match find_vector_mine(&seed.0, self.dimension, self.f_millis) {
             Some(v) => {
                 self.vector = v;
                 if self.hash().below_target(&self.lottery_target) {

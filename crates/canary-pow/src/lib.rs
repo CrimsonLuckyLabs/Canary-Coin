@@ -15,14 +15,21 @@
 //! Ring lattices are not used. A block carries one vector, and verification
 //! re-runs [`find_vector`] and accepts that vector only. A second short
 //! vector of the same lattice is not a second ticket.
+//!
+//! Miners call [`find_vector_mine`], which returns the same vector with less
+//! work per nonce. Untrusted blocks still re-run [`find_vector`].
 
 use canary_primitives::Hash;
 use num_bigint::BigInt;
 use sha3::digest::{ExtendableOutput, Update, XofReader};
 use sha3::Shake256;
 
+mod fast;
+
+pub use fast::find_vector_mine;
+
 /// Fixed-point scale for Gram–Schmidt. Every division uses [`div_nearest`].
-const SCALE: i128 = 1 << 20;
+pub(crate) const SCALE: i128 = 1 << 20;
 
 /// Consensus modulus. A prime near 10^6, large enough that a trivial
 /// q-vector is far outside the Gaussian bound at the launch dimensions.

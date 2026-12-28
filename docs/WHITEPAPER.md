@@ -52,6 +52,8 @@ The launch lottery is `target_one_in(2_791)`, that is `floor(2^256 / 2_791)`. Th
 
 `find_vector` is the only accepted vector, so one lattice is one ticket. The search is integer fixed-point LLL with Gram–Schmidt scale `1 << 20` and Lovász parameter `δ = 99/100`, then integer BKZ-2. BKZ-2 here is a coefficient search over pairs of reduced vectors with coefficients in `-4..=4`. fplll is not used. The consensus and proof-of-work code does not use floating point. Fixed reference vectors are stored in the proof-of-work tests. `.github/workflows/ci.yml` defines a multi-OS job that re-runs those tests. That workflow runs only when started manually (`workflow_dispatch`).
 
+Miners call `find_vector_mine`, which returns that same vector. Untrusted blocks still re-run `find_vector`. The miner search is specified in [MINING.md](MINING.md). It does not change the proof.
+
 Ring and NTRU lattices are not used. A fixed lattice with a new CVP target per nonce is not used.
 
 The header field `aux` must be zero. It is reserved for a future STARK aggregate commitment. That aggregation is not implemented. Commit-reveal for record-breaking canary vectors is not implemented: the solved dimension is public in the header immediately.
