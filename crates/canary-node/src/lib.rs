@@ -2537,6 +2537,15 @@ mod tests {
         assert!(body.contains("Not enough blocks yet"), "{body}");
         assert!(!body.to_lowercase().contains("cookie"));
         assert!(!body.contains("wallet"));
+        let overview = http_json(&bound, "/api/explorer");
+        assert_eq!(overview["tokens_active"], false);
+        assert_eq!(overview["contracts_active"], false);
+        assert!(NetworkParams::mainnet_draft().tokens_activation_mtp_ms.is_none());
+        assert!(NetworkParams::mainnet_draft().contracts_activation_mtp_ms.is_none());
+        assert!(NetworkParams::testnet().tokens_activation_mtp_ms.is_none());
+        assert!(NetworkParams::testnet().contracts_activation_mtp_ms.is_none());
+        assert!(NetworkParams::devnet().tokens_activation_mtp_ms.is_none());
+        assert!(NetworkParams::devnet().contracts_activation_mtp_ms.is_none());
         let denied = http_get(&bound, "POST", "/api/explorer");
         assert!(denied.contains("read requests"), "{denied}");
         let pool = http_get(&bound, "GET", "/api/mempool");
@@ -2591,6 +2600,15 @@ mod tests {
         assert!(confirmed["size"].as_u64().unwrap() > 0);
         assert!(confirmed["outputs"].as_array().unwrap().len() >= 1);
         assert_eq!(confirmed["outputs"][0]["kind"], "null");
+        assert_eq!(confirmed["version"], 1);
+        assert_eq!(confirmed["token_op"]["kind"], "transfer");
+        assert!(confirmed["outputs"][0]["token"].is_null());
+        let tokens = http_json(&bound, "/api/tokens");
+        assert_eq!(tokens["tokens_active"], false);
+        assert_eq!(tokens["tokens"].as_array().unwrap().len(), 0);
+        let contracts = http_json(&bound, "/api/contracts");
+        assert_eq!(contracts["contracts_active"], false);
+        assert_eq!(contracts["contracts"].as_array().unwrap().len(), 0);
         let by_hash = http_json(
             &bound,
             "/api/block?q=2e3eda3849a528b9496cb3d9c258523dade38bbb1ee1a3e741e959c85d3bb1db",
@@ -2709,6 +2727,260 @@ mod tests {
             .unwrap()
             .iter()
             .any(|id| id == &txid));
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_http_shows_tokens_contracts_and_signed_payments() {
+        let dir = std::env::temp_dir().join(format!(
+            "canary-explorer-assets-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut params = NetworkParams::devnet();
+        params.tokens_activation_mtp_ms = Some(0);
+        params.contracts_activation_mtp_ms = Some(0);
+        let node = Node::start(NodeConfig {
+            datadir: dir.clone(),
+            rpc_port: 0,
+            params,
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        })
+        .expect("devnet starts");
+        let bound = node
+            .serve_explorer("127.0.0.1:0".parse().unwrap())
+            .expect("explorer");
+        node.create_wallet("pw").unwrap();
+        let receive = node
+            .rpc("getreceivingaddress", serde_json::json!([]))
+            .unwrap()["result"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let other = node.new_address().unwrap();
+        let arbiter = node.new_address().unwrap();
+        node.rpc("setminingpayout", serde_json::json!([receive.clone()]))
+            .unwrap();
+        node.set_mining(true).unwrap();
+        wait_until("mature coinbase", || node.height() >= 3).unwrap();
+        node.set_mining(false).unwrap();
+
+        let issue = node
+            .rpc(
+                "issuetoken",
+                serde_json::json!(["Canary Bird", "BIRD", 100]),
+            )
+            .unwrap()["result"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        node.set_mining(true).unwrap();
+        wait_until("issue confirms", || {
+            node.shared.mempool.lock().unwrap().is_empty()
+        })
+        .unwrap();
+        node.set_mining(false).unwrap();
+        let tokens = http_json(&bound, "/api/tokens");
+        assert_eq!(tokens["tokens_active"], true);
+        let token_id = tokens["tokens"][0]["id"].as_str().unwrap().to_string();
+        let token = http_json(&bound, &format!("/api/token?id={token_id}"));
+        assert_eq!(token["ticker"], "BIRD");
+        assert_eq!(token["supply"], 100);
+        assert_eq!(token["issue_txid"], issue);
+        assert_eq!(token["events"][0]["kind"], "issue");
+        let issued = http_json(&bound, &format!("/api/tx?q={issue}"));
+        assert_eq!(issued["token_op"]["kind"], "issue");
+        assert_eq!(issued["signed_with"][0], "falcon-512");
+        assert!(issued["signature_note"]
+            .as_str()
+            .unwrap()
+            .contains("does not record whether the signature was made"));
+        assert!(!issued.to_string().to_lowercase().contains("hardware"));
+
+        let transfer = node
+            .rpc(
+                "sendtoken",
+                serde_json::json!([token_id.clone(), other.clone(), 10]),
+            )
+            .unwrap()["result"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        node.set_mining(true).unwrap();
+        wait_until("token transfer confirms", || {
+            node.shared.mempool.lock().unwrap().is_empty()
+        })
+        .unwrap();
+        node.set_mining(false).unwrap();
+        let burn = node
+            .rpc("burntoken", serde_json::json!([token_id.clone(), 5]))
+            .unwrap_or_else(|err| panic!("burntoken: {err}"))["result"]
+            .as_str()
+            .unwrap_or_else(|| panic!("burntoken returned no txid"))
+            .to_string();
+        node.set_mining(true).unwrap();
+        wait_until("token burn confirms", || {
+            node.shared.mempool.lock().unwrap().is_empty()
+        })
+        .unwrap();
+        node.set_mining(false).unwrap();
+        let moved = http_json(&bound, &format!("/api/tx?q={transfer}"));
+        assert!(moved["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|output| output["token"] == token_id && output["token_amount"] == 10));
+        let burned = http_json(&bound, &format!("/api/tx?q={burn}"));
+        assert_eq!(burned["token_op"]["kind"], "burn");
+        assert_eq!(burned["token_op"]["amount"], 5);
+        let token = http_json(&bound, &format!("/api/token?id={token_id}"));
+        assert_eq!(token["burned"], 5);
+        assert_eq!(token["circulating"], 95);
+        let kinds: Vec<_> = token["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["kind"].as_str().unwrap().to_string())
+            .collect();
+        assert!(kinds.iter().any(|kind| kind == "issue"), "{kinds:?}");
+        assert!(kinds.iter().any(|kind| kind == "transfer"), "{kinds:?}");
+        assert!(kinds.iter().any(|kind| kind == "burn"), "{kinds:?}");
+        let holder = http_json(&bound, &format!("/api/address?q={other}"));
+        assert_eq!(holder["tokens"][0]["id"], token_id);
+        assert_eq!(holder["tokens"][0]["amount"], 10);
+
+        let escrow_reply = node
+            .rpc(
+                "createescrow",
+                serde_json::json!([receive.clone(), other.clone(), arbiter.clone(), 50_000, 4, 8]),
+            )
+            .unwrap_or_else(|err| panic!("createescrow: {err}"));
+        let escrow = escrow_reply["result"]
+            .as_str()
+            .unwrap_or_else(|| panic!("createescrow: {escrow_reply}"))
+            .to_string();
+        let multi_reply = node
+            .rpc(
+                "createmulti",
+                serde_json::json!([2, [receive.clone(), other.clone()], 40_000]),
+            )
+            .unwrap_or_else(|err| panic!("createmulti: {err}"));
+        let multi = multi_reply["result"]
+            .as_str()
+            .unwrap_or_else(|| panic!("createmulti: {multi_reply}"))
+            .to_string();
+        let swap_reply = node
+            .rpc(
+                "createswap",
+                serde_json::json!(["CANARY", 20_000, token_id.clone(), 1, 12]),
+            )
+            .unwrap_or_else(|err| panic!("createswap: {err}"));
+        let swap = swap_reply["result"]
+            .as_str()
+            .unwrap_or_else(|| panic!("createswap: {swap_reply}"))
+            .to_string();
+        node.set_mining(true).unwrap();
+        wait_until("contracts confirm", || {
+            node.shared.mempool.lock().unwrap().is_empty()
+        })
+        .unwrap();
+        node.set_mining(false).unwrap();
+
+        let open = http_json(&bound, "/api/contracts");
+        assert_eq!(open["contracts_active"], true);
+        let kinds: Vec<_> = open["contracts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["kind"].as_str().unwrap().to_string())
+            .collect();
+        assert!(kinds.iter().any(|kind| kind == "escrow"), "{kinds:?}");
+        assert!(kinds.iter().any(|kind| kind == "multisig"), "{kinds:?}");
+        assert!(kinds.iter().any(|kind| kind == "swap"), "{kinds:?}");
+
+        let escrow_tx = http_json(&bound, &format!("/api/tx?q={escrow}"));
+        let escrow_out = escrow_tx["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|output| output["kind"] == "escrow")
+            .expect("escrow output");
+        let escrow_vout = escrow_out["vout"].as_u64().unwrap();
+        assert_eq!(escrow_out["buyer"], receive);
+        let open_escrow = http_json(
+            &bound,
+            &format!("/api/contract?txid={escrow}&vout={escrow_vout}"),
+        );
+        assert_eq!(open_escrow["status"], "open");
+        assert_eq!(open_escrow["seller"], other);
+        let party = http_json(&bound, &format!("/api/address?q={other}"));
+        assert!(party["contracts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["txid"] == escrow));
+
+        let multi_tx = http_json(&bound, &format!("/api/tx?q={multi}"));
+        assert!(multi_tx["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|output| output["kind"] == "multisig" && output["threshold"] == 2));
+        let swap_tx = http_json(&bound, &format!("/api/tx?q={swap}"));
+        assert!(swap_tx["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|output| output["kind"] == "swap" && output["want_id"] == token_id));
+
+        let settled_reply = node
+            .rpc(
+                "spendescrow",
+                serde_json::json!([escrow.clone(), escrow_vout, "release"]),
+            )
+            .unwrap_or_else(|err| panic!("spendescrow: {err}"));
+        let settled = settled_reply["result"]
+            .as_str()
+            .unwrap_or_else(|| panic!("spendescrow: {settled_reply}"))
+            .to_string();
+        node.set_mining(true).unwrap();
+        wait_until("escrow settles", || {
+            node.shared.mempool.lock().unwrap().is_empty()
+        })
+        .unwrap();
+        node.set_mining(false).unwrap();
+        let closed = http_json(
+            &bound,
+            &format!("/api/contract?txid={escrow}&vout={escrow_vout}"),
+        );
+        assert_eq!(closed["status"], "settled");
+        assert_eq!(closed["settlement"]["txid"], settled);
+        assert_eq!(closed["settlement"]["witness"]["action"], "release");
+        let spend = http_json(&bound, &format!("/api/tx?q={settled}"));
+        assert_eq!(spend["inputs"][0]["kind"], "escrow");
+        assert_eq!(spend["inputs"][0]["action"], "release");
+        let recent = http_json(&bound, "/api/contracts");
+        assert!(recent["settled"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["txid"] == escrow && row["status"] == "settled"));
+
+        let denied = http_get(&bound, "POST", "/api/contract?txid=00&vout=0");
+        assert!(denied.contains("read requests"), "{denied}");
         drop(node);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -543,6 +543,7 @@ function show(data) {
     });
   }
   applyHashrate(data);
+  if (sectionHash()) scrollToSection();
 }
 
 // Two-minute blocks. Ten seconds shows a new one soon after it lands.
@@ -553,6 +554,8 @@ let activeKind = "";
 let lookupSerial = 0;
 let txState = null;
 let blockState = null;
+let tokenState = null;
+let contractState = null;
 let timer = 0;
 let loading = false;
 let routeReady = false;
@@ -611,8 +614,17 @@ function moveClass(row) {
 function routeHash(kind, q) {
   if (kind === "tx") return "#tx/" + encodeURIComponent(q);
   if (kind === "token") return "#token/" + encodeURIComponent(q);
+  if (kind === "contract") return "#contract/" + encodeURIComponent(q);
   if (kind === "block") return "#block/" + encodeURIComponent(q);
   return "#" + encodeURIComponent(q);
+}
+
+function looksLikeContract(value) {
+  return /^[0-9a-fA-F]{64}\/[0-9]+$/.test(value || "");
+}
+
+function contractKey(txid, vout) {
+  return String(txid).toLowerCase() + "/" + String(vout);
 }
 
 function hashLink(kind, value, label) {
@@ -668,6 +680,10 @@ function paintMove(row) {
   if (row.fee) {
     addSep();
     meta.append(document.createTextNode("fee " + amountLabel(row.fee_feathers, row.fee, true)));
+  }
+  if (row.detail) {
+    addSep();
+    meta.append(document.createTextNode(row.detail));
   }
   if (row.txid) {
     addSep();
@@ -746,7 +762,7 @@ function paintAddress(fromNav) {
   }
   const data = addrState.hero;
   const rows = addressRows();
-  const signature = [data.amount, data.spendable, data.outputs, addrState.hasMore, rows.map(moveKey).join(";")].join("\n");
+  const signature = [data.amount, data.spendable, data.outputs, addrState.hasMore, rows.map(moveKey).join(";"), JSON.stringify(data.tokens || []), JSON.stringify(data.contracts || [])].join("\n");
   if (signature === addrState.sig && out.querySelector(".hero")) return;
   addrState.sig = signature;
   const draw = () => {
@@ -811,6 +827,17 @@ function paintAddress(fromNav) {
       });
     }
 
+    const heldContracts = Array.isArray(data.contracts) ? data.contracts : [];
+    if (heldContracts.length) {
+      const contractHead = document.createElement("div");
+      contractHead.className = "section-head";
+      const contractTitle = document.createElement("h2");
+      contractTitle.textContent = "Open contracts";
+      contractHead.append(contractTitle);
+      out.append(contractHead);
+      heldContracts.forEach((row) => out.append(contractCard(row)));
+    }
+
     const activityHead = document.createElement("div");
     activityHead.className = "section-head";
     const activityTitle = document.createElement("h2");
@@ -873,11 +900,17 @@ function paintTx(tx) {
   const outs = tx.outputs || [];
   const size = tx.size ? tx.size + " B · " : "";
   meta.textContent = size + tx.inputs + (tx.inputs === 1 ? " input" : " inputs") + " · " + outs.length + (outs.length === 1 ? " output" : " outputs");
+  if (tx.token_op && tx.token_op.kind && tx.token_op.kind !== "transfer") {
+    meta.append(document.createTextNode(" · " + tokenOpLabel(tx.token_op)));
+  }
   outs.forEach((output) => {
     meta.append(document.createTextNode(" · "));
     if (output.address) meta.append(partyButton(output.address, ""));
     else meta.append(document.createTextNode(output.kind || "output"));
     meta.append(document.createTextNode(" " + amountLabel(output.feathers, output.amount, true)));
+    if (output.token_amount != null) {
+      meta.append(document.createTextNode(" · " + output.token_amount + " " + (output.token_ticker || "tokens")));
+    }
   });
   card.append(id, fee, meta);
   return card;
@@ -1028,6 +1061,10 @@ function hashRoute() {
       const id = q.slice(6).trim();
       return looksLikeTxid(id) ? { kind: "token", q: id.toLowerCase() } : null;
     }
+    if (q.startsWith("contract/")) {
+      const id = q.slice(9).trim();
+      return looksLikeContract(id) ? { kind: "contract", q: id.toLowerCase() } : null;
+    }
     if (q.startsWith("tx/")) {
       const id = q.slice(3).trim();
       return looksLikeTxid(id) ? { kind: "tx", q: id.toLowerCase() } : null;
@@ -1045,7 +1082,7 @@ function hashRoute() {
   }
 }
 
-const SECTION_IDS = ["explorer", "ladder", "blocks", "mempool", "pool", "about", "specs", "start"];
+const SECTION_IDS = ["explorer", "ladder", "blocks", "mempool", "tokens", "contracts", "pool", "about", "specs", "start"];
 
 function sectionHash() {
   const raw = location.hash.startsWith("#") ? location.hash.slice(1) : "";
@@ -1088,6 +1125,8 @@ function syncFromHash() {
   addrState = null;
   txState = null;
   blockState = null;
+  tokenState = null;
+  contractState = null;
   const input = document.querySelector("#ex-q");
   if (input) input.value = q;
   markNav();
@@ -1103,6 +1142,8 @@ function selectLookup(kind, q, fromNav) {
   addrState = null;
   txState = null;
   blockState = null;
+  tokenState = null;
+  contractState = null;
   const input = document.querySelector("#ex-q");
   if (input) input.value = q;
   showDetail();
@@ -1130,7 +1171,7 @@ function applyRoute(fromNav) {
     return Promise.resolve();
   }
   showDetail();
-  if (!changed && ((route.kind === "address" && addrState) || (route.kind === "tx" && txState) || (route.kind === "block" && blockState))) {
+  if (!changed && ((route.kind === "address" && addrState) || (route.kind === "tx" && txState) || (route.kind === "block" && blockState) || (route.kind === "token" && tokenState) || (route.kind === "contract" && contractState))) {
     return Promise.resolve();
   }
   return loadLookup(route.kind, route.q, lookupSerial, fromNav !== false);
@@ -1159,6 +1200,7 @@ document.addEventListener("click", (event) => {
     try { q = decodeURIComponent(raw); } catch { /* keep raw */ }
     if (q.startsWith("tx/")) selectLookup("tx", q.slice(3), true);
     else if (q.startsWith("token/")) selectLookup("token", q.slice(6), true);
+    else if (q.startsWith("contract/")) selectLookup("contract", q.slice(9), true);
     else if (q.startsWith("block/")) selectLookup("block", q.slice(6), true);
     else if (looksLikeAddress(q)) selectLookup("address", q, true);
     return;
@@ -1216,7 +1258,7 @@ async function submitQuery(q, fromNav) {
     return selectLookup("tx", guess.q, fromNav);
   }
   showDetail();
-  detailMessage("Enter a canary address, a 64-character transaction ID, or a block height or hash.", true);
+    detailMessage("Enter a canary address, a 64-character transaction or token ID, or a block height or hash.", true);
 }
 
 async function probeTx(q) {
@@ -1250,49 +1292,292 @@ async function probeToken(q) {
 
 async function loadLookup(kind, q, serial, fromNav) {
   if (kind === "tx") return loadTx(q, serial, fromNav);
-  if (kind === "token") return loadToken(q, serial);
+  if (kind === "token") return loadToken(q, serial, fromNav);
+  if (kind === "contract") return loadContract(q, serial, fromNav);
   if (kind === "block") return loadBlock(q, serial, fromNav);
   return loadAddress(q, serial, fromNav);
 }
 
-async function loadToken(q, serial) {
-  detailMessage("Looking up token…", false);
+function tokenOpLabel(op) {
+  if (!op || !op.kind) return "Token transfer";
+  if (op.kind === "issue") return "Issued " + (op.ticker || "") + " · " + (op.name || "") + " · supply " + String(op.supply);
+  if (op.kind === "burn") return "Burned " + String(op.amount) + " " + (op.ticker || "tokens");
+  return "Token transfer";
+}
+
+function contractTitle(row) {
+  if (row.kind === "escrow") return "Escrow";
+  if (row.kind === "multisig") return (row.threshold || "?") + " of " + (row.signers || "?") + " multi-approval";
+  if (row.kind === "swap") return "Atomic swap";
+  return row.kind || "Contract";
+}
+
+function assetLabel(id, amount) {
+  if (!id || id === "CANARY") return amountLabel(amount, null, false);
+  return String(amount) + " tokens · " + shortHash(id);
+}
+
+function assetNode(id, amount) {
+  if (!id || id === "CANARY") return amountNode(amount, null);
+  const wrap = document.createElement("span");
+  wrap.append(document.createTextNode(String(amount) + " "));
+  wrap.append(hashLink("token", id, shortHash(id)));
+  return wrap;
+}
+
+function settlementAction(settlement) {
+  if (!settlement) return "";
+  if (settlement.action) return settlement.action;
+  if (settlement.witness && settlement.witness.action) return settlement.witness.action;
+  return "";
+}
+
+function contractTermsLine(row) {
+  if (row.kind === "escrow") {
+    return "buyer " + shortHash(row.buyer) + " · seller " + shortHash(row.seller) + " · arbiter " + shortHash(row.arbiter) + " · timeout " + row.timeout_height + " · claim " + row.claim_height;
+  }
+  if (row.kind === "multisig") {
+    return (row.threshold || "?") + " of " + (row.signers || "?") + " signatures required";
+  }
+  if (row.kind === "swap") {
+    return "maker " + shortHash(row.maker) + " · offer " + assetLabel(row.offer_id, row.offer_amount) + " · want " + assetLabel(row.want_id, row.want_amount) + " · expiry " + row.expiry_height;
+  }
+  return "";
+}
+
+function contractCard(row) {
+  const card = document.createElement("article");
+  card.className = "move";
+  const kind = document.createElement("b");
+  kind.className = "kind";
+  kind.textContent = contractTitle(row);
+  const status = document.createElement("strong");
+  status.textContent = row.status === "settled" ? "Settled" : "Open";
+  const meta = document.createElement("em");
+  const link = hashLink("contract", contractKey(row.txid, row.vout), shortHash(row.txid) + " · vout " + row.vout);
+  meta.append(link);
+  if (row.height != null) meta.append(document.createTextNode(" · height " + row.height));
+  if (row.token_amount != null) meta.append(document.createTextNode(" · " + row.token_amount + " " + (row.token_ticker || "tokens")));
+  if (settlementAction(row.settlement)) meta.append(document.createTextNode(" · " + settlementAction(row.settlement)));
+  card.append(kind, status, meta);
+  return card;
+}
+
+function paintToken(fromNav) {
+  const out = detailRoot();
+  if (!tokenState) {
+    out.replaceChildren();
+    return;
+  }
+  const data = tokenState;
+  const signature = viewSignature(data);
+  if (signature === tokenState.sig && out.querySelector(".token-hero")) return;
+  tokenState.sig = signature;
+  const draw = () => {
+    out.replaceChildren();
+    out.append(backLink());
+    const head = document.createElement("div");
+    head.className = "detail-head";
+    const titles = document.createElement("div");
+    const kicker = document.createElement("p");
+    kicker.className = "detail-kicker";
+    kicker.textContent = "Token";
+    const title = document.createElement("h1");
+    title.textContent = (data.ticker || "") + " · " + (data.name || "");
+    titles.append(kicker, title);
+    head.append(titles);
+    out.append(head);
+    const card = document.createElement("section");
+    card.className = "hero token-hero";
+    card.append(hashLine(data.id || "", "Copy token ID"));
+    const fields = document.createElement("div");
+    fields.className = "tx-fields";
+    fields.append(fieldRow("Supply", String(data.supply)));
+    fields.append(fieldRow("Circulating", String(data.circulating)));
+    fields.append(fieldRow("Burned", String(data.burned)));
+    fields.append(fieldRow("Creator holds", String(data.creator_holds)));
+    if (data.creator) {
+      const wrap = document.createElement("div");
+      wrap.className = "addr-row";
+      wrap.append(hashLink("address", data.creator, data.creator), copyButton(data.creator, "Copy creator address"));
+      fields.append(fieldRow("Creator", wrap));
+    }
+    if (data.issue_height != null) {
+      fields.append(fieldRow("Issued", hashLink("block", String(data.issue_height), "Block #" + data.issue_height)));
+    }
+    if (data.issue_txid) {
+      const wrap = document.createElement("div");
+      wrap.className = "addr-row";
+      wrap.append(hashLink("tx", data.issue_txid, data.issue_txid), copyButton(data.issue_txid, "Copy issue transaction"));
+      fields.append(fieldRow("Issue tx", wrap));
+    }
+    card.append(fields);
+    out.append(card);
+    const eventHead = document.createElement("div");
+    eventHead.className = "section-head";
+    const eventTitle = document.createElement("h2");
+    eventTitle.textContent = "Creation, transfers, and burns";
+    eventHead.append(eventTitle);
+    out.append(eventHead);
+    const events = Array.isArray(data.events) ? data.events : [];
+    if (!events.length) {
+      const empty = document.createElement("p");
+      empty.className = "moves-note";
+      empty.textContent = "No token events on this chain.";
+      out.append(empty);
+    } else {
+      const list = document.createElement("div");
+      list.className = "moves";
+      events.forEach((event) => {
+        const row = document.createElement("article");
+        row.className = "move move-tx";
+        row.dataset.txid = event.txid;
+        const kind = document.createElement("b");
+        kind.className = "kind";
+        kind.textContent = event.kind === "issue" ? "Created" : event.kind === "burn" ? "Burned" : "Transferred";
+        const hash = document.createElement("div");
+        hash.className = "block-tx-id";
+        hash.append(hashLink("tx", event.txid, event.txid));
+        const meta = document.createElement("em");
+        meta.textContent = event.height != null ? "height " + event.height : "";
+        row.append(kind, hash, meta);
+        list.append(row);
+      });
+      out.append(list);
+      if (data.events_truncated) {
+        const noteLine = document.createElement("p");
+        noteLine.className = "moves-note";
+        noteLine.textContent = "Latest " + events.length + " events.";
+        out.append(noteLine);
+      }
+    }
+    document.title = (data.ticker || "Token") + " · Canary explorer";
+  };
+  if (fromNav) {
+    draw();
+    window.scrollTo(0, 0);
+  } else {
+    keepPlace(draw);
+  }
+}
+
+function paintContract(fromNav) {
+  const out = detailRoot();
+  if (!contractState) {
+    out.replaceChildren();
+    return;
+  }
+  const data = contractState;
+  const signature = viewSignature(data);
+  if (signature === contractState.sig && out.querySelector(".contract-hero")) return;
+  contractState.sig = signature;
+  const draw = () => {
+    out.replaceChildren();
+    out.append(backLink());
+    const head = document.createElement("div");
+    head.className = "detail-head";
+    const titles = document.createElement("div");
+    const kicker = document.createElement("p");
+    kicker.className = "detail-kicker";
+    kicker.textContent = "Contract";
+    const title = document.createElement("h1");
+    title.textContent = contractTitle(data);
+    titles.append(kicker, title);
+    head.append(titles, statusBadge(data.status !== "settled" && data.status !== "open" ? true : false));
+    const badge = head.querySelector(".status-badge");
+    if (badge) {
+      badge.className = data.status === "settled" ? "status-badge is-confirmed" : "status-badge is-pending";
+      badge.textContent = data.status === "settled" ? "Settled" : "Open";
+    }
+    out.append(head);
+    const card = document.createElement("section");
+    card.className = "hero contract-hero";
+    const fields = document.createElement("div");
+    fields.className = "tx-fields";
+    fields.append(fieldRow("Status", data.status === "settled" ? "Settled" : "Open"));
+    if (data.amount) fields.append(fieldRow("Locked", amountNode(data.feathers, data.amount)));
+    if (data.token_amount != null) fields.append(fieldRow("Tokens", String(data.token_amount) + " " + (data.token_ticker || "")));
+    if (data.height != null) fields.append(fieldRow("Created", hashLink("block", String(data.height), "Block #" + data.height)));
+    if (data.txid) {
+      const wrap = document.createElement("div");
+      wrap.className = "addr-row";
+      wrap.append(hashLink("tx", data.txid, data.txid), copyButton(data.txid, "Copy creating transaction"));
+      fields.append(fieldRow("Creating tx", wrap));
+    }
+    if (data.vout != null) fields.append(fieldRow("Output", String(data.vout)));
+    appendContractTerms(fields, data);
+    if (data.settlement) {
+      if (settlementAction(data.settlement)) fields.append(fieldRow("Settlement", settlementAction(data.settlement)));
+      if (data.settlement.height != null) fields.append(fieldRow("Settled at", hashLink("block", String(data.settlement.height), "Block #" + data.settlement.height)));
+      if (data.settlement.txid) {
+        const wrap = document.createElement("div");
+        wrap.className = "addr-row";
+        wrap.append(hashLink("tx", data.settlement.txid, data.settlement.txid), copyButton(data.settlement.txid, "Copy settlement transaction"));
+        fields.append(fieldRow("Settlement tx", wrap));
+      }
+    }
+    card.append(fields);
+    out.append(card);
+    document.title = contractTitle(data) + " · Canary explorer";
+  };
+  if (fromNav) {
+    draw();
+    window.scrollTo(0, 0);
+  } else {
+    keepPlace(draw);
+  }
+}
+
+function appendContractTerms(fields, data) {
+  function partyField(label, address) {
+    if (!address) return;
+    const wrap = document.createElement("div");
+    wrap.className = "addr-row";
+    wrap.append(hashLink("address", address, address), copyButton(address, "Copy " + label.toLowerCase()));
+    fields.append(fieldRow(label, wrap));
+  }
+  partyField("Buyer", data.buyer);
+  partyField("Seller", data.seller);
+  partyField("Arbiter", data.arbiter);
+  partyField("Maker", data.maker);
+  if (Array.isArray(data.signer_addresses)) {
+    data.signer_addresses.forEach((address, index) => partyField("Signer " + (index + 1), address));
+  }
+  if (data.timeout_height != null) fields.append(fieldRow("Timeout", "Block " + data.timeout_height));
+  if (data.claim_height != null) fields.append(fieldRow("Claim", "Block " + data.claim_height));
+  if (data.threshold != null) fields.append(fieldRow("Threshold", data.threshold + " of " + data.signers));
+  if (data.offer_amount != null) fields.append(fieldRow("Offer", assetNode(data.offer_id, data.offer_amount)));
+  if (data.want_amount != null) fields.append(fieldRow("Want", assetNode(data.want_id, data.want_amount)));
+  if (data.expiry_height != null) fields.append(fieldRow("Expiry", "Block " + data.expiry_height));
+}
+
+async function loadToken(q, serial, fromNav) {
+  const out = detailRoot();
+  if (!out.querySelector(".token-hero")) detailMessage("Looking up token…", false);
   try {
     const response = await fetch("/api/token?id=" + encodeURIComponent(q), { cache: "no-store" });
     const data = await response.json();
     if (serial !== lookupSerial) return;
     if (!response.ok) throw new Error(data.error || "Lookup failed.");
-    const out = detailRoot();
-    out.replaceChildren();
-    out.append(backLink());
-    const title = document.createElement("h1");
-    title.textContent = (data.ticker || "") + " · " + (data.name || "");
-    out.append(title);
-    const id = document.createElement("p");
-    id.className = "mono hash-full";
-    id.textContent = data.id || q;
-    out.append(id);
-    const rows = [
-      ["Supply", String(data.supply)],
-      ["Circulating", String(data.circulating)],
-      ["Burned", String(data.burned)],
-      ["Creator", data.creator || ""],
-      ["Creator still holds", String(data.creator_holds)],
-      ["Issued at height", String(data.issue_height)],
-    ];
-    rows.forEach((pair) => {
-      const line = document.createElement("p");
-      line.className = "moves-note";
-      line.textContent = pair[0] + ": " + pair[1];
-      out.append(line);
-    });
-    if (data.creator) {
-      const link = document.createElement("a");
-      link.href = "#" + encodeURIComponent(data.creator);
-      link.textContent = "Open creator address";
-      out.append(link);
-    }
-    document.title = (data.ticker || "Token") + " · Canary";
+    tokenState = data;
+    paintToken(fromNav);
+  } catch (err) {
+    if (serial !== lookupSerial) return;
+    detailMessage(err instanceof Error ? err.message : "Lookup failed.", true);
+  }
+}
+
+async function loadContract(q, serial, fromNav) {
+  const out = detailRoot();
+  if (!out.querySelector(".contract-hero")) detailMessage("Looking up contract…", false);
+  const parts = String(q).split("/");
+  try {
+    const response = await fetch("/api/contract?txid=" + encodeURIComponent(parts[0]) + "&vout=" + encodeURIComponent(parts[1] || "0"), { cache: "no-store" });
+    const data = await response.json();
+    if (serial !== lookupSerial) return;
+    if (!response.ok) throw new Error(data.error || "Lookup failed.");
+    contractState = data;
+    paintContract(fromNav);
   } catch (err) {
     if (serial !== lookupSerial) return;
     detailMessage(err instanceof Error ? err.message : "Lookup failed.", true);
@@ -1405,6 +1690,41 @@ async function refreshLookup() {
     } catch {
       return;
     }
+    return;
+  }
+  if (kind === "token") {
+    const serial = lookupSerial;
+    try {
+      const response = await fetch("/api/token?id=" + encodeURIComponent(q), { cache: "no-store" });
+      const data = await response.json();
+      if (serial !== lookupSerial) return;
+      if (!response.ok) {
+        detailMessage(data.error || "This token is not on the current chain.", true);
+        return;
+      }
+      tokenState = data;
+      paintToken(false);
+    } catch {
+      return;
+    }
+    return;
+  }
+  if (kind === "contract") {
+    const serial = lookupSerial;
+    const parts = String(q).split("/");
+    try {
+      const response = await fetch("/api/contract?txid=" + encodeURIComponent(parts[0]) + "&vout=" + encodeURIComponent(parts[1] || "0"), { cache: "no-store" });
+      const data = await response.json();
+      if (serial !== lookupSerial) return;
+      if (!response.ok) {
+        detailMessage(data.error || "This contract is not on the current chain.", true);
+        return;
+      }
+      contractState = data;
+      paintContract(false);
+    } catch {
+      return;
+    }
   }
 }
 
@@ -1458,19 +1778,22 @@ function ioParty(row, full) {
     return wrap;
   }
   const label = document.createElement("span");
+  label.className = "io-party";
   if (row.kind === "note" && row.note) label.textContent = row.note;
   else if (row.kind === "note" && row.note_hex) label.textContent = "note · " + shortHash(row.note_hex);
   else if (row.kind === "honeypot") label.textContent = row.scheme ? "honeypot · " + row.scheme : "honeypot";
   else if (row.kind === "treasury") label.textContent = row.treasury ? "treasury · " + row.treasury : "treasury";
   else if (row.kind === "null") label.textContent = "null output";
-  else if (row.kind === "escrow") label.textContent = row.timeout_height ? "escrow · timeout " + row.timeout_height : "escrow";
-  else if (row.kind === "multisig") label.textContent = row.threshold ? row.threshold + " of " + row.signers + " multisig" : "multisig";
-  else if (row.kind === "swap") label.textContent = row.expiry_height ? "swap · expiry " + row.expiry_height : "swap";
-  else label.textContent = row.kind || "output";
+  else if (row.kind === "escrow" || row.kind === "multisig" || row.kind === "swap") {
+    const txid = row.txid;
+    const vout = row.vout;
+    if (txid && vout != null) label.append(hashLink("contract", contractKey(txid, vout), contractTitle(row)));
+    else label.textContent = contractTitle(row);
+  } else label.textContent = row.kind || "output";
   return label;
 }
 
-function paintIo(title, rows, input) {
+function paintIo(title, rows, input, txid) {
   const section = document.createElement("section");
   section.className = "tx-io";
   const head = document.createElement("div");
@@ -1508,7 +1831,29 @@ function paintIo(title, rows, input) {
       prev.append(vout, copyButton(row.txid, "Copy previous txid"));
       card.append(prev);
     }
-    if (!row.coinbase) card.append(ioParty(row, true));
+    const partyRow = input || !txid ? row : Object.assign({}, row, { txid: txid });
+    if (!row.coinbase) card.append(ioParty(partyRow, true));
+    if (row.token_amount != null) {
+      const token = document.createElement("p");
+      token.className = "io-extra";
+      const label = (row.token_ticker || "tokens") + " · " + String(row.token_amount);
+      if (row.token) token.append(hashLink("token", row.token, label));
+      else token.textContent = label;
+      card.append(token);
+    }
+    if (row.kind === "escrow" || row.kind === "multisig" || row.kind === "swap") {
+      const terms = document.createElement("p");
+      terms.className = "io-extra";
+      terms.textContent = contractTermsLine(row);
+      card.append(terms);
+    }
+    if (input && row.signed_with) {
+      const signed = document.createElement("p");
+      signed.className = "io-extra";
+      const schemes = Array.isArray(row.signed_with) ? row.signed_with.join(", ") : row.signed_with;
+      signed.textContent = row.action ? "Signed with " + schemes + " · " + row.action : "Signed with " + schemes;
+      card.append(signed);
+    }
     section.append(card);
   });
   return section;
@@ -1578,11 +1923,18 @@ function paintTxDetail(fromNav) {
     if (data.version != null) fields.append(fieldRow("Version", String(data.version)));
     if (data.lock_time != null) fields.append(fieldRow("Lock time", String(data.lock_time)));
     if (data.extra) fields.append(fieldRow("Extra", String(data.extra)));
+    const tokenMoved = data.token_op && data.token_op.kind && data.token_op.kind !== "transfer";
+    const tokenOutputs = (data.outputs || []).some((row) => row.token_amount != null) || (data.inputs || []).some((row) => row.token_amount != null);
+    if (tokenMoved || tokenOutputs) fields.append(fieldRow("Token", tokenOpLabel(data.token_op)));
+    if (Array.isArray(data.signed_with) && data.signed_with.length) {
+      fields.append(fieldRow("Signed with", data.signed_with.join(", ")));
+      if (data.signature_note) fields.append(fieldRow("Signature", data.signature_note));
+    }
     if (data.witness_pruned) fields.append(fieldRow("Witness", "pruned"));
     card.append(fields);
     out.append(card);
     out.append(paintIo("Inputs", data.inputs || [], true));
-    out.append(paintIo("Outputs", data.outputs || [], false));
+    out.append(paintIo("Outputs", data.outputs || [], false, data.txid));
     document.title = "Transaction · Canary explorer";
   };
   if (fromNav) {
@@ -1675,6 +2027,7 @@ function paintBlock(fromNav) {
     const list = document.createElement("div");
     list.className = "moves";
     (data.txs || []).forEach((txid, index) => {
+      const summary = (data.tx_summaries || [])[index] || {};
       const row = document.createElement("article");
       row.className = "move move-tx";
       row.dataset.txid = txid;
@@ -1683,7 +2036,7 @@ function paintBlock(fromNav) {
       row.setAttribute("aria-label", "Transaction " + shortHash(txid));
       const id = document.createElement("b");
       id.className = "kind";
-      id.textContent = index === 0 ? "coinbase" : "tx " + index;
+      id.textContent = summary.kind || (index === 0 ? "coinbase" : "tx " + index);
       const hash = document.createElement("div");
       hash.className = "block-tx-id";
       const link = hashLink("tx", txid, txid);
@@ -1810,6 +2163,100 @@ function showExplorerOffline(err) {
   }
 }
 
+async function refreshAssets(overview) {
+  const tokenNote = document.querySelector("#ex-tokens-note");
+  const contractNote = document.querySelector("#ex-contracts-note");
+  if (tokenNote) {
+    tokenNote.textContent = overview && overview.tokens_active
+      ? "Newest issued tokens. Tap a ticker to open it."
+      : "Native tokens stay off until an activation time is chosen.";
+  }
+  if (contractNote) {
+    contractNote.textContent = overview && overview.contracts_active
+      ? "Open escrow, multi-approval, and swap outputs, then recent settlements."
+      : "Escrow, multi-approval payments, and atomic swaps stay off until an activation time is chosen.";
+  }
+  try {
+    const tokenResponse = await fetch("/api/tokens", { cache: "no-store" });
+    const tokenData = await tokenResponse.json();
+    paintTokenList(tokenResponse.ok ? tokenData : null, tokenResponse.ok ? "" : (tokenData.error || "Tokens are not available from this node."));
+  } catch {
+    paintTokenList(null, "Tokens are not available from this node.");
+  }
+  try {
+    const contractResponse = await fetch("/api/contracts", { cache: "no-store" });
+    const contractData = await contractResponse.json();
+    paintContractList(contractResponse.ok ? contractData : null, contractResponse.ok ? "" : (contractData.error || "Contracts are not available from this node."));
+  } catch {
+    paintContractList(null, "Contracts are not available from this node.");
+  }
+}
+
+function paintTokenList(data, error) {
+  const root = document.querySelector("#ex-tokens");
+  if (!root) return;
+  root.replaceChildren();
+  if (error) {
+    const line = document.createElement("p");
+    line.className = "pool-note";
+    line.textContent = error;
+    root.append(line);
+    return;
+  }
+  const rows = data && Array.isArray(data.tokens) ? data.tokens : [];
+  if (!rows.length) {
+    const line = document.createElement("p");
+    line.className = "pool-note";
+    line.textContent = data && data.tokens_active ? "No tokens issued yet." : "No tokens on this chain.";
+    root.append(line);
+    return;
+  }
+  const list = document.createElement("div");
+  list.className = "moves";
+  rows.forEach((token) => {
+    const card = document.createElement("article");
+    card.className = "move";
+    const kind = document.createElement("b");
+    kind.className = "kind";
+    kind.textContent = token.ticker || "token";
+    const name = document.createElement("strong");
+    name.textContent = token.name || "";
+    const meta = document.createElement("em");
+    meta.append(hashLink("token", token.id, shortHash(token.id)));
+    meta.append(document.createTextNode(" · circulating " + String(token.circulating)));
+    card.append(kind, name, meta);
+    list.append(card);
+  });
+  root.append(list);
+}
+
+function paintContractList(data, error) {
+  const root = document.querySelector("#ex-contracts");
+  if (!root) return;
+  root.replaceChildren();
+  if (error) {
+    const line = document.createElement("p");
+    line.className = "pool-note";
+    line.textContent = error;
+    root.append(line);
+    return;
+  }
+  const open = data && Array.isArray(data.contracts) ? data.contracts : [];
+  const settled = data && Array.isArray(data.settled) ? data.settled : [];
+  if (!open.length && !settled.length) {
+    const line = document.createElement("p");
+    line.className = "pool-note";
+    line.textContent = data && data.contracts_active ? "No open or recently settled contracts." : "No contracts on this chain.";
+    root.append(line);
+    return;
+  }
+  const list = document.createElement("div");
+  list.className = "moves";
+  open.forEach((row) => list.append(contractCard(row)));
+  settled.forEach((row) => list.append(contractCard(row)));
+  root.append(list);
+}
+
 async function load() {
   if (loading) return;
   loading = true;
@@ -1825,8 +2272,10 @@ async function load() {
     } else {
       applyHashrate(data);
     }
-    if (!document.body.classList.contains("detail-view")) await refreshMempool();
-    else await refreshLookup();
+    if (!document.body.classList.contains("detail-view")) {
+      await refreshMempool();
+      await refreshAssets(data);
+    } else await refreshLookup();
   } catch (err) {
     showExplorerOffline(err);
     if (!document.body.classList.contains("detail-view")) await refreshMempool();
