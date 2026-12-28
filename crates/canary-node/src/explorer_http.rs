@@ -58,6 +58,8 @@ fn handle(shared: Arc<Shared>, mut stream: TcpStream) -> Result<(), String> {
         "GET" if path == "/api/mempool" => (200, mempool_json(&shared, query)),
         "GET" if path == "/api/tx" => tx_json(&shared, query),
         "GET" if path == "/api/block" => block_json(&shared, query),
+        "GET" if path == "/api/tokens" => (200, tokens_json(&shared)),
+        "GET" if path == "/api/token" => token_json(&shared, query),
         "GET" => (404, json!({"error": "Not found."}).to_string()),
         _ => (
             405,
@@ -96,7 +98,7 @@ fn address_json(shared: &Shared, query: &str) -> (u16, String) {
             Ok(balance) => balance,
             Err(err) => return (400, json!({"error": err}).to_string()),
         };
-        return (200, address_page_body(&balance, &[], offset, false));
+        return (200, address_page_body(&balance, &[], offset, false, &[]));
     }
     let scan = match chain.open_activity(&raw) {
         Ok(scan) => scan,
@@ -111,7 +113,7 @@ fn address_json(shared: &Shared, query: &str) -> (u16, String) {
     let mut pending_rows = Vec::new();
     {
         let pool = shared.mempool.lock().unwrap();
-        let mut pending = PendingActivity::new(&chain, &pool, script, hrp);
+        let mut pending = PendingActivity::new(&chain, &pool, script.clone(), hrp);
         while pending_rows.len() < need {
             match pending.next() {
                 Some(row) => pending_rows.push(row),
@@ -121,7 +123,63 @@ fn address_json(shared: &Shared, query: &str) -> (u16, String) {
     }
     let (moves, has_more) = take_page(pending_rows.into_iter().chain(scan), offset, ACTIVITY_PAGE);
     let has_more = has_more && offset < ACTIVITY_PAGE_MAX_OFFSET;
-    (200, address_page_body(&balance, &moves, offset, has_more))
+    let tokens = chain.address_tokens(&script);
+    (200, address_page_body(&balance, &moves, offset, has_more, &tokens))
+}
+
+fn tokens_json(shared: &Shared) -> String {
+    let chain = shared.chain.lock().unwrap();
+    let mut rows: Vec<_> = chain.tokens().values().cloned().collect();
+    rows.sort_by(|a, b| b.issue_height.cmp(&a.issue_height).then(a.id.cmp(&b.id)));
+    rows.truncate(50);
+    json!({
+        "tokens_active": chain.tokens_active(),
+        "tokens": rows.iter().map(|record| explorer_token(&chain, record)).collect::<Vec<_>>(),
+    })
+    .to_string()
+}
+
+fn token_json(shared: &Shared, query: &str) -> (u16, String) {
+    let Some(raw) = query_value(query, "id") else {
+        return (400, json!({"error": "Missing token id."}).to_string());
+    };
+    let Ok(bytes) = hex_id(&raw) else {
+        return (400, json!({"error": "Token id must be 64 hex characters."}).to_string());
+    };
+    let chain = shared.chain.lock().unwrap();
+    match chain.token(&bytes) {
+        Some(record) => (200, explorer_token(&chain, record).to_string()),
+        None => (404, json!({"error": "Unknown token."}).to_string()),
+    }
+}
+
+fn hex_id(raw: &str) -> Result<canary_primitives::Hash, ()> {
+    let raw = raw.trim();
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(());
+    }
+    let mut out = [0u8; 32];
+    for (i, chunk) in raw.as_bytes().chunks(2).enumerate() {
+        let text = std::str::from_utf8(chunk).map_err(|_| ())?;
+        out[i] = u8::from_str_radix(text, 16).map_err(|_| ())?;
+    }
+    Ok(canary_primitives::Hash(out))
+}
+
+fn explorer_token(chain: &canary_consensus::Chain, record: &canary_consensus::TokenRecord) -> Value {
+    let creator = canary_consensus::script_address(chain.params().hrp, &record.creator).unwrap_or_default();
+    json!({
+        "id": record.id.to_string(),
+        "name": record.name,
+        "ticker": record.ticker,
+        "supply": record.supply,
+        "burned": record.burned,
+        "circulating": record.circulating(),
+        "creator": creator,
+        "creator_holds": chain.token_balance(&record.creator, &record.id),
+        "issue_height": record.issue_height,
+        "issue_txid": record.issue_txid.to_string(),
+    })
 }
 
 fn address_page_body(
@@ -129,6 +187,7 @@ fn address_page_body(
     moves: &[AddressMove],
     offset: usize,
     has_more: bool,
+    tokens: &[(canary_consensus::TokenRecord, u64)],
 ) -> String {
     json!({
         "address": row.address,
@@ -137,6 +196,12 @@ fn address_page_body(
         "spendable_feathers": row.spendable,
         "spendable": format_canary(row.spendable),
         "outputs": row.outputs,
+        "tokens": tokens.iter().map(|(record, amount)| json!({
+            "id": record.id.to_string(),
+            "name": record.name,
+            "ticker": record.ticker,
+            "amount": amount,
+        })).collect::<Vec<_>>(),
         "offset": offset,
         "limit": ACTIVITY_PAGE,
         "has_more": has_more,

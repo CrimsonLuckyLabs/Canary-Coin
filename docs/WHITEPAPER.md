@@ -104,6 +104,8 @@ Coinbase maturity is 1 block on devnet and 100 on testnet and mainnet. A transac
 
 The mempool accepts a transaction whose inputs are already in a block or already in the pool. Ancestor chains are capped at 25 transactions. The pool is limited to 4,096 transactions or 8 MB. Two pool transactions cannot spend the same output; the first accepted transaction is kept. Encoded size above `MAX_TX_BYTES` (100_000) is refused.
 
+Native tokens are a later hard fork and are specified in [TOKENS.md](TOKENS.md). `tokens_activation_mtp_ms` is `None` on mainnet, testnet, and devnet, so version 2 transactions are rejected and the UTXO commitment stays `canary-utxo-v1`. Tests may set the activation to `Some(0)`. Token identity is a hash, supply is fixed at issue, and a version 1 transaction cannot spend an output that holds tokens.
+
 ## Honeypot and canary trigger
 
 The honeypot output uses a public key from a real generated keypair for the active scheme.

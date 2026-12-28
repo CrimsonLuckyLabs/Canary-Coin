@@ -802,12 +802,16 @@ impl Wallet {
                     if skip.contains(&op) {
                         continue;
                     }
-                    if entry.coinbase
-                        && chain.height() - entry.height < chain.params().coinbase_maturity
-                    {
-                        continue;
-                    }
-                    feathers = feathers.saturating_add(entry.value);
+                if entry.coinbase
+                    && chain.height() - entry.height < chain.params().coinbase_maturity
+                {
+                    continue;
+                }
+                // CANARY locked as a token carrier is not spent by an ordinary payment.
+                if entry.token.is_some() {
+                    continue;
+                }
+                feathers = feathers.saturating_add(entry.value);
                 }
             }
             out.push((scheme, feathers));
@@ -940,6 +944,8 @@ impl Wallet {
             outputs,
             lock_time: 0,
             extra: 0,
+            output_tokens: Vec::new(),
+            token_op: canary_consensus::TokenOp::Transfer,
         };
         for (index, (op, entry, known)) in inputs.iter().enumerate() {
             let _ = op;
@@ -1001,6 +1007,9 @@ impl Wallet {
                 if entry.coinbase
                     && chain.height() - entry.height < chain.params().coinbase_maturity
                 {
+                    continue;
+                }
+                if entry.token.is_some() {
                     continue;
                 }
                 sum = sum.saturating_add(entry.value);
@@ -1176,6 +1185,334 @@ impl Wallet {
         let kp = keygen(scheme, &seed).map_err(|e| WalletError::Message(e.to_string()))?;
         opened.cache.insert((scheme as u8, tag, index), kp.clone());
         Ok(kp)
+    }
+
+    /// Confirmed token balances across this wallet's addresses.
+    pub fn token_balances(&self, chain: &Chain) -> Vec<(canary_consensus::TokenRecord, u64)> {
+        let mut totals: HashMap<Hash, u64> = HashMap::new();
+        for known in &self.meta.known {
+            for (_, entry) in chain.unspent(&script_of(known)) {
+                if let Some(hold) = entry.token {
+                    let slot = totals.entry(hold.id).or_insert(0);
+                    *slot = slot.checked_add(hold.amount).unwrap_or(u64::MAX);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (id, amount) in totals {
+            if let Some(record) = chain.token(&id) {
+                out.push((record.clone(), amount));
+            }
+        }
+        out.sort_by(|a, b| a.0.ticker.cmp(&b.0.ticker).then(a.0.id.cmp(&b.0.id)));
+        out
+    }
+
+    /// Issue a fixed-supply token. The whole supply is paid to the address
+    /// that funds the first input. Nothing can mint more later.
+    pub fn issue_token(
+        &mut self,
+        chain: &Chain,
+        name: &str,
+        ticker: &str,
+        supply: u64,
+        skip: &HashSet<OutPoint>,
+    ) -> Result<Tx, WalletError> {
+        if !chain.tokens_active() {
+            return Err(WalletError::Message(
+                "native tokens are not active on this network yet".into(),
+            ));
+        }
+        if !canary_consensus::token_name_ok(name)
+            || !canary_consensus::token_ticker_ok(ticker)
+            || !canary_consensus::token_supply_ok(supply)
+        {
+            return Err(WalletError::Message("bad token name, ticker, or supply".into()));
+        }
+        let inputs = self.gather(
+            chain,
+            None,
+            canary_consensus::TOKEN_CARRIER_FEATHERS.saturating_add(100_000),
+            skip,
+        )?;
+        if inputs.is_empty() {
+            return Err(WalletError::Funds);
+        }
+        let creator = inputs[0].1.script.clone();
+        let id = canary_consensus::token_id(
+            &chain.genesis(),
+            &inputs[0].0.txid,
+            inputs[0].0.vout,
+            name,
+            ticker,
+            supply,
+            &creator,
+        );
+        self.finish_token(
+            chain,
+            inputs,
+            vec![(
+                creator,
+                canary_consensus::TOKEN_CARRIER_FEATHERS,
+                Some(canary_consensus::TokenHold { id, amount: supply }),
+            )],
+            canary_consensus::TokenOp::Issue {
+                name: name.to_string(),
+                ticker: ticker.to_string(),
+                supply,
+            },
+        )
+    }
+
+    /// Send `amount` units of `id` to `address`. The fee is paid in CANARY.
+    pub fn send_token(
+        &mut self,
+        chain: &Chain,
+        id: Hash,
+        address: &str,
+        amount: u64,
+        skip: &HashSet<OutPoint>,
+    ) -> Result<Tx, WalletError> {
+        if !chain.tokens_active() {
+            return Err(WalletError::Message(
+                "native tokens are not active on this network yet".into(),
+            ));
+        }
+        if amount == 0 {
+            return Err(WalletError::Message("amount must be positive".into()));
+        }
+        let dest = script_from_address(address)?;
+        if !canary_consensus::token_script_ok(&dest) {
+            return Err(WalletError::Message("tokens can only be sent to a wallet address".into()));
+        }
+        let (token_inputs, have) = self.gather_token(chain, &id, amount, skip)?;
+        if have < amount {
+            return Err(WalletError::Funds);
+        }
+        let change_tokens = have - amount;
+        let mut outputs = vec![(
+            dest,
+            canary_consensus::TOKEN_CARRIER_FEATHERS,
+            Some(canary_consensus::TokenHold { id, amount }),
+        )];
+        if change_tokens > 0 {
+            let change_script = token_inputs[0].1.script.clone();
+            outputs.push((
+                change_script,
+                canary_consensus::TOKEN_CARRIER_FEATHERS,
+                Some(canary_consensus::TokenHold {
+                    id,
+                    amount: change_tokens,
+                }),
+            ));
+        }
+        let fee_inputs = self.gather(
+            chain,
+            None,
+            canary_consensus::TOKEN_CARRIER_FEATHERS
+                .saturating_mul(outputs.len() as u64)
+                .saturating_add(100_000),
+            skip,
+        )?;
+        let mut inputs = token_inputs;
+        inputs.extend(fee_inputs);
+        self.finish_token(chain, inputs, outputs, canary_consensus::TokenOp::Transfer)
+    }
+
+    /// Burn `amount` units of `id`. The burn is explicit; leftover units return
+    /// to the address that held them.
+    pub fn burn_token(
+        &mut self,
+        chain: &Chain,
+        id: Hash,
+        amount: u64,
+        skip: &HashSet<OutPoint>,
+    ) -> Result<Tx, WalletError> {
+        if !chain.tokens_active() {
+            return Err(WalletError::Message(
+                "native tokens are not active on this network yet".into(),
+            ));
+        }
+        if amount == 0 {
+            return Err(WalletError::Message("amount must be positive".into()));
+        }
+        let (token_inputs, have) = self.gather_token(chain, &id, amount, skip)?;
+        if have < amount {
+            return Err(WalletError::Funds);
+        }
+        let left = have - amount;
+        let mut outputs = Vec::new();
+        if left > 0 {
+            outputs.push((
+                token_inputs[0].1.script.clone(),
+                canary_consensus::TOKEN_CARRIER_FEATHERS,
+                Some(canary_consensus::TokenHold { id, amount: left }),
+            ));
+        } else {
+            // A transaction needs an output. Return the carrier CANARY.
+            outputs.push((token_inputs[0].1.script.clone(), 1, None));
+        }
+        let fee_inputs = self.gather(chain, None, 100_000, skip)?;
+        let mut inputs = token_inputs;
+        inputs.extend(fee_inputs);
+        self.finish_token(
+            chain,
+            inputs,
+            outputs,
+            canary_consensus::TokenOp::Burn { id, amount },
+        )
+    }
+
+    fn gather_token(
+        &self,
+        chain: &Chain,
+        id: &Hash,
+        need: u64,
+        skip: &HashSet<OutPoint>,
+    ) -> Result<(Vec<(OutPoint, UtxoEntry, Known)>, u64), WalletError> {
+        let mut out = Vec::new();
+        let mut sum = 0u64;
+        for known in self.meta.known.clone() {
+            for (op, entry) in chain.unspent(&script_of(&known)) {
+                if skip.contains(&op) {
+                    continue;
+                }
+                let Some(hold) = &entry.token else {
+                    continue;
+                };
+                if hold.id != *id {
+                    continue;
+                }
+                sum = sum
+                    .checked_add(hold.amount)
+                    .ok_or_else(|| WalletError::Message("token amount overflow".into()))?;
+                out.push((op, entry, known.clone()));
+                if sum >= need {
+                    return Ok((out, sum));
+                }
+            }
+        }
+        Ok((out, sum))
+    }
+
+    fn finish_token(
+        &mut self,
+        chain: &Chain,
+        inputs: Vec<(OutPoint, UtxoEntry, Known)>,
+        payments: Vec<(Script, u64, Option<canary_consensus::TokenHold>)>,
+        op: canary_consensus::TokenOp,
+    ) -> Result<Tx, WalletError> {
+        if inputs.is_empty() {
+            return Err(WalletError::Funds);
+        }
+        if !chain.tokens_active() {
+            return Err(WalletError::Message(
+                "native tokens are not active on this network yet".into(),
+            ));
+        }
+        let scheme = SchemeId::from_u8(inputs[0].2.scheme)
+            .ok_or_else(|| WalletError::Message("scheme".into()))?;
+        if inputs.iter().any(|(_, _, known)| known.scheme != scheme as u8) {
+            return Err(WalletError::Message(
+                "this token transaction mixes schemes".into(),
+            ));
+        }
+        let emergency = chain.canary().disabled[scheme as u8 as usize];
+        if emergency && !backup_allowed(chain, scheme) {
+            return Err(WalletError::NotRed);
+        }
+        let sum: u64 = inputs
+            .iter()
+            .try_fold(0u64, |acc, (_, entry, _)| acc.checked_add(entry.value))
+            .ok_or(WalletError::Funds)?;
+        let pay: u64 = payments
+            .iter()
+            .try_fold(0u64, |acc, (_, value, _)| acc.checked_add(*value))
+            .ok_or(WalletError::Funds)?;
+        let rate = chain.params().relay_fee_feathers_per_byte;
+        let change_index = self.meta.next_change;
+        self.meta.next_change = self.meta.next_change.saturating_add(1);
+        let change_known = self.known_hd(scheme, HD_CHANGE, change_index, "change")?;
+        let change_script = script_of(&change_known);
+        let mut fee = fee_feathers(800, rate).unwrap_or(800);
+        for _ in 0..8 {
+            if sum < pay.saturating_add(fee) {
+                return Err(WalletError::Funds);
+            }
+            let change = sum - pay - fee;
+            let mut outputs = Vec::new();
+            let mut holds = Vec::new();
+            for (script, value, hold) in &payments {
+                outputs.push(TxOut {
+                    value: *value,
+                    script: script.clone(),
+                });
+                holds.push(hold.clone());
+            }
+            if change > 0 {
+                outputs.push(TxOut {
+                    value: change,
+                    script: change_script.clone(),
+                });
+                holds.push(None);
+            }
+            let mut tx = Tx {
+                version: 2,
+                inputs: inputs
+                    .iter()
+                    .map(|(op, _, _)| TxIn {
+                        prev: op.clone(),
+                        sequence: 0,
+                        witness: Witness::Empty,
+                    })
+                    .collect(),
+                outputs,
+                lock_time: 0,
+                extra: 0,
+                output_tokens: holds,
+                token_op: op.clone(),
+            };
+            for (index, (_, entry, known)) in inputs.iter().enumerate() {
+                let msg = sighash(&chain.genesis(), &tx, index, entry.value, &entry.script);
+                if emergency {
+                    let backup =
+                        self.keypair(SchemeId::SlhDsaShake128s, known.index, known.hd_chain)?;
+                    let sig = sign(SchemeId::SlhDsaShake128s, &backup.secret, &msg.0)
+                        .map_err(|e| WalletError::Message(e.to_string()))?;
+                    tx.inputs[index].witness = Witness::Emergency {
+                        public: backup.public.clone(),
+                        signature: sig,
+                    };
+                } else {
+                    let key = self.keypair(scheme, known.index, known.hd_chain)?;
+                    let sig = sign(scheme, &key.secret, &msg.0)
+                        .map_err(|e| WalletError::Message(e.to_string()))?;
+                    tx.inputs[index].witness = Witness::Standard {
+                        scheme,
+                        public: key.public.clone(),
+                        signature: sig,
+                    };
+                }
+            }
+            let size = tx.encode().len();
+            if size > MAX_TX_BYTES {
+                return Err(too_large(inputs.len()));
+            }
+            let need = fee_feathers(size as u64, rate).unwrap_or(fee);
+            let paid = sum
+                - tx.outputs
+                    .iter()
+                    .map(|o| o.value)
+                    .fold(0u64, u64::saturating_add);
+            if paid >= need {
+                if change > 0 {
+                    self.meta.known.push(change_known);
+                }
+                return Ok(tx);
+            }
+            fee = need;
+        }
+        Err(WalletError::Message("fee did not settle".into()))
     }
 }
 
@@ -1696,5 +2033,52 @@ mod tests {
             .preview_scheme(&chain, 1_000_000, &HashSet::new(), Some(SchemeId::MlDsa65))
             .unwrap();
         assert!(preview.0 > 0);
+    }
+
+    #[test]
+    fn an_ordinary_payment_cannot_spend_a_token_output() {
+        use canary_consensus::{Chain, NetworkParams};
+
+        let mut params = NetworkParams::devnet();
+        params.tokens_activation_mtp_ms = Some(0);
+        let mut chain = Chain::open(params.clone());
+        let (mut wallet, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        wallet.set_hrp(params.hrp);
+        let receive = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let script = script_from_address(&receive).unwrap();
+        for extra in 1..3 {
+            let time = chain.tip_time() + params.target_spacing_ms;
+            let block = chain.mine(script.clone(), extra, time, vec![], 48).unwrap();
+            chain.consider(block, time).unwrap();
+        }
+        let issue = wallet
+            .issue_token(&chain, "Blue Jay", "JAY", 12, &HashSet::new())
+            .unwrap();
+        let id = issue.output_tokens[0].clone().unwrap().id;
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain.mine(script.clone(), 2, time, vec![issue], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        assert_eq!(wallet.token_balances(&chain)[0].1, 12);
+
+        let (mut bob, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        bob.set_hrp(params.hrp);
+        let dest = bob.new_address(SchemeId::Falcon512).unwrap();
+        let tx = wallet.send(&chain, &dest, 1_000_000).unwrap();
+        assert_eq!(tx.version, 1);
+        for input in &tx.inputs {
+            let entry = chain.utxo(&input.prev).unwrap();
+            assert!(entry.token.is_none(), "ordinary send spent a token output");
+        }
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain.mine(script, 3, time, vec![tx], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        assert_eq!(chain.token_balance(&script_from_address(&receive).unwrap(), &id), 12);
+
+        let mut locked = NetworkParams::devnet();
+        locked.tokens_activation_mtp_ms = None;
+        let idle = Chain::open(locked);
+        assert!(wallet
+            .issue_token(&idle, "Blue Jay", "JAY", 1, &HashSet::new())
+            .is_err());
     }
 }

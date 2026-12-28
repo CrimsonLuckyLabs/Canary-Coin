@@ -90,8 +90,11 @@ impl Mempool {
     }
 
     pub fn insert(&mut self, chain: &Chain, tx: Tx) -> Result<Hash, MempoolError> {
-        if is_coinbase(&tx) || tx.extra != 0 || tx.version != 1 {
+        if is_coinbase(&tx) || tx.extra != 0 || (tx.version != 1 && tx.version != 2) {
             return Err(MempoolError::Coinbase);
+        }
+        if tx.version == 2 && !chain.tokens_active() {
+            return Err(MempoolError::Consensus);
         }
         let txid = tx.txid();
         if self.txs.contains_key(&txid) {
@@ -128,6 +131,30 @@ impl Mempool {
         // against the current UTXO so a bad signature never enters the pool.
         if !witnesses_ok(self, chain, &tx) {
             return Err(MempoolError::Consensus);
+        }
+        let mut resolved = Vec::with_capacity(tx.inputs.len());
+        for input in &tx.inputs {
+            resolved.push(self.output(chain, &input.prev)?);
+        }
+        if chain.check_tx_tokens(&tx, &resolved).is_err() {
+            return Err(MempoolError::Consensus);
+        }
+        if let canary_consensus::TokenOp::Burn { id, amount } = tx.token_op {
+            let pending = self.pending_burn(&id).ok_or(MempoolError::Consensus)?;
+            let burned = chain.token(&id).map(|record| record.burned).unwrap_or(0);
+            let supply = chain.token(&id).map(|record| record.supply).unwrap_or(0);
+            let total = burned
+                .checked_add(pending)
+                .and_then(|v| v.checked_add(amount))
+                .ok_or(MempoolError::Consensus)?;
+            if supply == 0 || total > supply {
+                return Err(MempoolError::Consensus);
+            }
+        }
+        if let canary_consensus::TokenOp::Issue { .. } = &tx.token_op {
+            if self.issues_conflict(chain, &tx) {
+                return Err(MempoolError::Consensus);
+            }
         }
         for scheme in trips_of(self, chain, &tx) {
             self.evict_primary(chain, scheme);
@@ -240,6 +267,7 @@ impl Mempool {
             script: output.script.clone(),
             height: u64::MAX,
             coinbase: false,
+            token: parent.output_token(op.vout as usize).cloned(),
         })
     }
 
@@ -260,6 +288,25 @@ impl Mempool {
             }
         }
         seen.len()
+    }
+
+    fn pending_burn(&self, id: &canary_primitives::Hash) -> Option<u64> {
+        self.txs.values().try_fold(0u64, |acc, tx| match tx.token_op {
+            canary_consensus::TokenOp::Burn { id: got, amount } if got == *id => {
+                acc.checked_add(amount)
+            }
+            _ => Some(acc),
+        })
+    }
+
+    fn issues_conflict(&self, chain: &Chain, tx: &Tx) -> bool {
+        let Some(id) = issue_id(chain, tx) else {
+            return true;
+        };
+        if chain.token(&id).is_some() {
+            return true;
+        }
+        self.txs.values().any(|other| issue_id(chain, other) == Some(id))
     }
 
     /// Drop primary spends of `scheme` so a revealed key cannot be spent from
@@ -288,6 +335,28 @@ impl Default for Mempool {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn issue_id(chain: &Chain, tx: &Tx) -> Option<canary_primitives::Hash> {
+    let canary_consensus::TokenOp::Issue {
+        name,
+        ticker,
+        supply,
+    } = &tx.token_op
+    else {
+        return None;
+    };
+    let first = tx.inputs.first()?;
+    let entry = chain.utxo(&first.prev)?;
+    Some(canary_consensus::token_id(
+        &chain.genesis(),
+        &first.prev.txid,
+        first.prev.vout,
+        name,
+        ticker,
+        *supply,
+        &entry.script,
+    ))
 }
 
 fn witnesses_ok(pool: &Mempool, chain: &Chain, tx: &Tx) -> bool {
@@ -463,6 +532,8 @@ mod tests {
             outputs: vec![],
             lock_time: 0,
             extra: 0,
+            output_tokens: Vec::new(),
+            token_op: canary_consensus::TokenOp::Transfer,
         };
         let raw = tx.encode();
         assert!(raw.len() > MAX_TX_BYTES);
@@ -535,6 +606,8 @@ mod tests {
             outputs: vec![TxOut { value, script }],
             lock_time: 0,
             extra: 0,
+            output_tokens: Vec::new(),
+            token_op: canary_consensus::TokenOp::Transfer,
         };
         let msg = sighash(&chain.genesis(), &tx, 0, entry.value, &entry.script);
         let signature = sign(key.scheme, &key.secret, &msg.0).unwrap();
@@ -544,5 +617,130 @@ mod tests {
             signature,
         };
         tx
+    }
+
+    #[test]
+    fn the_pool_rejects_token_inflation_and_plain_spends_of_token_outputs() {
+        use canary_consensus::{token_id, TokenHold, TokenOp, TOKEN_CARRIER_FEATHERS};
+
+        let mut params = NetworkParams::devnet();
+        params.tokens_activation_mtp_ms = Some(0);
+        let user = keygen(SchemeId::Falcon512, &[3u8; 32]).unwrap();
+        let script = Script::PayToKey {
+            scheme: SchemeId::Falcon512,
+            pk_hash: canary_crypto::pk_hash(SchemeId::Falcon512, &user.public),
+            backup_hash: canary_primitives::Hash::zero(),
+        };
+        let mut chain = Chain::open(params);
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        let block = chain.mine(script.clone(), 1, time, vec![], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        let (prev, entry) = chain.unspent(&script)[0].clone();
+        let id = token_id(
+            &chain.genesis(),
+            &prev.txid,
+            prev.vout,
+            "Pool",
+            "POOL",
+            6,
+            &script,
+        );
+        let mut issue = Tx {
+            version: 2,
+            inputs: vec![TxIn {
+                prev: prev.clone(),
+                sequence: 0,
+                witness: Witness::Empty,
+            }],
+            outputs: vec![
+                TxOut {
+                    value: TOKEN_CARRIER_FEATHERS,
+                    script: script.clone(),
+                },
+                TxOut {
+                    value: entry.value - TOKEN_CARRIER_FEATHERS - 20_000,
+                    script: script.clone(),
+                },
+            ],
+            lock_time: 0,
+            extra: 0,
+            output_tokens: vec![Some(TokenHold { id, amount: 6 }), None],
+            token_op: TokenOp::Issue {
+                name: "Pool".into(),
+                ticker: "POOL".into(),
+                supply: 6,
+            },
+        };
+        let msg = sighash(&chain.genesis(), &issue, 0, entry.value, &entry.script);
+        issue.inputs[0].witness = Witness::Standard {
+            scheme: user.scheme,
+            public: user.public.clone(),
+            signature: sign(user.scheme, &user.secret, &msg.0).unwrap(),
+        };
+        let mut pool = Mempool::new();
+        pool.insert(&chain, issue.clone()).unwrap();
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        let block = chain.mine(script.clone(), 2, time, vec![issue], 48).unwrap();
+        chain.consider(block.clone(), time).unwrap();
+        pool.remove_conflicts_and_included(&block.txs);
+
+        let held = chain
+            .unspent(&script)
+            .into_iter()
+            .find(|(_, item)| item.token.is_some())
+            .unwrap();
+        let mut inflated = Tx {
+            version: 2,
+            inputs: vec![TxIn {
+                prev: held.0.clone(),
+                sequence: 0,
+                witness: Witness::Empty,
+            }],
+            outputs: vec![TxOut {
+                value: held.1.value - 5_000,
+                script: script.clone(),
+            }],
+            lock_time: 0,
+            extra: 0,
+            output_tokens: vec![Some(TokenHold { id, amount: 7 })],
+            token_op: TokenOp::Transfer,
+        };
+        let msg = sighash(&chain.genesis(), &inflated, 0, held.1.value, &held.1.script);
+        inflated.inputs[0].witness = Witness::Standard {
+            scheme: user.scheme,
+            public: user.public.clone(),
+            signature: sign(user.scheme, &user.secret, &msg.0).unwrap(),
+        };
+        assert_eq!(pool.insert(&chain, inflated), Err(MempoolError::Consensus));
+
+        let plain = signed(
+            &chain,
+            &user,
+            held.0,
+            &held.1,
+            held.1.value - 5_000,
+            script,
+        );
+        assert_eq!(pool.insert(&chain, plain), Err(MempoolError::Consensus));
+    }
+
+    #[test]
+    fn version_two_stays_out_of_the_pool_before_activation() {
+        let user = keygen(SchemeId::Falcon512, &[5u8; 32]).unwrap();
+        let script = Script::PayToKey {
+            scheme: SchemeId::Falcon512,
+            pk_hash: canary_crypto::pk_hash(SchemeId::Falcon512, &user.public),
+            backup_hash: canary_primitives::Hash::zero(),
+        };
+        let mut chain = Chain::open(NetworkParams::devnet());
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        let block = chain.mine(script.clone(), 1, time, vec![], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        let (prev, entry) = chain.unspent(&script)[0].clone();
+        let mut tx = signed(&chain, &user, prev, &entry, entry.value - 5_000, script);
+        tx.version = 2;
+        tx.output_tokens = vec![None];
+        let mut pool = Mempool::new();
+        assert_eq!(pool.insert(&chain, tx), Err(MempoolError::Consensus));
     }
 }

@@ -294,6 +294,11 @@ pub struct NetworkParams {
     /// Shorter ASERT half-life after the upgrade. `None` keeps
     /// [`ASERT_HALF_LIFE_MS`].
     pub asert_retune: Option<AsertRetune>,
+    /// Median time past at which native tokens become valid. `None` leaves
+    /// the upgrade off. Mainnet stays `None` until an activation time is chosen.
+    /// A block may carry tokens when its parent's median time past is at least
+    /// this value. Tests set `Some(0)` to turn the rules on from height 1.
+    pub tokens_activation_mtp_ms: Option<u64>,
     /// A block timestamp more than this far ahead of the node's clock is rejected.
     pub max_future_ms: u64,
     pub genesis_time: u64,
@@ -430,6 +435,7 @@ impl NetworkParams {
             target_max,
             difficulty_upgrade: None,
             asert_retune: None,
+            tokens_activation_mtp_ms: None,
             max_future_ms: 2 * 60 * 60 * 1000,
             genesis_time: 1_735_689_600_000,
             red_num: SVP_RED_NUM,
@@ -448,6 +454,14 @@ impl NetworkParams {
             checkpoints: Vec::new(),
             honeypot_public: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             honeypot_override: [None, None, None, None],
+        }
+    }
+
+    /// True when a child of a parent with this median time past may carry tokens.
+    pub fn tokens_active_after_mtp(&self, parent_mtp: u64) -> bool {
+        match self.tokens_activation_mtp_ms {
+            Some(at) => parent_mtp >= at,
+            None => false,
         }
     }
 
@@ -509,6 +523,8 @@ impl NetworkParams {
             ],
             lock_time: 0,
             extra: 0,
+            output_tokens: Vec::new(),
+            token_op: crate::tokens::TokenOp::Transfer,
         };
         let merkle = crate::types::merkle_root(&[tx.txid()]);
         let witness_root = crate::types::witness_commitment(std::slice::from_ref(&tx));

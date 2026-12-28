@@ -1034,6 +1034,66 @@ impl Shared {
         self.send_scheme(to, amount, None)
     }
 
+    fn issue_token(&self, name: &str, ticker: &str, supply: u64) -> Result<String, String> {
+        let skip = self.reserved();
+        let tx = {
+            let mut slot = self.wallet.lock().unwrap();
+            let wallet = slot.as_mut().ok_or("no wallet")?;
+            let chain = self.chain.lock().unwrap();
+            let tx = wallet
+                .issue_token(&chain, name, ticker, supply, &skip)
+                .map_err(|e| e.to_string())?;
+            drop(chain);
+            Self::save_wallet(wallet, &self.wallet_path)?;
+            tx
+        };
+        let id = self.accept_tx(tx, true)?;
+        self.touch();
+        Ok(hex::encode(id.0))
+    }
+
+    fn send_token(&self, id: &str, to: &str, amount: u64) -> Result<String, String> {
+        let token = parse_token_id(id)?;
+        let skip = self.reserved();
+        let tx = {
+            let mut slot = self.wallet.lock().unwrap();
+            let wallet = slot.as_mut().ok_or("no wallet")?;
+            let chain = self.chain.lock().unwrap();
+            let hrp = canary_crypto::address_hrp(to).map_err(|e| e.to_string())?;
+            if hrp != self.params.hrp {
+                return Err("that address is for a different Canary network".into());
+            }
+            let tx = wallet
+                .send_token(&chain, token, to, amount, &skip)
+                .map_err(|e| e.to_string())?;
+            drop(chain);
+            Self::save_wallet(wallet, &self.wallet_path)?;
+            tx
+        };
+        let txid = self.accept_tx(tx, true)?;
+        self.touch();
+        Ok(hex::encode(txid.0))
+    }
+
+    fn burn_token(&self, id: &str, amount: u64) -> Result<String, String> {
+        let token = parse_token_id(id)?;
+        let skip = self.reserved();
+        let tx = {
+            let mut slot = self.wallet.lock().unwrap();
+            let wallet = slot.as_mut().ok_or("no wallet")?;
+            let chain = self.chain.lock().unwrap();
+            let tx = wallet
+                .burn_token(&chain, token, amount, &skip)
+                .map_err(|e| e.to_string())?;
+            drop(chain);
+            Self::save_wallet(wallet, &self.wallet_path)?;
+            tx
+        };
+        let txid = self.accept_tx(tx, true)?;
+        self.touch();
+        Ok(hex::encode(txid.0))
+    }
+
     fn send_scheme(&self, to: &str, amount: &str, scheme: Option<&str>) -> Result<String, String> {
         let skip = self.reserved();
         let only = match scheme {
@@ -1122,6 +1182,16 @@ impl Shared {
     fn net_banned(&self) -> u64 {
         self.banned.load(Ordering::Relaxed)
     }
+}
+
+fn parse_token_id(text: &str) -> Result<Hash, String> {
+    let bytes = hex::decode(text.trim()).map_err(|_| "token id must be 64 hex characters".to_string())?;
+    if bytes.len() != 32 {
+        return Err("token id must be 64 hex characters".into());
+    }
+    let mut id = [0u8; 32];
+    id.copy_from_slice(&bytes);
+    Ok(Hash(id))
 }
 
 fn note_mine(shared: &Shared, tries: u64, tickets: u64, elapsed_ms: u64, found: bool) {

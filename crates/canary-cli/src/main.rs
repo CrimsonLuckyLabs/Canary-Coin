@@ -315,6 +315,50 @@ enum WalletCommand {
         #[arg(long)]
         scheme: Option<String>,
     },
+    /// List native tokens held by this wallet.
+    Tokens {
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+    },
+    /// Create a fixed-supply token. The whole supply goes to this wallet.
+    IssueToken {
+        name: String,
+        ticker: String,
+        supply: u64,
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+    },
+    /// Send token units. The fee is paid in CANARY.
+    SendToken {
+        id: String,
+        to: String,
+        amount: u64,
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+    },
+    /// Burn token units.
+    BurnToken {
+        id: String,
+        amount: u64,
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+    },
     /// Move coins to the next ladder scheme.
     Migrate {
         #[arg(long, default_value = ".canary")]
@@ -877,6 +921,84 @@ fn run_wallet(command: WalletCommand) -> Result<(), String> {
             println!("{}", txid.as_str().unwrap_or(""));
             Ok(())
         }
+        WalletCommand::Tokens {
+            datadir,
+            network,
+            rpc_port,
+        } => {
+            let balance = rpc_wallet(&datadir, &network, rpc_port, "getbalance", json!([]))?;
+            if balance["tokens_active"] != true {
+                println!("native tokens are not active on this network yet");
+            }
+            if let Some(tokens) = balance["tokens"].as_array() {
+                if tokens.is_empty() {
+                    println!("no tokens");
+                }
+                for row in tokens {
+                    println!(
+                        "{}  {}  {}  id {}",
+                        row["ticker"].as_str().unwrap_or(""),
+                        row["name"].as_str().unwrap_or(""),
+                        row["amount"],
+                        row["id"].as_str().unwrap_or("")
+                    );
+                }
+            }
+            Ok(())
+        }
+        WalletCommand::IssueToken {
+            name,
+            ticker,
+            supply,
+            datadir,
+            network,
+            rpc_port,
+        } => {
+            let txid = rpc_wallet(
+                &datadir,
+                &network,
+                rpc_port,
+                "issuetoken",
+                json!([name, ticker, supply]),
+            )?;
+            println!("{}", txid.as_str().unwrap_or(""));
+            Ok(())
+        }
+        WalletCommand::SendToken {
+            id,
+            to,
+            amount,
+            datadir,
+            network,
+            rpc_port,
+        } => {
+            let txid = rpc_wallet(
+                &datadir,
+                &network,
+                rpc_port,
+                "sendtoken",
+                json!([id, to, amount]),
+            )?;
+            println!("{}", txid.as_str().unwrap_or(""));
+            Ok(())
+        }
+        WalletCommand::BurnToken {
+            id,
+            amount,
+            datadir,
+            network,
+            rpc_port,
+        } => {
+            let txid = rpc_wallet(
+                &datadir,
+                &network,
+                rpc_port,
+                "burntoken",
+                json!([id, amount]),
+            )?;
+            println!("{}", txid.as_str().unwrap_or(""));
+            Ok(())
+        }
         WalletCommand::Migrate {
             datadir,
             network,
@@ -1129,6 +1251,10 @@ pub fn parse_cli_for_tests(args: &[&str]) -> Result<String, String> {
             WalletCommand::Balance { .. } => "wallet balance".into(),
             WalletCommand::Send { scheme, .. } => format!("wallet send scheme={scheme:?}"),
             WalletCommand::Migrate { .. } => "wallet migrate".into(),
+            WalletCommand::Tokens { .. } => "wallet tokens".into(),
+            WalletCommand::IssueToken { .. } => "wallet issue-token".into(),
+            WalletCommand::SendToken { .. } => "wallet send-token".into(),
+            WalletCommand::BurnToken { .. } => "wallet burn-token".into(),
         },
         Command::Status { .. } => "status".into(),
         Command::Peers { .. } => "peers".into(),

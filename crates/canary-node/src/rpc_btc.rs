@@ -284,6 +284,10 @@ pub(crate) fn tx_json(chain: &Chain, pool: Option<&Mempool>, hrp: &str, tx: &Tx)
                 "value_feathers": output.value,
                 "n": n,
                 "scriptPubKey": script_pubkey_json(hrp, &output.script),
+                "token": tx.output_token(n).map(|hold| json!({
+                    "id": hex::encode(hold.id.0),
+                    "amount": hold.amount,
+                })),
             })
         })
         .collect();
@@ -899,7 +903,20 @@ const HELP: &[(&str, &str, &str)] = &[
         "\"address\"",
         "Whether an address is this wallet's, with its label and kind.",
     ),
-    ("getbalance", "", "Wallet balance."),
+    ("getbalance", "", "Wallet balance, including native tokens."),
+    ("listtokens", "", "Issued tokens, newest first, at most 100."),
+    ("gettoken", "\"id\"", "One token: creator, supply, and how much the creator still holds."),
+    (
+        "issuetoken",
+        "\"name\" \"ticker\" supply",
+        "Create a fixed-supply token. The whole supply goes to this wallet. Fees are CANARY.",
+    ),
+    (
+        "sendtoken",
+        "\"id\" \"address\" amount",
+        "Send token units. The fee is paid in CANARY.",
+    ),
+    ("burntoken", "\"id\" amount", "Burn token units. The burn is explicit."),
     ("getnewaddress", "( \"scheme\" )", "New receive address."),
     (
         "getreceivedbyaddress",

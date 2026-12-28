@@ -10,6 +10,7 @@
 //! built: the solved dimension is public in the header immediately.
 
 use crate::error::Error;
+use crate::tokens::{decode_token_trailer, encode_token_trailer, token_shape_ok, TokenHold, TokenOp};
 use canary_pow::find_vector;
 use canary_primitives::{
     put_bytes, put_hash, put_i64, put_u16, put_u32, put_u64, put_u8, take_bytes, take_hash,
@@ -125,6 +126,17 @@ pub struct Tx {
     /// Coinbase-only extra. Included in the txid so a miner can grind it.
     /// Non-coinbase transactions must set this to zero.
     pub extra: u64,
+    /// Parallel to `outputs` on version 2. Empty on version 1.
+    pub output_tokens: Vec<Option<TokenHold>>,
+    /// Version 1 stores [`TokenOp::Transfer`] and carries no tokens.
+    pub token_op: TokenOp,
+}
+
+impl Tx {
+    /// Token hold on output `vout`, if this transaction placed one there.
+    pub fn output_token(&self, vout: usize) -> Option<&TokenHold> {
+        self.output_tokens.get(vout).and_then(|hold| hold.as_ref())
+    }
 }
 
 impl Tx {
@@ -355,6 +367,8 @@ pub fn witness_commitment(txs: &[Tx]) -> Hash {
 }
 
 /// Commitment to a UTXO set. Entries are sorted by txid, then vout.
+/// Used for every block until the token upgrade. Token holds are not part of
+/// this hash, so history before the upgrade keeps the same roots.
 pub fn utxo_commitment(entries: &[(Hash, u32, u64, &Script, u64, bool)]) -> Hash {
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by(|&i, &j| {
@@ -374,6 +388,40 @@ pub fn utxo_commitment(entries: &[(Hash, u32, u64, &Script, u64, bool)]) -> Hash
         put_u8(&mut buf, u8::from(coinbase));
     }
     Hash::sha3(b"canary-utxo-v1", &[&buf])
+}
+
+/// UTXO commitment from the token upgrade onward. Each entry also commits to
+/// its token hold, so a miner cannot change a token amount without changing
+/// the header root.
+pub fn utxo_commitment_v2(
+    entries: &[(Hash, u32, u64, &Script, u64, bool, Option<&TokenHold>)],
+) -> Hash {
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|&i, &j| {
+        entries[i]
+            .0
+            .cmp(&entries[j].0)
+            .then(entries[i].1.cmp(&entries[j].1))
+    });
+    let mut buf = Vec::new();
+    for i in order {
+        let (txid, vout, value, script, height, coinbase, token) = entries[i];
+        put_hash(&mut buf, &txid);
+        put_u32(&mut buf, vout);
+        put_u64(&mut buf, value);
+        encode_script(script, &mut buf);
+        put_u64(&mut buf, height);
+        put_u8(&mut buf, u8::from(coinbase));
+        match token {
+            None => put_u8(&mut buf, 0),
+            Some(hold) => {
+                put_u8(&mut buf, 1);
+                put_hash(&mut buf, &hold.id);
+                put_u64(&mut buf, hold.amount);
+            }
+        }
+    }
+    Hash::sha3(b"canary-utxo-v2", &[&buf])
 }
 
 /// Non-empty witnesses. Consensus rejects a block with more than [`MAX_SIGOPS`].
@@ -525,6 +573,9 @@ fn encode_tx(tx: &Tx, witness: bool, out: &mut Vec<u8>) {
     }
     put_u32(out, tx.lock_time);
     put_u64(out, tx.extra);
+    if tx.version == 2 {
+        encode_token_trailer(tx, out);
+    }
 }
 
 fn decode_tx(input: &mut &[u8]) -> Result<Tx, Error> {
@@ -561,16 +612,29 @@ fn decode_tx(input: &mut &[u8]) -> Result<Tx, Error> {
     }
     let lock_time = take_u32(input).map_err(|_| Error::Codec)?;
     let extra = take_u64(input).map_err(|_| Error::Codec)?;
+    let (output_tokens, token_op) = if version == 1 {
+        (Vec::new(), TokenOp::Transfer)
+    } else if version == 2 {
+        decode_token_trailer(input, outputs.len())?
+    } else {
+        return Err(Error::Codec);
+    };
     if start - input.len() > MAX_TX_BYTES {
         return Err(Error::Codec);
     }
-    Ok(Tx {
+    let tx = Tx {
         version,
         inputs,
         outputs,
         lock_time,
         extra,
-    })
+        output_tokens,
+        token_op,
+    };
+    if !token_shape_ok(&tx) {
+        return Err(Error::Codec);
+    }
+    Ok(tx)
 }
 
 fn encode_header(h: &Header, with_vector: bool, out: &mut Vec<u8>) {

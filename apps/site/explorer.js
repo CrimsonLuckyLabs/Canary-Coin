@@ -610,6 +610,7 @@ function moveClass(row) {
 
 function routeHash(kind, q) {
   if (kind === "tx") return "#tx/" + encodeURIComponent(q);
+  if (kind === "token") return "#token/" + encodeURIComponent(q);
   if (kind === "block") return "#block/" + encodeURIComponent(q);
   return "#" + encodeURIComponent(q);
 }
@@ -786,6 +787,29 @@ function paintAddress(fromNav) {
     row.append(who, copyButton(data.address, "Copy address"));
     card.append(eye, amount, row, foot);
     out.append(card);
+
+    const held = Array.isArray(data.tokens) ? data.tokens : [];
+    if (held.length) {
+      const tokenHead = document.createElement("div");
+      tokenHead.className = "section-head";
+      const tokenTitle = document.createElement("h2");
+      tokenTitle.textContent = "Tokens";
+      tokenHead.append(tokenTitle);
+      out.append(tokenHead);
+      held.forEach((token) => {
+        const line = document.createElement("p");
+        line.className = "moves-note";
+        const link = document.createElement("a");
+        link.href = "#token/" + encodeURIComponent(token.id);
+        link.textContent = (token.ticker || "") + " · " + (token.name || "") + " · " + String(token.amount);
+        line.append(link);
+        const id = document.createElement("span");
+        id.className = "mono";
+        id.textContent = " " + shortHash(token.id);
+        line.append(id);
+        out.append(line);
+      });
+    }
 
     const activityHead = document.createElement("div");
     activityHead.className = "section-head";
@@ -1000,6 +1024,10 @@ function hashRoute() {
   if (!raw) return null;
   try {
     const q = decodeURIComponent(raw).trim();
+    if (q.startsWith("token/")) {
+      const id = q.slice(6).trim();
+      return looksLikeTxid(id) ? { kind: "token", q: id.toLowerCase() } : null;
+    }
     if (q.startsWith("tx/")) {
       const id = q.slice(3).trim();
       return looksLikeTxid(id) ? { kind: "tx", q: id.toLowerCase() } : null;
@@ -1130,6 +1158,7 @@ document.addEventListener("click", (event) => {
     let q = raw;
     try { q = decodeURIComponent(raw); } catch { /* keep raw */ }
     if (q.startsWith("tx/")) selectLookup("tx", q.slice(3), true);
+    else if (q.startsWith("token/")) selectLookup("token", q.slice(6), true);
     else if (q.startsWith("block/")) selectLookup("block", q.slice(6), true);
     else if (looksLikeAddress(q)) selectLookup("address", q, true);
     return;
@@ -1181,6 +1210,8 @@ async function submitQuery(q, fromNav) {
     if (found === "missing") {
       const block = await probeBlock(guess.q);
       if (block) return selectLookup("block", guess.q, fromNav);
+      const token = await probeToken(guess.q);
+      if (token) return selectLookup("token", guess.q, fromNav);
     }
     return selectLookup("tx", guess.q, fromNav);
   }
@@ -1208,10 +1239,64 @@ async function probeBlock(q) {
   }
 }
 
+async function probeToken(q) {
+  try {
+    const response = await fetch("/api/token?id=" + encodeURIComponent(q), { cache: "no-store" });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
 async function loadLookup(kind, q, serial, fromNav) {
   if (kind === "tx") return loadTx(q, serial, fromNav);
+  if (kind === "token") return loadToken(q, serial);
   if (kind === "block") return loadBlock(q, serial, fromNav);
   return loadAddress(q, serial, fromNav);
+}
+
+async function loadToken(q, serial) {
+  detailMessage("Looking up token…", false);
+  try {
+    const response = await fetch("/api/token?id=" + encodeURIComponent(q), { cache: "no-store" });
+    const data = await response.json();
+    if (serial !== lookupSerial) return;
+    if (!response.ok) throw new Error(data.error || "Lookup failed.");
+    const out = detailRoot();
+    out.replaceChildren();
+    out.append(backLink());
+    const title = document.createElement("h1");
+    title.textContent = (data.ticker || "") + " · " + (data.name || "");
+    out.append(title);
+    const id = document.createElement("p");
+    id.className = "mono hash-full";
+    id.textContent = data.id || q;
+    out.append(id);
+    const rows = [
+      ["Supply", String(data.supply)],
+      ["Circulating", String(data.circulating)],
+      ["Burned", String(data.burned)],
+      ["Creator", data.creator || ""],
+      ["Creator still holds", String(data.creator_holds)],
+      ["Issued at height", String(data.issue_height)],
+    ];
+    rows.forEach((pair) => {
+      const line = document.createElement("p");
+      line.className = "moves-note";
+      line.textContent = pair[0] + ": " + pair[1];
+      out.append(line);
+    });
+    if (data.creator) {
+      const link = document.createElement("a");
+      link.href = "#" + encodeURIComponent(data.creator);
+      link.textContent = "Open creator address";
+      out.append(link);
+    }
+    document.title = (data.ticker || "Token") + " · Canary";
+  } catch (err) {
+    if (serial !== lookupSerial) return;
+    detailMessage(err instanceof Error ? err.message : "Lookup failed.", true);
+  }
 }
 
 async function loadAddress(q, serial, fromNav) {

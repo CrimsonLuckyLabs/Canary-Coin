@@ -322,6 +322,8 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError
                 "save_error": shared.save_error.lock().unwrap().clone(),
                 "difficulty_upgrade": upgrade,
                 "asert_retune": retune,
+                "tokens_active": chain.tokens_active(),
+                "tokens_activation_mtp_ms": chain.params().tokens_activation_mtp_ms,
             }))
         }
         "getbestblockhash" => Ok(json!(hex::encode(shared.chain.lock().unwrap().tip().0))),
@@ -807,8 +809,61 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError
                 "remembered": crate::read_seed_file(&dir.join("peers.txt")).unwrap_or_default(),
             }))
         }
+        "listtokens" => Ok(list_tokens(shared)),
+        "gettoken" => {
+            let id = parse_hash(&text(0)?)?;
+            token_json(shared, &id).ok_or_else(|| "unknown token".into())
+        }
+        "issuetoken" => {
+            let name = text(0)?;
+            let ticker = text(1)?;
+            let supply = parse_token_amount(&p(2)).ok_or("supply")?;
+            Ok(json!(shared.issue_token(&name, &ticker, supply)?))
+        }
+        "sendtoken" => {
+            let id = text(0)?;
+            let address = text(1)?;
+            let amount = parse_token_amount(&p(2)).ok_or("amount")?;
+            Ok(json!(shared.send_token(&id, &address, amount)?))
+        }
+        "burntoken" => {
+            let id = text(0)?;
+            let amount = parse_token_amount(&p(1)).ok_or("amount")?;
+            Ok(json!(shared.burn_token(&id, amount)?))
+        }
         _ => Err(format!("unknown method {method}").into()),
     }
+}
+
+fn list_tokens(shared: &Shared) -> Value {
+    let chain = shared.chain.lock().unwrap();
+    let mut rows: Vec<_> = chain.tokens().values().cloned().collect();
+    rows.sort_by(|a, b| b.issue_height.cmp(&a.issue_height).then(a.id.cmp(&b.id)));
+    rows.truncate(100);
+    json!(rows.iter().map(|record| token_record_json(&chain, record)).collect::<Vec<_>>())
+}
+
+fn token_json(shared: &Shared, id: &canary_primitives::Hash) -> Option<Value> {
+    let chain = shared.chain.lock().unwrap();
+    let record = chain.token(id)?;
+    Some(token_record_json(&chain, record))
+}
+
+fn token_record_json(chain: &canary_consensus::Chain, record: &canary_consensus::TokenRecord) -> Value {
+    let creator = canary_consensus::script_address(chain.params().hrp, &record.creator)
+        .unwrap_or_default();
+    json!({
+        "id": hex::encode(record.id.0),
+        "name": record.name,
+        "ticker": record.ticker,
+        "supply": record.supply,
+        "burned": record.burned,
+        "circulating": record.circulating(),
+        "creator": creator,
+        "creator_holds": chain.token_balance(&record.creator, &record.id),
+        "issue_txid": hex::encode(record.issue_txid.0),
+        "issue_height": record.issue_height,
+    })
 }
 
 fn raw_tx(shared: &Shared, id: &Value) -> Result<Value, String> {
@@ -990,10 +1045,25 @@ fn get_balance(shared: &Shared) -> Result<Value, String> {
             "amount": format_canary(value),
         }));
     }
+    let tokens: Vec<Value> = wallet
+        .token_balances(&chain)
+        .into_iter()
+        .map(|(record, amount)| {
+            json!({
+                "id": hex::encode(record.id.0),
+                "name": record.name,
+                "ticker": record.ticker,
+                "amount": amount,
+                "creator_holds": chain.token_balance(&record.creator, &record.id),
+            })
+        })
+        .collect();
     Ok(json!({
         "feathers": feathers,
         "amount": format_canary(feathers),
         "schemes": schemes,
+        "tokens": tokens,
+        "tokens_active": chain.tokens_active(),
     }))
 }
 
@@ -1232,6 +1302,18 @@ fn sync_copy(peers: usize, height: u64, peer_height: u64) -> String {
         );
     }
     format!("synced at height {height}; {peers} peer(s)")
+}
+
+/// Whole token units only. Rejects signs, spaces, leading zeros, and fractions.
+fn parse_token_amount(value: &Value) -> Option<u64> {
+    if let Some(n) = value.as_u64() {
+        return Some(n);
+    }
+    let text = value.as_str()?;
+    if text.is_empty() || (text.len() > 1 && text.starts_with('0')) || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
 }
 
 fn parse_hash(text: &str) -> Result<canary_primitives::Hash, String> {

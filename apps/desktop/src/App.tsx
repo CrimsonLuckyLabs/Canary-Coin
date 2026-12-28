@@ -9,7 +9,8 @@ import { clearRpcSecret, hasRpcSecret, rpc, setRpcSecret } from "./rpc";
 
 type Info = { network: string; blocks: number; canary: string; relay_fee: string; genesis: string };
 type SchemeBalance = { scheme: string; feathers: number; amount: string };
-type Balance = { feathers: number; amount: string; schemes?: SchemeBalance[] };
+type TokenBalance = { id: string; name: string; ticker: string; amount: number; creator_holds?: number };
+type Balance = { feathers: number; amount: string; schemes?: SchemeBalance[]; tokens?: TokenBalance[]; tokens_active?: boolean };
 type WalletAddress = {
   address: string;
   kind: string;
@@ -114,7 +115,11 @@ type Screen =
   | "settings"
   | "book"
   | "addresses"
-  | "backup";
+  | "backup"
+  | "tokens"
+  | "token-create"
+  | "token-send"
+  | "token-burn";
 
 const BOOK_KEY = "canary.book.v1";
 const THEME_KEY = "canary.theme";
@@ -250,6 +255,11 @@ export default function App() {
   const [walletAddresses, setWalletAddresses] = useState<WalletAddress[]>([]);
   const [pauseWithoutPeers, setPauseWithoutPeers] = useState(localStorage.getItem(PAUSE_KEY) === "1");
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [tokenName, setTokenName] = useState("");
+  const [tokenTicker, setTokenTicker] = useState("");
+  const [tokenSupply, setTokenSupply] = useState("");
+  const [tokenPick, setTokenPick] = useState("");
+  const [tokenAmount, setTokenAmount] = useState("");
   const [payoutDraft, setPayoutDraft] = useState("");
   const [labelDraft, setLabelDraft] = useState("");
   const addressRef = useRef("");
@@ -1015,6 +1025,7 @@ export default function App() {
           </div>
           <nav className="pills">
             <Pill title="Receive" hint="Your address" onClick={() => go("receive")} />
+            <Pill title="Tokens" hint={balance?.tokens_active ? `${balance.tokens?.length ?? 0} held` : "Not active yet"} onClick={() => go("tokens")} />
             <Pill title="Activity" hint={rows[0] ? rows[0].category : "No payments yet"} onClick={() => go("activity")} />
             <Pill title="Mining" hint="Threads and rate" onClick={() => { go("mining"); void loadMine(); }} />
             <Pill title="Network" hint="Peers and seeds" onClick={() => { go("network"); void loadNet(); }} />
@@ -1025,6 +1036,110 @@ export default function App() {
           </nav>
           {error && <p className="error">{error}</p>}
         </section>
+      )}
+
+      {screen === "tokens" && (
+        <section className="card stack">
+          <button className="btn btn-quiet" type="button" onClick={() => go("home")}>Back</button>
+          {!balance?.tokens_active && <p className="hero-foot">Native tokens are not active on this network yet.</p>}
+          {(balance?.tokens ?? []).length === 0 && <p>No tokens in this wallet.</p>}
+          {(balance?.tokens ?? []).map((row) => (
+            <button
+              key={row.id}
+              className="pill"
+              type="button"
+              onClick={() => {
+                setTokenPick(row.id);
+                go("token-send");
+              }}
+            >
+              <strong>{row.ticker}</strong>
+              <span>{row.name} · {row.amount}</span>
+            </button>
+          ))}
+          <button className="btn btn-primary" type="button" disabled={!balance?.tokens_active} onClick={() => go("token-create")}>Create token</button>
+          <button className="btn btn-quiet" type="button" disabled={!tokenPick} onClick={() => go("token-burn")}>Burn selected</button>
+          {error && <p className="error">{error}</p>}
+          {notice && <p className="notice">{notice}</p>}
+        </section>
+      )}
+
+      {screen === "token-create" && (
+        <form
+          className="card stack"
+          onSubmit={(event) => {
+            event.preventDefault();
+            setBusy(true);
+            void rpc<string>("issuetoken", [tokenName.trim(), tokenTicker.trim().toUpperCase(), tokenSupply.trim()])
+              .then((txid) => {
+                setNotice("Created. " + txid.slice(0, 12));
+                go("tokens");
+              })
+              .catch((err: unknown) => setError(err instanceof Error ? err.message : "could not create the token"))
+              .finally(() => setBusy(false));
+          }}
+        >
+          <button className="btn btn-quiet" type="button" onClick={() => go("tokens")}>Back</button>
+          <label className="stack"><span className="menu-label">Name</span><input className="field" value={tokenName} maxLength={32} onChange={(e) => setTokenName(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Ticker</span><input className="field" value={tokenTicker} maxLength={8} onChange={(e) => setTokenTicker(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Fixed supply</span><input className="field" inputMode="numeric" value={tokenSupply} onChange={(e) => setTokenSupply(e.target.value)} /></label>
+          <p className="hero-foot">The whole supply comes to this wallet. Nobody can mint more. The fee is paid in CANARY.</p>
+          <button className="btn btn-primary" type="submit" disabled={busy}>Create</button>
+          {error && <p className="error">{error}</p>}
+        </form>
+      )}
+
+      {screen === "token-send" && (
+        <form
+          className="card stack"
+          onSubmit={(event) => {
+            event.preventDefault();
+            setBusy(true);
+            void rpc<string>("sendtoken", [tokenPick, to.trim(), tokenAmount.trim()])
+              .then((txid) => {
+                setNotice("Sent. " + txid.slice(0, 12));
+                go("tokens");
+              })
+              .catch((err: unknown) => setError(err instanceof Error ? err.message : "could not send the token"))
+              .finally(() => setBusy(false));
+          }}
+        >
+          <button className="btn btn-quiet" type="button" onClick={() => go("tokens")}>Back</button>
+          <Menu
+            label="Token"
+            value={tokenPick}
+            options={(balance?.tokens ?? []).map((row) => ({ value: row.id, label: row.ticker + " · " + row.name }))}
+            onChange={setTokenPick}
+          />
+          <label className="stack"><span className="menu-label">To</span><input className="field" value={to} onChange={(e) => setTo(e.target.value)} autoComplete="off" spellCheck={false} /></label>
+          <label className="stack"><span className="menu-label">Amount</span><input className="field" inputMode="numeric" value={tokenAmount} onChange={(e) => setTokenAmount(e.target.value)} /></label>
+          <p className="hero-foot">Identify a token by its id, not its ticker. The fee is paid in CANARY.</p>
+          <button className="btn btn-primary" type="submit" disabled={busy || !tokenPick}>Send</button>
+          {error && <p className="error">{error}</p>}
+        </form>
+      )}
+
+      {screen === "token-burn" && (
+        <form
+          className="card stack"
+          onSubmit={(event) => {
+            event.preventDefault();
+            setBusy(true);
+            void rpc<string>("burntoken", [tokenPick, tokenAmount.trim()])
+              .then((txid) => {
+                setNotice("Burned. " + txid.slice(0, 12));
+                go("tokens");
+              })
+              .catch((err: unknown) => setError(err instanceof Error ? err.message : "could not burn the token"))
+              .finally(() => setBusy(false));
+          }}
+        >
+          <button className="btn btn-quiet" type="button" onClick={() => go("tokens")}>Back</button>
+          <label className="stack"><span className="menu-label">Amount to burn</span><input className="field" inputMode="numeric" value={tokenAmount} onChange={(e) => setTokenAmount(e.target.value)} /></label>
+          <p className="hero-foot">Burning is permanent. An ordinary CANARY payment cannot burn tokens.</p>
+          <button className="btn btn-primary" type="submit" disabled={busy || !tokenPick}>Burn</button>
+          {error && <p className="error">{error}</p>}
+        </form>
       )}
 
       {screen === "receive" && (

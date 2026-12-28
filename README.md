@@ -8,6 +8,8 @@ Signatures start on Falcon-512. If that scheme ever weakens, the network can mov
 
 This software is experimental. Read [docs/SECURITY.md](docs/SECURITY.md) and [docs/WHITEPAPER.md](docs/WHITEPAPER.md) before relying on it.
 
+Native tokens are specified in [docs/TOKENS.md](docs/TOKENS.md). Mainnet activation is off until an activation time is chosen. An ordinary CANARY payment cannot spend a token output.
+
 ## Desktop app
 
 Prebuilt installers, when published, are on the GitHub Releases page:
@@ -61,6 +63,10 @@ canary wallet addresses --datadir .canary
 canary wallet balance --datadir .canary
 canary wallet send <address> 1.25 --scheme falcon-512 --datadir .canary
 canary wallet migrate --datadir .canary
+canary wallet tokens --datadir .canary
+canary wallet issue-token "Blue Jay" JAY 1000 --datadir .canary
+canary wallet send-token <token-id> <address> 10 --datadir .canary
+canary wallet burn-token <token-id> 1 --datadir .canary
 ```
 
 `--scheme` is required when the wallet holds coins on more than one ladder scheme. One transaction cannot mix schemes.

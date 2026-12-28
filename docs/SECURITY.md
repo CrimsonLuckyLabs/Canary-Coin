@@ -46,3 +46,4 @@ Do not describe these dependencies as audited because they appear in this list.
 - The honeypot trips when its real key signs a spend. The holder of the mainnet secret can force that trip. A stolen secret can too. The devnet test spends the published test key. A node refuses to start mainnet when the public keys are missing, and it refuses to start if a test-only honeypot override is set.
 - SLH-DSA and ML-DSA are wired and tested for determinism, and the wallet can derive them. The devnet payment test spends with Falcon-512 only. An emergency SLH-DSA spend is covered by the consensus tests, not by the three-node test.
 - There is no audit, no bug bounty, and no claim of production readiness.
+- Native tokens are implemented and left inactive on every network. See [TOKENS.md](TOKENS.md). Until activation, upgraded nodes reject version 2 transactions. After a future activation, token rules still have no external audit.

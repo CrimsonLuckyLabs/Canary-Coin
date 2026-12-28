@@ -335,6 +335,8 @@ mod tests {
             outputs,
             lock_time: 0,
             extra: 0,
+            output_tokens: Vec::new(),
+            token_op: canary_consensus::TokenOp::Transfer,
         };
         let msg = sighash(&chain.genesis(), &tx, 0, entry.value, &entry.script);
         let sig = sign(from.scheme, &from.secret, &msg.0).unwrap();
@@ -734,5 +736,71 @@ mod tests {
         assert_eq!(full.tip(), loaded.chain.tip());
         assert_eq!(full.tip_work(), loaded.chain.tip_work());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restart_rebuilds_token_balances() {
+        use canary_consensus::{token_id, TokenHold, TokenOp, TOKEN_CARRIER_FEATHERS};
+
+        let mut params = NetworkParams::devnet();
+        params.tokens_activation_mtp_ms = Some(0);
+        let alice = key_at(1);
+        let backup = key_at(101);
+        let script = script_of(&alice, &backup);
+        let mut live = Chain::open(params.clone());
+        let time = live.tip_time() + params.target_spacing_ms;
+        let first = live.mine(script.clone(), 1, time, vec![], 48).unwrap();
+        connect(&mut live, first);
+        let (prev, entry) = live.unspent(&script)[0].clone();
+        let id = token_id(
+            &live.genesis(),
+            &prev.txid,
+            prev.vout,
+            "Disk",
+            "DISK",
+            8,
+            &script,
+        );
+        let mut issue = Tx {
+            version: 2,
+            inputs: vec![TxIn {
+                prev: prev.clone(),
+                sequence: 0,
+                witness: Witness::Empty,
+            }],
+            outputs: vec![
+                TxOut {
+                    value: TOKEN_CARRIER_FEATHERS,
+                    script: script.clone(),
+                },
+                TxOut {
+                    value: entry.value - TOKEN_CARRIER_FEATHERS - 20_000,
+                    script: script.clone(),
+                },
+            ],
+            lock_time: 0,
+            extra: 0,
+            output_tokens: vec![Some(TokenHold { id, amount: 8 }), None],
+            token_op: TokenOp::Issue {
+                name: "Disk".into(),
+                ticker: "DISK".into(),
+                supply: 8,
+            },
+        };
+        let msg = sighash(&live.genesis(), &issue, 0, entry.value, &entry.script);
+        let signature = sign(alice.scheme, &alice.secret, &msg.0).unwrap();
+        issue.inputs[0].witness = Witness::Standard {
+            scheme: alice.scheme,
+            public: alice.public.clone(),
+            signature,
+        };
+        let time = live.tip_time() + params.target_spacing_ms;
+        let block = live.mine(script.clone(), 2, time, vec![issue], 48).unwrap();
+        connect(&mut live, block);
+        assert_eq!(live.token_balance(&script, &id), 8);
+        let loaded = reload(&params, &live, "tokens");
+        assert_eq!(loaded.token_balance(&script, &id), 8);
+        assert_eq!(loaded.token(&id).unwrap().supply, 8);
+        assert_eq!(loaded.token(&id).unwrap().creator, script);
     }
 }

@@ -83,6 +83,8 @@ fn pay(
         outputs,
         lock_time: 0,
         extra: 0,
+        output_tokens: Vec::new(),
+        token_op: TokenOp::Transfer,
     };
     let msg = sighash(&chain.genesis(), &tx, 0, entry.value, &entry.script);
     if emergency {
@@ -607,6 +609,8 @@ fn txid_ignores_the_witness() {
         }],
         lock_time: 0,
         extra: 0,
+        output_tokens: Vec::new(),
+        token_op: TokenOp::Transfer,
     };
     let id = tx.txid();
     tx.inputs[0].witness = Witness::Empty;
@@ -843,6 +847,8 @@ fn null_genesis_output_cannot_be_spent() {
         }],
         lock_time: 0,
         extra: 0,
+        output_tokens: Vec::new(),
+        token_op: TokenOp::Transfer,
     };
     let _ = tx.txid();
     let block = {
