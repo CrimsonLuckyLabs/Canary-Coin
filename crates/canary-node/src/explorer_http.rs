@@ -60,6 +60,7 @@ fn handle(shared: Arc<Shared>, mut stream: TcpStream) -> Result<(), String> {
         "GET" if path == "/api/block" => block_json(&shared, query),
         "GET" if path == "/api/tokens" => (200, tokens_json(&shared)),
         "GET" if path == "/api/token" => token_json(&shared, query),
+        "GET" if path == "/api/contracts" => (200, contracts_json(&shared)),
         "GET" => (404, json!({"error": "Not found."}).to_string()),
         _ => (
             405,
@@ -135,6 +136,33 @@ fn tokens_json(shared: &Shared) -> String {
     json!({
         "tokens_active": chain.tokens_active(),
         "tokens": rows.iter().map(|record| explorer_token(&chain, record)).collect::<Vec<_>>(),
+    })
+    .to_string()
+}
+
+fn contracts_json(shared: &Shared) -> String {
+    let chain = shared.chain.lock().unwrap();
+    let mut rows = Vec::new();
+    for (op, entry) in chain.utxos() {
+        if !canary_consensus::contract_script_ok(&entry.script) {
+            continue;
+        }
+        let mut row = output_json(chain.params().hrp, &entry.script, entry.value);
+        row["txid"] = json!(hex::encode(op.txid.0));
+        row["vout"] = json!(op.vout);
+        row["height"] = json!(entry.height);
+        if let Some(hold) = &entry.token {
+            row["token"] = json!(hex::encode(hold.id.0));
+            row["token_amount"] = json!(hold.amount);
+        }
+        rows.push(row);
+        if rows.len() >= 50 {
+            break;
+        }
+    }
+    json!({
+        "contracts_active": chain.contracts_active(),
+        "contracts": rows,
     })
     .to_string()
 }
@@ -335,6 +363,9 @@ pub(crate) fn output_json(hrp: &str, script: &Script, feathers: u64) -> Value {
         Script::Treasury { .. } => (None, "treasury"),
         Script::Null => (None, "null"),
         Script::Note(_) => (None, "note"),
+        Script::Escrow { .. } => (None, "escrow"),
+        Script::Multi { .. } => (None, "multisig"),
+        Script::Swap { .. } => (None, "swap"),
     };
     let mut value = json!({
         "kind": kind,
@@ -350,6 +381,30 @@ pub(crate) fn output_json(hrp: &str, script: &Script, feathers: u64) -> Value {
             canary_consensus::TreasuryKind::Bounty => "bounty",
             canary_consensus::TreasuryKind::Ladder => "ladder",
         });
+    }
+    if let Script::Escrow {
+        timeout_height,
+        claim_height,
+        ..
+    } = script
+    {
+        value["timeout_height"] = json!(timeout_height);
+        value["claim_height"] = json!(claim_height);
+    }
+    if let Script::Multi { threshold, signers } = script {
+        value["threshold"] = json!(threshold);
+        value["signers"] = json!(signers.len());
+    }
+    if let Script::Swap {
+        offer_amount,
+        want_amount,
+        expiry_height,
+        ..
+    } = script
+    {
+        value["offer_amount"] = json!(offer_amount);
+        value["want_amount"] = json!(want_amount);
+        value["expiry_height"] = json!(expiry_height);
     }
     if let Script::Note(bytes) = script {
         value["note_hex"] = json!(hex::encode(bytes));

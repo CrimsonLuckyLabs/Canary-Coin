@@ -359,6 +359,112 @@ enum WalletCommand {
         #[arg(long)]
         rpc_port: Option<u16>,
     },
+    /// List open contracts this wallet can see.
+    Contracts {
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+    },
+    /// Lock CANARY in escrow for a buyer, seller, and arbiter.
+    CreateEscrow {
+        buyer: String,
+        seller: String,
+        arbiter: String,
+        amount: u64,
+        timeout_blocks: u32,
+        claim_blocks: u32,
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+    },
+    /// Lock CANARY in an M-of-N output.
+    CreateMulti {
+        threshold: u8,
+        amount: u64,
+        signers: Vec<String>,
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+    },
+    /// Offer CANARY or a token for the other asset.
+    CreateSwap {
+        offer_id: String,
+        offer_amount: u64,
+        want_id: String,
+        want_amount: u64,
+        expiry_blocks: u32,
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+    },
+    /// Release, refund, or claim an escrow.
+    SpendEscrow {
+        txid: String,
+        vout: u32,
+        action: String,
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+    },
+    /// Spend a multisig output to an address.
+    SpendMulti {
+        txid: String,
+        vout: u32,
+        to: String,
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+    },
+    /// Fill an open swap.
+    FillSwap {
+        txid: String,
+        vout: u32,
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+    },
+    /// Cancel a swap and recover the offer.
+    CancelSwap {
+        txid: String,
+        vout: u32,
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+    },
+    /// Add this wallet's signatures to a contract transaction.
+    SignContract {
+        hex: String,
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+    },
     /// Move coins to the next ladder scheme.
     Migrate {
         #[arg(long, default_value = ".canary")]
@@ -999,6 +1105,178 @@ fn run_wallet(command: WalletCommand) -> Result<(), String> {
             println!("{}", txid.as_str().unwrap_or(""));
             Ok(())
         }
+        WalletCommand::Contracts {
+            datadir,
+            network,
+            rpc_port,
+        } => {
+            let listed = rpc_wallet(&datadir, &network, rpc_port, "listcontracts", json!([]))?;
+            if listed["contracts_active"] != true {
+                println!("built-in contracts are not active on this network yet");
+            }
+            if let Some(rows) = listed["contracts"].as_array() {
+                if rows.is_empty() {
+                    println!("no contracts");
+                }
+                for row in rows {
+                    println!(
+                        "{}  {}:{}  {} feathers  {}  {}",
+                        row["kind"].as_str().unwrap_or(""),
+                        row["txid"].as_str().unwrap_or(""),
+                        row["vout"],
+                        row["feathers"],
+                        row["role"].as_str().unwrap_or(""),
+                        row["detail"].as_str().unwrap_or("")
+                    );
+                }
+            }
+            Ok(())
+        }
+        WalletCommand::CreateEscrow {
+            buyer,
+            seller,
+            arbiter,
+            amount,
+            timeout_blocks,
+            claim_blocks,
+            datadir,
+            network,
+            rpc_port,
+        } => {
+            let txid = rpc_wallet(
+                &datadir,
+                &network,
+                rpc_port,
+                "createescrow",
+                json!([buyer, seller, arbiter, amount, timeout_blocks, claim_blocks]),
+            )?;
+            println!("{}", txid.as_str().unwrap_or(""));
+            Ok(())
+        }
+        WalletCommand::CreateMulti {
+            threshold,
+            amount,
+            signers,
+            datadir,
+            network,
+            rpc_port,
+        } => {
+            let txid = rpc_wallet(
+                &datadir,
+                &network,
+                rpc_port,
+                "createmulti",
+                json!([threshold, signers, amount]),
+            )?;
+            println!("{}", txid.as_str().unwrap_or(""));
+            Ok(())
+        }
+        WalletCommand::CreateSwap {
+            offer_id,
+            offer_amount,
+            want_id,
+            want_amount,
+            expiry_blocks,
+            datadir,
+            network,
+            rpc_port,
+        } => {
+            let txid = rpc_wallet(
+                &datadir,
+                &network,
+                rpc_port,
+                "createswap",
+                json!([offer_id, offer_amount, want_id, want_amount, expiry_blocks]),
+            )?;
+            println!("{}", txid.as_str().unwrap_or(""));
+            Ok(())
+        }
+        WalletCommand::SpendEscrow {
+            txid,
+            vout,
+            action,
+            datadir,
+            network,
+            rpc_port,
+        } => {
+            let sent = rpc_wallet(
+                &datadir,
+                &network,
+                rpc_port,
+                "spendescrow",
+                json!([txid, vout, action]),
+            )?;
+            println!("{}", sent.as_str().unwrap_or(""));
+            Ok(())
+        }
+        WalletCommand::SpendMulti {
+            txid,
+            vout,
+            to,
+            datadir,
+            network,
+            rpc_port,
+        } => {
+            let sent = rpc_wallet(
+                &datadir,
+                &network,
+                rpc_port,
+                "spendmulti",
+                json!([txid, vout, to]),
+            )?;
+            println!("{}", sent.as_str().unwrap_or(""));
+            Ok(())
+        }
+        WalletCommand::FillSwap {
+            txid,
+            vout,
+            datadir,
+            network,
+            rpc_port,
+        } => {
+            let sent = rpc_wallet(
+                &datadir,
+                &network,
+                rpc_port,
+                "fillswap",
+                json!([txid, vout]),
+            )?;
+            println!("{}", sent.as_str().unwrap_or(""));
+            Ok(())
+        }
+        WalletCommand::CancelSwap {
+            txid,
+            vout,
+            datadir,
+            network,
+            rpc_port,
+        } => {
+            let sent = rpc_wallet(
+                &datadir,
+                &network,
+                rpc_port,
+                "cancelswap",
+                json!([txid, vout]),
+            )?;
+            println!("{}", sent.as_str().unwrap_or(""));
+            Ok(())
+        }
+        WalletCommand::SignContract {
+            hex,
+            datadir,
+            network,
+            rpc_port,
+        } => {
+            let signed = rpc_wallet(
+                &datadir,
+                &network,
+                rpc_port,
+                "signcontract",
+                json!([hex]),
+            )?;
+            println!("{}", signed.as_str().unwrap_or(""));
+            Ok(())
+        }
         WalletCommand::Migrate {
             datadir,
             network,
@@ -1255,6 +1533,15 @@ pub fn parse_cli_for_tests(args: &[&str]) -> Result<String, String> {
             WalletCommand::IssueToken { .. } => "wallet issue-token".into(),
             WalletCommand::SendToken { .. } => "wallet send-token".into(),
             WalletCommand::BurnToken { .. } => "wallet burn-token".into(),
+            WalletCommand::Contracts { .. } => "wallet contracts".into(),
+            WalletCommand::CreateEscrow { .. } => "wallet create-escrow".into(),
+            WalletCommand::CreateMulti { .. } => "wallet create-multi".into(),
+            WalletCommand::CreateSwap { .. } => "wallet create-swap".into(),
+            WalletCommand::SpendEscrow { .. } => "wallet spend-escrow".into(),
+            WalletCommand::SpendMulti { .. } => "wallet spend-multi".into(),
+            WalletCommand::FillSwap { .. } => "wallet fill-swap".into(),
+            WalletCommand::CancelSwap { .. } => "wallet cancel-swap".into(),
+            WalletCommand::SignContract { .. } => "wallet sign-contract".into(),
         },
         Command::Status { .. } => "status".into(),
         Command::Peers { .. } => "peers".into(),

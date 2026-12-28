@@ -157,7 +157,7 @@ pub fn token_supply_ok(supply: u64) -> bool {
 /// transfer cannot lock tokens where nobody can move them, except by the
 /// explicit burn.
 pub fn token_script_ok(script: &Script) -> bool {
-    matches!(script, Script::PayToKey { .. } | Script::Vault { .. })
+    crate::contracts::spendable_script_ok(script)
 }
 
 pub fn encode_token_trailer(tx: &Tx, out: &mut Vec<u8>) {

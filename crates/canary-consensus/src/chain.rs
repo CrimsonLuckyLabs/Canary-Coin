@@ -155,6 +155,46 @@ impl Chain {
             .tokens_active_after_mtp(self.tip_median_time_past())
     }
 
+    /// True when the next block on the tip may carry contract outputs.
+    pub fn contracts_active(&self) -> bool {
+        self.params
+            .contracts_active_after_mtp(self.tip_median_time_past())
+    }
+
+    /// Check one input's witness, including contract covenants.
+    pub fn check_input(
+        &self,
+        tx: &Tx,
+        entry: &UtxoEntry,
+        witness: &Witness,
+        sighash: &Hash,
+        height: u64,
+    ) -> Result<(), Error> {
+        if crate::contracts::contract_script_ok(&entry.script) {
+            if !self.contracts_active() {
+                return Err(Error::Tx);
+            }
+            return crate::contracts::check_contract_input(
+                tx,
+                &entry.script,
+                entry.value,
+                &entry.token,
+                witness,
+                sighash,
+                height,
+                &self.canary,
+                &self.params,
+            );
+        }
+        check_witness(
+            &entry.script,
+            witness,
+            sighash,
+            &self.canary,
+            &self.params,
+        )
+    }
+
     /// Token rules for one transaction whose inputs are already resolved.
     /// The mempool uses this with chain outputs and earlier mempool outputs.
     pub fn check_tx_tokens(&self, tx: &Tx, inputs: &[UtxoEntry]) -> Result<(), Error> {
@@ -174,6 +214,45 @@ impl Chain {
             return Err(Error::Tx);
         }
         self.check_tokens(tx, &resolved, &HashMap::new(), self.height().saturating_add(1))
+    }
+
+    /// Creation checks for contract outputs. Spends are checked with [`Self::check_input`].
+    pub fn check_tx_contracts(&self, tx: &Tx, height: u64) -> Result<(), Error> {
+        let contracts_on = self.contracts_active();
+        for (vout, out) in tx.outputs.iter().enumerate() {
+            if !crate::contracts::contract_script_ok(&out.script) {
+                continue;
+            }
+            if !contracts_on || !crate::contracts::contract_create_ok(&out.script, height) {
+                return Err(Error::Tx);
+            }
+            if let Script::Swap {
+                offer_id,
+                offer_amount,
+                ..
+            } = &out.script
+            {
+                let hold = tx.output_token(vout);
+                let offered = if offer_id.is_zero() {
+                    hold.is_none() && out.value == *offer_amount
+                } else {
+                    hold.is_some_and(|hold| hold.id == *offer_id && hold.amount == *offer_amount)
+                };
+                if !offered {
+                    return Err(Error::Tx);
+                }
+            }
+        }
+        if !contracts_on
+            && tx.inputs.iter().any(|input| {
+                self.utxo
+                    .get(&input.prev)
+                    .is_some_and(|entry| crate::contracts::contract_script_ok(&entry.script))
+            })
+        {
+            return Err(Error::Tx);
+        }
+        Ok(())
     }
 
     /// Sum of `id` held by `script` in the confirmed UTXO set.
@@ -248,6 +327,13 @@ impl Chain {
 
     pub fn canary(&self) -> &CanaryState {
         &self.canary
+    }
+
+    /// Test-only: disable a primary scheme so backup spends can be checked
+    /// without mining a honeypot trip.
+    #[cfg(test)]
+    pub fn disable_scheme_for_tests(&mut self, scheme: SchemeId) {
+        self.canary.disabled[scheme as u8 as usize] = true;
     }
 
     pub fn block(&self, hash: &Hash) -> Option<&Block> {
@@ -387,6 +473,8 @@ impl Chain {
                 true,
                 self.params
                     .tokens_active_after_mtp(median_time_past(&view.recent)),
+                self.params
+                    .contracts_active_after_mtp(median_time_past(&view.recent)),
             )?
         };
         let fee = delta.fee;
@@ -837,7 +925,13 @@ impl Chain {
                 return Err(Error::Tx);
             }
         }
-        let mut delta = self.simulate(&block.txs[1..], height, check_sigs, self.tokens_active())?;
+        let mut delta = self.simulate(
+            &block.txs[1..],
+            height,
+            check_sigs,
+            self.tokens_active(),
+            self.contracts_active(),
+        )?;
         let (winner, bounty, ladder) = split_subsidy(self.params.subsidy(height));
         let paid = winner.checked_add(delta.fee).ok_or(Error::Coinbase)?;
         let cb = &block.txs[0];
@@ -895,6 +989,7 @@ impl Chain {
         height: u64,
         check_sigs: bool,
         tokens_on: bool,
+        contracts_on: bool,
     ) -> Result<Delta, Error> {
         let mut spent_mark = HashSet::new();
         let mut created: HashMap<OutPoint, UtxoEntry> = HashMap::new();
@@ -938,14 +1033,31 @@ impl Chain {
                     return Err(Error::Immature);
                 }
                 let msg = sighash(&self.genesis, tx, index, entry.value, &entry.script);
+                if crate::contracts::contract_script_ok(&entry.script) && !contracts_on {
+                    return Err(Error::Tx);
+                }
                 if check_sigs {
-                    check_witness(
-                        &entry.script,
-                        &input.witness,
-                        &msg,
-                        &self.canary,
-                        &self.params,
-                    )?;
+                    if crate::contracts::contract_script_ok(&entry.script) {
+                        crate::contracts::check_contract_input(
+                            tx,
+                            &entry.script,
+                            entry.value,
+                            &entry.token,
+                            &input.witness,
+                            &msg,
+                            height,
+                            &self.canary,
+                            &self.params,
+                        )?;
+                    } else {
+                        check_witness(
+                            &entry.script,
+                            &input.witness,
+                            &msg,
+                            &self.canary,
+                            &self.params,
+                        )?;
+                    }
                     if let Script::Honeypot { scheme } = entry.script {
                         tripped[scheme as u8 as usize] = true;
                     }
@@ -1009,6 +1121,29 @@ impl Chain {
                 let _ = op;
             }
             for (vout, out) in tx.outputs.iter().enumerate() {
+                if crate::contracts::contract_script_ok(&out.script) {
+                    if !contracts_on || !crate::contracts::contract_create_ok(&out.script, height) {
+                        return Err(Error::Tx);
+                    }
+                    if let Script::Swap {
+                        offer_id,
+                        offer_amount,
+                        ..
+                    } = &out.script
+                    {
+                        let hold = tx.output_token(vout);
+                        let offered = if offer_id.is_zero() {
+                            hold.is_none() && out.value == *offer_amount
+                        } else {
+                            hold.is_some_and(|hold| {
+                                hold.id == *offer_id && hold.amount == *offer_amount
+                            })
+                        };
+                        if !offered {
+                            return Err(Error::Tx);
+                        }
+                    }
+                }
                 let op = OutPoint {
                     txid,
                     vout: vout as u32,
@@ -1227,6 +1362,9 @@ impl Chain {
                     return Err(Error::Tx);
                 }
                 let creator = &resolved[0].1.script;
+                if !matches!(creator, Script::PayToKey { .. } | Script::Vault { .. }) {
+                    return Err(Error::Tx);
+                }
                 let id = token_id(
                     &self.genesis,
                     &tx.inputs[0].prev.txid,

@@ -10,7 +10,9 @@
 //! the balance, and spend.
 
 use canary_consensus::{
-    sighash, Chain, OutPoint, Script, Tx, TxIn, TxOut, UtxoEntry, Witness, MAX_TX_BYTES,
+    sighash, Chain, OutPoint, Party, PartyAuth, Script, Tx, TxIn, TxOut, UtxoEntry, Witness,
+    ESCROW_CLAIM, ESCROW_REFUND, ESCROW_RELEASE, MAX_MULTI_SIGNERS, MAX_TX_BYTES,
+    MULTI_SPEND, SWAP_CANCEL, SWAP_FILL,
 };
 use canary_crypto::{
     address_for, backup_hash, decode_address, decrypt_blob, encrypt_blob, keygen, max_sig_len,
@@ -1514,6 +1516,829 @@ impl Wallet {
         }
         Err(WalletError::Message("fee did not settle".into()))
     }
+
+    /// Open contracts this wallet can act on, plus open swaps anyone can fill.
+    pub fn list_contracts(&self, chain: &Chain) -> Vec<ContractView> {
+        let owned: HashSet<Script> = self.meta.known.iter().map(script_of).collect();
+        let mut rows = Vec::new();
+        for (op, entry) in chain.utxos() {
+            if !canary_consensus::contract_script_ok(&entry.script) {
+                continue;
+            }
+            let involved = contract_parties(&entry.script)
+                .iter()
+                .any(|party| owned.contains(&party.payout_script()));
+            let open_swap = matches!(entry.script, Script::Swap { .. });
+            if !involved && !open_swap {
+                continue;
+            }
+            rows.push(ContractView::from_utxo(chain, op, entry, &owned));
+        }
+        rows.sort_by(|a, b| b.height.cmp(&a.height).then(a.txid.cmp(&b.txid)));
+        rows.truncate(100);
+        rows
+    }
+
+    /// Lock `amount` feathers, and optional tokens, in an escrow.
+    pub fn create_escrow(
+        &mut self,
+        chain: &Chain,
+        buyer: &str,
+        seller: &str,
+        arbiter: &str,
+        amount: u64,
+        token: Option<(Hash, u64)>,
+        timeout_blocks: u32,
+        claim_blocks: u32,
+        skip: &HashSet<OutPoint>,
+    ) -> Result<Tx, WalletError> {
+        self.require_contracts(chain)?;
+        if amount == 0 {
+            return Err(WalletError::Message("amount must be positive".into()));
+        }
+        let buyer = party_from_address(buyer)?;
+        let seller = party_from_address(seller)?;
+        let arbiter = party_from_address(arbiter)?;
+        let height = chain.height().saturating_add(1);
+        let timeout_height = height
+            .saturating_add(u64::from(timeout_blocks))
+            .min(u32::MAX as u64) as u32;
+        let claim_height = u64::from(timeout_height)
+            .saturating_add(u64::from(claim_blocks))
+            .min(u32::MAX as u64) as u32;
+        let script = Script::Escrow {
+            buyer,
+            seller,
+            arbiter,
+            timeout_height,
+            claim_height,
+        };
+        if !canary_consensus::contract_create_ok(&script, height) {
+            return Err(WalletError::Message(
+                "escrow parties must be distinct and the timeout must fit the contract lifetime"
+                    .into(),
+            ));
+        }
+        self.fund_contract(chain, script, amount, token, skip)
+    }
+
+    /// Lock `amount` feathers in an M-of-N output. Signers are stored in canonical order.
+    pub fn create_multi(
+        &mut self,
+        chain: &Chain,
+        threshold: u8,
+        signers: &[String],
+        amount: u64,
+        token: Option<(Hash, u64)>,
+        skip: &HashSet<OutPoint>,
+    ) -> Result<Tx, WalletError> {
+        self.require_contracts(chain)?;
+        if amount == 0 {
+            return Err(WalletError::Message("amount must be positive".into()));
+        }
+        if signers.len() < 2 || signers.len() > MAX_MULTI_SIGNERS {
+            return Err(WalletError::Message("multisig needs 2 to 5 signers".into()));
+        }
+        let mut parties = Vec::new();
+        for address in signers {
+            parties.push(party_from_address(address)?);
+        }
+        parties.sort_by_key(|party| {
+            let mut raw = Vec::new();
+            party.encode(&mut raw);
+            raw
+        });
+        let script = Script::Multi {
+            threshold,
+            signers: parties,
+        };
+        if !canary_consensus::contract_create_ok(&script, chain.height().saturating_add(1)) {
+            return Err(WalletError::Message(
+                "multisig signers must be distinct and the threshold must fit".into(),
+            ));
+        }
+        self.fund_contract(chain, script, amount, token, skip)
+    }
+
+    /// Offer CANARY or tokens in exchange for the other asset.
+    pub fn create_swap(
+        &mut self,
+        chain: &Chain,
+        offer_id: Option<Hash>,
+        offer_amount: u64,
+        want_id: Option<Hash>,
+        want_amount: u64,
+        expiry_blocks: u32,
+        skip: &HashSet<OutPoint>,
+    ) -> Result<Tx, WalletError> {
+        self.require_contracts(chain)?;
+        if offer_id.is_some() && !chain.tokens_active() {
+            return Err(WalletError::Message(
+                "native tokens are not active on this network yet".into(),
+            ));
+        }
+        if want_id.is_some() && !chain.tokens_active() {
+            return Err(WalletError::Message(
+                "native tokens are not active on this network yet".into(),
+            ));
+        }
+        let maker_script = self
+            .meta
+            .known
+            .first()
+            .map(script_of)
+            .ok_or_else(|| WalletError::Message("wallet has no address".into()))?;
+        let maker = Party::from_script(&maker_script)
+            .ok_or_else(|| WalletError::Message("maker".into()))?;
+        let height = chain.height().saturating_add(1);
+        let expiry_height = height
+            .saturating_add(u64::from(expiry_blocks))
+            .min(u32::MAX as u64) as u32;
+        let offer = offer_id.unwrap_or_else(Hash::zero);
+        let want = want_id.unwrap_or_else(Hash::zero);
+        let script = Script::Swap {
+            maker,
+            offer_id: offer,
+            offer_amount,
+            want_id: want,
+            want_amount,
+            expiry_height,
+        };
+        if !canary_consensus::contract_create_ok(&script, height) {
+            return Err(WalletError::Message(
+                "swap assets must differ and the expiry must fit the contract lifetime".into(),
+            ));
+        }
+        let lock_value = if offer.is_zero() {
+            offer_amount
+        } else {
+            canary_consensus::TOKEN_CARRIER_FEATHERS
+        };
+        let token = if offer.is_zero() {
+            None
+        } else {
+            Some((offer, offer_amount))
+        };
+        self.fund_contract(chain, script, lock_value, token, skip)
+    }
+
+    /// Spend an escrow. Signs every role this wallet owns. A missing signature
+    /// is left for `signcontract` on another wallet.
+    pub fn spend_escrow(
+        &mut self,
+        chain: &Chain,
+        txid: Hash,
+        vout: u32,
+        action: &str,
+        skip: &HashSet<OutPoint>,
+    ) -> Result<Tx, WalletError> {
+        self.require_contracts(chain)?;
+        let op = OutPoint { txid, vout };
+        let entry = chain
+            .utxo(&op)
+            .cloned()
+            .ok_or_else(|| WalletError::Message("unknown escrow".into()))?;
+        let Script::Escrow { buyer, seller, .. } = &entry.script else {
+            return Err(WalletError::Message("not an escrow".into()));
+        };
+        let (code, dest) = match action {
+            "release" => (ESCROW_RELEASE, seller.payout_script()),
+            "refund" => (ESCROW_REFUND, buyer.payout_script()),
+            "claim" => (ESCROW_CLAIM, seller.payout_script()),
+            _ => return Err(WalletError::Message("action must be release, refund, or claim".into())),
+        };
+        self.spend_locked(chain, op, entry, dest, code, skip)
+    }
+
+    /// Spend a multisig output to `address`. Signs every signer this wallet owns.
+    pub fn spend_multi(
+        &mut self,
+        chain: &Chain,
+        txid: Hash,
+        vout: u32,
+        address: &str,
+        skip: &HashSet<OutPoint>,
+    ) -> Result<Tx, WalletError> {
+        self.require_contracts(chain)?;
+        let dest = script_from_address(address)?;
+        let op = OutPoint { txid, vout };
+        let entry = chain
+            .utxo(&op)
+            .cloned()
+            .ok_or_else(|| WalletError::Message("unknown multisig".into()))?;
+        if !matches!(entry.script, Script::Multi { .. }) {
+            return Err(WalletError::Message("not a multisig output".into()));
+        }
+        self.spend_locked(chain, op, entry, dest, MULTI_SPEND, skip)
+    }
+
+    /// Fill an open swap by paying the maker the wanted asset.
+    pub fn fill_swap(
+        &mut self,
+        chain: &Chain,
+        txid: Hash,
+        vout: u32,
+        skip: &HashSet<OutPoint>,
+    ) -> Result<Tx, WalletError> {
+        self.require_contracts(chain)?;
+        let op = OutPoint { txid, vout };
+        let entry = chain
+            .utxo(&op)
+            .cloned()
+            .ok_or_else(|| WalletError::Message("unknown swap".into()))?;
+        let Script::Swap {
+            maker,
+            offer_id,
+            want_id,
+            want_amount,
+            expiry_height,
+            ..
+        } = &entry.script
+        else {
+            return Err(WalletError::Message("not a swap".into()));
+        };
+        if chain.height().saturating_add(1) >= u64::from(*expiry_height) {
+            return Err(WalletError::Message("this swap has expired".into()));
+        }
+        let receive = self
+            .meta
+            .known
+            .first()
+            .map(script_of)
+            .ok_or_else(|| WalletError::Message("wallet has no address".into()))?;
+        let mut payments = Vec::new();
+        if want_id.is_zero() {
+            payments.push((maker.payout_script(), *want_amount, None));
+        } else {
+            payments.push((
+                maker.payout_script(),
+                canary_consensus::TOKEN_CARRIER_FEATHERS,
+                Some(canary_consensus::TokenHold {
+                    id: *want_id,
+                    amount: *want_amount,
+                }),
+            ));
+        }
+        if offer_id.is_zero() {
+            payments.push((receive, entry.value, None));
+        } else {
+            let hold = entry
+                .token
+                .clone()
+                .ok_or_else(|| WalletError::Message("swap is missing its token offer".into()))?;
+            payments.push((
+                receive,
+                entry.value.max(canary_consensus::TOKEN_CARRIER_FEATHERS),
+                Some(hold),
+            ));
+        }
+        let mut inputs = vec![(op, entry.clone(), None)];
+        if !want_id.is_zero() {
+            let (token_inputs, have) = self.gather_token(chain, want_id, *want_amount, skip)?;
+            if have < *want_amount {
+                return Err(WalletError::Funds);
+            }
+            let change = have - *want_amount;
+            if change > 0 {
+                payments.push((
+                    token_inputs[0].1.script.clone(),
+                    canary_consensus::TOKEN_CARRIER_FEATHERS,
+                    Some(canary_consensus::TokenHold {
+                        id: *want_id,
+                        amount: change,
+                    }),
+                ));
+            }
+            for (prev, spent, known) in token_inputs {
+                inputs.push((prev, spent, Some(known)));
+            }
+        }
+        let need = payments
+            .iter()
+            .try_fold(0u64, |acc, (_, value, _)| acc.checked_add(*value))
+            .ok_or(WalletError::Funds)?
+            .saturating_add(100_000);
+        let fee_inputs = self.gather(chain, None, need, skip)?;
+        for (prev, spent, known) in fee_inputs {
+            if inputs.iter().any(|(seen, _, _)| seen == &prev) {
+                continue;
+            }
+            inputs.push((prev, spent, Some(known)));
+        }
+        self.finish_contract(chain, inputs, payments, SWAP_FILL, true)
+    }
+
+    /// Cancel a swap and return the offered asset to the maker.
+    pub fn cancel_swap(
+        &mut self,
+        chain: &Chain,
+        txid: Hash,
+        vout: u32,
+        skip: &HashSet<OutPoint>,
+    ) -> Result<Tx, WalletError> {
+        self.require_contracts(chain)?;
+        let op = OutPoint { txid, vout };
+        let entry = chain
+            .utxo(&op)
+            .cloned()
+            .ok_or_else(|| WalletError::Message("unknown swap".into()))?;
+        let Script::Swap { maker, offer_id, offer_amount, .. } = &entry.script else {
+            return Err(WalletError::Message("not a swap".into()));
+        };
+        if self.known_for_party(maker).is_none() {
+            return Err(WalletError::Message("only the maker can cancel this swap".into()));
+        }
+        let dest = maker.payout_script();
+        let _ = (offer_id, offer_amount);
+        self.spend_locked(chain, op, entry, dest, SWAP_CANCEL, skip)
+    }
+
+    /// Add this wallet's contract signatures to a transaction built elsewhere.
+    pub fn sign_contract(&mut self, chain: &Chain, raw_hex: &str) -> Result<Tx, WalletError> {
+        self.require_contracts(chain)?;
+        let bytes = hex::decode(raw_hex.trim()).map_err(|e| WalletError::Message(e.to_string()))?;
+        let mut tx = Tx::decode(&bytes).map_err(|_| WalletError::Message("bad transaction".into()))?;
+        for index in 0..tx.inputs.len() {
+            let prev = tx.inputs[index].prev.clone();
+            let empty = matches!(tx.inputs[index].witness, Witness::Empty);
+            let entry = chain
+                .utxo(&prev)
+                .cloned()
+                .ok_or_else(|| WalletError::Message("input is not unspent".into()))?;
+            if canary_consensus::contract_script_ok(&entry.script) {
+                continue;
+            }
+            if empty {
+                if let Some(known) = self.known_for_script(&entry.script) {
+                    let msg = sighash(&chain.genesis(), &tx, index, entry.value, &entry.script);
+                    tx.inputs[index].witness = self.sign_plain(chain, &known, &msg)?;
+                }
+            }
+        }
+        self.attach_contract_auths(chain, &mut tx)?;
+        Ok(tx)
+    }
+
+    fn require_contracts(&self, chain: &Chain) -> Result<(), WalletError> {
+        if !chain.contracts_active() {
+            return Err(WalletError::Message(
+                "built-in contracts are not active on this network yet".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn fund_contract(
+        &mut self,
+        chain: &Chain,
+        script: Script,
+        amount: u64,
+        token: Option<(Hash, u64)>,
+        skip: &HashSet<OutPoint>,
+    ) -> Result<Tx, WalletError> {
+        let mut payments = Vec::new();
+        let mut inputs = Vec::new();
+        if let Some((id, units)) = token {
+            if !chain.tokens_active() {
+                return Err(WalletError::Message(
+                    "native tokens are not active on this network yet".into(),
+                ));
+            }
+            let (token_inputs, have) = self.gather_token(chain, &id, units, skip)?;
+            if have < units {
+                return Err(WalletError::Funds);
+            }
+            let change = have - units;
+            let lock_value = amount.max(canary_consensus::TOKEN_CARRIER_FEATHERS);
+            payments.push((
+                script,
+                lock_value,
+                Some(canary_consensus::TokenHold { id, amount: units }),
+            ));
+            if change > 0 {
+                payments.push((
+                    token_inputs[0].1.script.clone(),
+                    canary_consensus::TOKEN_CARRIER_FEATHERS,
+                    Some(canary_consensus::TokenHold { id, amount: change }),
+                ));
+            }
+            for (prev, entry, known) in token_inputs {
+                inputs.push((prev, entry, Some(known)));
+            }
+            let fee_inputs = self.gather(chain, None, lock_value.saturating_add(100_000), skip)?;
+            for (prev, entry, known) in fee_inputs {
+                if inputs.iter().any(|(seen, _, _)| seen == &prev) {
+                    continue;
+                }
+                inputs.push((prev, entry, Some(known)));
+            }
+            return self.finish_contract(chain, inputs, payments, 0, false);
+        }
+        let gathered = self.gather(chain, None, amount.saturating_add(100_000), skip)?;
+        for (prev, entry, known) in gathered {
+            inputs.push((prev, entry, Some(known)));
+        }
+        payments.push((script, amount, None));
+        self.finish_contract(chain, inputs, payments, 0, false)
+    }
+
+    fn spend_locked(
+        &mut self,
+        chain: &Chain,
+        op: OutPoint,
+        entry: UtxoEntry,
+        dest: Script,
+        action: u8,
+        skip: &HashSet<OutPoint>,
+    ) -> Result<Tx, WalletError> {
+        let mut payments = vec![(dest, entry.value, entry.token.clone())];
+        if entry.token.is_some() && entry.value < canary_consensus::TOKEN_CARRIER_FEATHERS {
+            return Err(WalletError::Message("token carrier is missing".into()));
+        }
+        let mut inputs = vec![(op, entry.clone(), None)];
+        let fee_inputs = self.gather(chain, None, 100_000, skip)?;
+        for (prev, spent, known) in fee_inputs {
+            inputs.push((prev, spent, Some(known)));
+        }
+        let needs_tokens = entry.token.is_some();
+        let _ = &mut payments;
+        self.finish_contract(chain, inputs, payments, action, needs_tokens)
+    }
+
+    fn finish_contract(
+        &mut self,
+        chain: &Chain,
+        inputs: Vec<(OutPoint, UtxoEntry, Option<Known>)>,
+        payments: Vec<(Script, u64, Option<canary_consensus::TokenHold>)>,
+        action: u8,
+        force_v2: bool,
+    ) -> Result<Tx, WalletError> {
+        if inputs.is_empty() {
+            return Err(WalletError::Funds);
+        }
+        let version = if force_v2
+            || payments.iter().any(|(_, _, hold)| hold.is_some())
+            || inputs.iter().any(|(_, entry, _)| entry.token.is_some())
+        {
+            2
+        } else {
+            1
+        };
+        if version == 2 && !chain.tokens_active() {
+            return Err(WalletError::Message(
+                "native tokens are not active on this network yet".into(),
+            ));
+        }
+        let sum: u64 = inputs
+            .iter()
+            .try_fold(0u64, |acc, (_, entry, _)| acc.checked_add(entry.value))
+            .ok_or(WalletError::Funds)?;
+        let pay: u64 = payments
+            .iter()
+            .try_fold(0u64, |acc, (_, value, _)| acc.checked_add(*value))
+            .ok_or(WalletError::Funds)?;
+        let rate = chain.params().relay_fee_feathers_per_byte;
+        let change_index = self.meta.next_change;
+        self.meta.next_change = self.meta.next_change.saturating_add(1);
+        let scheme = inputs
+            .iter()
+            .find_map(|(_, _, known)| known.as_ref().map(|known| known.scheme))
+            .and_then(SchemeId::from_u8)
+            .unwrap_or(SchemeId::Falcon512);
+        let change_known = self.known_hd(scheme, HD_CHANGE, change_index, "change")?;
+        let change_script = script_of(&change_known);
+        let mut fee = fee_feathers(1_200, rate).unwrap_or(1_200);
+        for _ in 0..8 {
+            if sum < pay.saturating_add(fee) {
+                return Err(WalletError::Funds);
+            }
+            let change = sum - pay - fee;
+            let mut outputs = Vec::new();
+            let mut holds = Vec::new();
+            for (script, value, hold) in &payments {
+                outputs.push(TxOut {
+                    value: *value,
+                    script: script.clone(),
+                });
+                holds.push(hold.clone());
+            }
+            if change > 0 {
+                outputs.push(TxOut {
+                    value: change,
+                    script: change_script.clone(),
+                });
+                holds.push(None);
+            }
+            let mut tx = Tx {
+                version,
+                inputs: inputs
+                    .iter()
+                    .map(|(op, _, _)| TxIn {
+                        prev: op.clone(),
+                        sequence: 0,
+                        witness: Witness::Empty,
+                    })
+                    .collect(),
+                outputs,
+                lock_time: 0,
+                extra: 0,
+                output_tokens: if version == 2 { holds } else { Vec::new() },
+                token_op: canary_consensus::TokenOp::Transfer,
+            };
+            for (index, (_, entry, known)) in inputs.iter().enumerate() {
+                if canary_consensus::contract_script_ok(&entry.script) {
+                    tx.inputs[index].witness = Witness::Contract {
+                        action,
+                        auths: Vec::new(),
+                    };
+                    continue;
+                }
+                let known = known
+                    .as_ref()
+                    .ok_or_else(|| WalletError::Message("missing key".into()))?;
+                let msg = sighash(&chain.genesis(), &tx, index, entry.value, &entry.script);
+                tx.inputs[index].witness = self.sign_plain(chain, known, &msg)?;
+            }
+            self.attach_contract_auths(chain, &mut tx)?;
+            let size = tx.encode().len();
+            if size > MAX_TX_BYTES {
+                return Err(too_large(inputs.len()));
+            }
+            let need = fee_feathers(size as u64, rate).unwrap_or(fee);
+            let paid = sum
+                - tx.outputs
+                    .iter()
+                    .map(|o| o.value)
+                    .fold(0u64, u64::saturating_add);
+            if paid >= need {
+                if change > 0 {
+                    self.meta.known.push(change_known);
+                }
+                return Ok(tx);
+            }
+            fee = need;
+        }
+        Err(WalletError::Message("fee did not settle".into()))
+    }
+
+    fn attach_contract_auths(&mut self, chain: &Chain, tx: &mut Tx) -> Result<(), WalletError> {
+        for index in 0..tx.inputs.len() {
+            let entry = chain
+                .utxo(&tx.inputs[index].prev)
+                .cloned()
+                .ok_or_else(|| WalletError::Message("input is not unspent".into()))?;
+            if !canary_consensus::contract_script_ok(&entry.script) {
+                continue;
+            }
+            let action = match &tx.inputs[index].witness {
+                Witness::Contract { action, .. } => *action,
+                Witness::Empty => default_action(&entry.script),
+                _ => return Err(WalletError::Message("contract input needs a contract witness".into())),
+            };
+            if matches!(entry.script, Script::Swap { .. }) && action == SWAP_FILL {
+                tx.inputs[index].witness = Witness::Contract {
+                    action,
+                    auths: Vec::new(),
+                };
+                continue;
+            }
+            let msg = sighash(&chain.genesis(), tx, index, entry.value, &entry.script);
+            let mut auths = match &tx.inputs[index].witness {
+                Witness::Contract { auths, .. } => auths.clone(),
+                _ => Vec::new(),
+            };
+            for (role, party) in roles_for(&entry.script, action) {
+                if auths.iter().any(|auth| auth.role == role) {
+                    continue;
+                }
+                let Some(known) = self.known_for_party(&party) else {
+                    continue;
+                };
+                auths.push(self.sign_party(chain, &known, &party, role, &msg)?);
+            }
+            auths.sort_by_key(|auth| auth.role);
+            tx.inputs[index].witness = Witness::Contract { action, auths };
+        }
+        Ok(())
+    }
+
+    fn sign_plain(
+        &mut self,
+        chain: &Chain,
+        known: &Known,
+        msg: &Hash,
+    ) -> Result<Witness, WalletError> {
+        let scheme =
+            SchemeId::from_u8(known.scheme).ok_or_else(|| WalletError::Message("scheme".into()))?;
+        let emergency = chain.canary().disabled[scheme as u8 as usize]
+            || chain.canary().tripped[scheme as u8 as usize];
+        if emergency {
+            if !backup_allowed(chain, scheme) {
+                return Err(WalletError::NotRed);
+            }
+            let backup = self.keypair(SchemeId::SlhDsaShake128s, known.index, known.hd_chain)?;
+            let sig = sign(SchemeId::SlhDsaShake128s, &backup.secret, &msg.0)
+                .map_err(|e| WalletError::Message(e.to_string()))?;
+            Ok(Witness::Emergency {
+                public: backup.public.clone(),
+                signature: sig,
+            })
+        } else {
+            let key = self.keypair(scheme, known.index, known.hd_chain)?;
+            let sig = sign(scheme, &key.secret, &msg.0)
+                .map_err(|e| WalletError::Message(e.to_string()))?;
+            Ok(Witness::Standard {
+                scheme,
+                public: key.public.clone(),
+                signature: sig,
+            })
+        }
+    }
+
+    fn sign_party(
+        &mut self,
+        chain: &Chain,
+        known: &Known,
+        party: &Party,
+        role: u8,
+        msg: &Hash,
+    ) -> Result<PartyAuth, WalletError> {
+        match party {
+            Party::Vault { .. } => {
+                let key = self.keypair(SchemeId::SlhDsaShake128s, known.index, known.hd_chain)?;
+                let sig = sign(SchemeId::SlhDsaShake128s, &key.secret, &msg.0)
+                    .map_err(|e| WalletError::Message(e.to_string()))?;
+                Ok(PartyAuth {
+                    role,
+                    emergency: false,
+                    scheme: SchemeId::SlhDsaShake128s,
+                    public: key.public.clone(),
+                    signature: sig,
+                })
+            }
+            Party::PayToKey { scheme, .. } => {
+                let emergency = chain.canary().disabled[*scheme as u8 as usize]
+                    || chain.canary().tripped[*scheme as u8 as usize];
+                if emergency {
+                    if !backup_allowed(chain, *scheme) {
+                        return Err(WalletError::NotRed);
+                    }
+                    let backup =
+                        self.keypair(SchemeId::SlhDsaShake128s, known.index, known.hd_chain)?;
+                    let sig = sign(SchemeId::SlhDsaShake128s, &backup.secret, &msg.0)
+                        .map_err(|e| WalletError::Message(e.to_string()))?;
+                    Ok(PartyAuth {
+                        role,
+                        emergency: true,
+                        scheme: SchemeId::SlhDsaShake128s,
+                        public: backup.public.clone(),
+                        signature: sig,
+                    })
+                } else {
+                    let key = self.keypair(*scheme, known.index, known.hd_chain)?;
+                    let sig = sign(*scheme, &key.secret, &msg.0)
+                        .map_err(|e| WalletError::Message(e.to_string()))?;
+                    Ok(PartyAuth {
+                        role,
+                        emergency: false,
+                        scheme: *scheme,
+                        public: key.public.clone(),
+                        signature: sig,
+                    })
+                }
+            }
+        }
+    }
+
+    fn known_for_script(&self, script: &Script) -> Option<Known> {
+        self.meta
+            .known
+            .iter()
+            .find(|known| script_of(known) == *script)
+            .cloned()
+    }
+
+    fn known_for_party(&self, party: &Party) -> Option<Known> {
+        self.known_for_script(&party.payout_script())
+    }
+}
+
+/// One open contract, as the wallet and RPC show it.
+#[derive(Clone, Debug)]
+pub struct ContractView {
+    pub txid: String,
+    pub vout: u32,
+    pub kind: String,
+    pub height: u64,
+    pub feathers: u64,
+    pub detail: String,
+    pub role: String,
+}
+
+impl ContractView {
+    fn from_utxo(
+        chain: &Chain,
+        op: &OutPoint,
+        entry: &UtxoEntry,
+        owned: &HashSet<Script>,
+    ) -> Self {
+        let kind = match &entry.script {
+            Script::Escrow { .. } => "escrow",
+            Script::Multi { .. } => "multisig",
+            Script::Swap { .. } => "swap",
+            _ => "contract",
+        };
+        let role = contract_parties(&entry.script)
+            .iter()
+            .enumerate()
+            .filter(|(_, party)| owned.contains(&party.payout_script()))
+            .map(|(index, _)| match &entry.script {
+                Script::Escrow { .. } => ["buyer", "seller", "arbiter"][index].to_string(),
+                Script::Multi { .. } => format!("signer{}", index),
+                Script::Swap { .. } => "maker".into(),
+                _ => "party".into(),
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let detail = match &entry.script {
+            Script::Escrow {
+                timeout_height,
+                claim_height,
+                ..
+            } => format!("timeout {timeout_height} · claim {claim_height}"),
+            Script::Multi { threshold, signers } => {
+                format!("{threshold} of {}", signers.len())
+            }
+            Script::Swap {
+                expiry_height,
+                want_amount,
+                offer_amount,
+                ..
+            } => format!("offer {offer_amount} for {want_amount} · expiry {expiry_height}"),
+            _ => String::new(),
+        };
+        let _ = chain;
+        Self {
+            txid: hex::encode(op.txid.0),
+            vout: op.vout,
+            kind: kind.into(),
+            height: entry.height,
+            feathers: entry.value,
+            detail,
+            role,
+        }
+    }
+}
+
+fn party_from_address(address: &str) -> Result<Party, WalletError> {
+    Party::from_script(&script_from_address(address)?)
+        .ok_or_else(|| WalletError::Message("party must be a wallet address".into()))
+}
+
+fn contract_parties(script: &Script) -> Vec<Party> {
+    match script {
+        Script::Escrow {
+            buyer,
+            seller,
+            arbiter,
+            ..
+        } => vec![buyer.clone(), seller.clone(), arbiter.clone()],
+        Script::Multi { signers, .. } => signers.clone(),
+        Script::Swap { maker, .. } => vec![maker.clone()],
+        _ => Vec::new(),
+    }
+}
+
+fn roles_for(script: &Script, action: u8) -> Vec<(u8, Party)> {
+    match script {
+        Script::Escrow {
+            buyer,
+            seller,
+            arbiter,
+            ..
+        } => match action {
+            ESCROW_RELEASE => vec![(1, buyer.clone()), (2, seller.clone()), (3, arbiter.clone())],
+            ESCROW_REFUND => vec![(1, buyer.clone()), (2, seller.clone()), (3, arbiter.clone())],
+            ESCROW_CLAIM => vec![(2, seller.clone())],
+            _ => Vec::new(),
+        },
+        Script::Multi { signers, .. } => signers
+            .iter()
+            .enumerate()
+            .map(|(index, party)| (index as u8, party.clone()))
+            .collect(),
+        Script::Swap { maker, .. } if action == SWAP_CANCEL => vec![(1, maker.clone())],
+        _ => Vec::new(),
+    }
+}
+
+fn default_action(script: &Script) -> u8 {
+    match script {
+        Script::Escrow { .. } => ESCROW_REFUND,
+        Script::Multi { .. } => MULTI_SPEND,
+        Script::Swap { .. } => SWAP_CANCEL,
+        _ => 0,
+    }
 }
 
 fn display_kind(known: &Known) -> String {
@@ -2080,5 +2905,76 @@ mod tests {
         assert!(wallet
             .issue_token(&idle, "Blue Jay", "JAY", 1, &HashSet::new())
             .is_err());
+    }
+
+    #[test]
+    fn contracts_stay_off_until_activation_and_escrow_can_refund() {
+        use canary_consensus::{Chain, NetworkParams};
+
+        let mut params = NetworkParams::devnet();
+        params.contracts_activation_mtp_ms = Some(0);
+        let mut chain = Chain::open(params.clone());
+        let (mut wallet, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        wallet.set_hrp(params.hrp);
+        let buyer = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let seller = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let arbiter = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let script = script_from_address(&buyer).unwrap();
+        for extra in 1..3 {
+            let time = chain.tip_time() + params.target_spacing_ms;
+            let block = chain.mine(script.clone(), extra, time, vec![], 48).unwrap();
+            chain.consider(block, time).unwrap();
+        }
+        let idle = Chain::open(NetworkParams::devnet());
+        assert!(wallet
+            .create_escrow(
+                &idle,
+                &buyer,
+                &seller,
+                &arbiter,
+                40_000,
+                None,
+                2,
+                2,
+                &HashSet::new()
+            )
+            .is_err());
+
+        let lock = wallet
+            .create_escrow(
+                &chain,
+                &buyer,
+                &seller,
+                &arbiter,
+                40_000,
+                None,
+                2,
+                2,
+                &HashSet::new(),
+            )
+            .unwrap();
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain.mine(script.clone(), 3, time, vec![lock], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        let listed = wallet.list_contracts(&chain);
+        assert_eq!(listed.len(), 1);
+        let txid = canary_primitives::Hash(
+            hex::decode(&listed[0].txid)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        while chain.height() < 4 {
+            let time = chain.tip_time() + params.target_spacing_ms;
+            let block = chain.mine(script.clone(), 10 + chain.height(), time, vec![], 48).unwrap();
+            chain.consider(block, time).unwrap();
+        }
+        let refund = wallet
+            .spend_escrow(&chain, txid, listed[0].vout, "refund", &HashSet::new())
+            .unwrap();
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain.mine(script, 20, time, vec![refund], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        assert!(wallet.list_contracts(&chain).is_empty());
     }
 }

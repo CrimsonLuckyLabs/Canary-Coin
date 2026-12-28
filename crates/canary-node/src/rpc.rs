@@ -324,6 +324,8 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError
                 "asert_retune": retune,
                 "tokens_active": chain.tokens_active(),
                 "tokens_activation_mtp_ms": chain.params().tokens_activation_mtp_ms,
+                "contracts_active": chain.contracts_active(),
+                "contracts_activation_mtp_ms": chain.params().contracts_activation_mtp_ms,
             }))
         }
         "getbestblockhash" => Ok(json!(hex::encode(shared.chain.lock().unwrap().tip().0))),
@@ -831,6 +833,77 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError
             let amount = parse_token_amount(&p(1)).ok_or("amount")?;
             Ok(json!(shared.burn_token(&id, amount)?))
         }
+        "listcontracts" => shared.list_contracts().map_err(Into::into),
+        "createescrow" => {
+            let buyer = text(0)?;
+            let seller = text(1)?;
+            let arbiter = text(2)?;
+            let amount = parse_token_amount(&p(3)).ok_or("amount")?;
+            let timeout_blocks = p(4).as_u64().ok_or("timeout blocks")? as u32;
+            let claim_blocks = p(5).as_u64().ok_or("claim blocks")? as u32;
+            let token = optional_token(&p(6), &p(7))?;
+            Ok(json!(shared.create_escrow(
+                &buyer,
+                &seller,
+                &arbiter,
+                amount,
+                timeout_blocks,
+                claim_blocks,
+                token
+            )?))
+        }
+        "createmulti" => {
+            let threshold = p(0).as_u64().ok_or("threshold")? as u8;
+            let signers = p(1)
+                .as_array()
+                .ok_or("signers")?
+                .iter()
+                .map(|item| item.as_str().unwrap_or("").to_string())
+                .collect();
+            let amount = parse_token_amount(&p(2)).ok_or("amount")?;
+            let token = optional_token(&p(3), &p(4))?;
+            Ok(json!(shared.create_multi(threshold, signers, amount, token)?))
+        }
+        "createswap" => {
+            let offer_id = text(0)?;
+            let offer_amount = parse_token_amount(&p(1)).ok_or("offer amount")?;
+            let want_id = text(2)?;
+            let want_amount = parse_token_amount(&p(3)).ok_or("want amount")?;
+            let expiry_blocks = p(4).as_u64().ok_or("expiry blocks")? as u32;
+            Ok(json!(shared.create_swap(
+                Some(&offer_id),
+                offer_amount,
+                Some(&want_id),
+                want_amount,
+                expiry_blocks
+            )?))
+        }
+        "spendescrow" => {
+            let txid = text(0)?;
+            let vout = p(1).as_u64().ok_or("vout")? as u32;
+            let action = text(2)?;
+            Ok(json!(shared.spend_escrow(&txid, vout, &action)?))
+        }
+        "spendmulti" => {
+            let txid = text(0)?;
+            let vout = p(1).as_u64().ok_or("vout")? as u32;
+            let address = text(2)?;
+            Ok(json!(shared.spend_multi(&txid, vout, &address)?))
+        }
+        "fillswap" => {
+            let txid = text(0)?;
+            let vout = p(1).as_u64().ok_or("vout")? as u32;
+            Ok(json!(shared.fill_swap(&txid, vout)?))
+        }
+        "cancelswap" => {
+            let txid = text(0)?;
+            let vout = p(1).as_u64().ok_or("vout")? as u32;
+            Ok(json!(shared.cancel_swap(&txid, vout)?))
+        }
+        "signcontract" => {
+            let raw = text(0)?;
+            Ok(json!(shared.sign_contract(&raw)?))
+        }
         _ => Err(format!("unknown method {method}").into()),
     }
 }
@@ -1064,6 +1137,7 @@ fn get_balance(shared: &Shared) -> Result<Value, String> {
         "schemes": schemes,
         "tokens": tokens,
         "tokens_active": chain.tokens_active(),
+        "contracts_active": chain.contracts_active(),
     }))
 }
 
@@ -1305,6 +1379,15 @@ fn sync_copy(peers: usize, height: u64, peer_height: u64) -> String {
 }
 
 /// Whole token units only. Rejects signs, spaces, leading zeros, and fractions.
+fn optional_token(id: &Value, amount: &Value) -> Result<Option<(canary_primitives::Hash, u64)>, String> {
+    let id_text = id.as_str().unwrap_or("").trim();
+    if id_text.is_empty() || id_text == "CANARY" {
+        return Ok(None);
+    }
+    let units = parse_token_amount(amount).ok_or("token amount")?;
+    Ok(Some((parse_hash(id_text)?, units)))
+}
+
 fn parse_token_amount(value: &Value) -> Option<u64> {
     if let Some(n) = value.as_u64() {
         return Some(n);

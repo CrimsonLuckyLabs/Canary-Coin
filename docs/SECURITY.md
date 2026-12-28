@@ -47,3 +47,4 @@ Do not describe these dependencies as audited because they appear in this list.
 - SLH-DSA and ML-DSA are wired and tested for determinism, and the wallet can derive them. The devnet payment test spends with Falcon-512 only. An emergency SLH-DSA spend is covered by the consensus tests, not by the three-node test.
 - There is no audit, no bug bounty, and no claim of production readiness.
 - Native tokens are implemented and left inactive on every network. See [TOKENS.md](TOKENS.md). Until activation, upgraded nodes reject version 2 transactions. After a future activation, token rules still have no external audit.
+- Built-in escrow, multisig, and swap outputs are implemented and left inactive on every network. See [CONTRACTS.md](CONTRACTS.md). Until activation, upgraded nodes reject those scripts. After a future activation, the contract rules still have no external audit.

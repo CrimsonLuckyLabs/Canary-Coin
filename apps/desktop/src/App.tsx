@@ -10,7 +10,8 @@ import { clearRpcSecret, hasRpcSecret, rpc, setRpcSecret } from "./rpc";
 type Info = { network: string; blocks: number; canary: string; relay_fee: string; genesis: string };
 type SchemeBalance = { scheme: string; feathers: number; amount: string };
 type TokenBalance = { id: string; name: string; ticker: string; amount: number; creator_holds?: number };
-type Balance = { feathers: number; amount: string; schemes?: SchemeBalance[]; tokens?: TokenBalance[]; tokens_active?: boolean };
+type Balance = { feathers: number; amount: string; schemes?: SchemeBalance[]; tokens?: TokenBalance[]; tokens_active?: boolean; contracts_active?: boolean };
+type ContractRow = { txid: string; vout: number; kind: string; height: number; feathers: number; detail: string; role: string };
 type WalletAddress = {
   address: string;
   kind: string;
@@ -119,7 +120,11 @@ type Screen =
   | "tokens"
   | "token-create"
   | "token-send"
-  | "token-burn";
+  | "token-burn"
+  | "contracts"
+  | "escrow-create"
+  | "multi-create"
+  | "swap-create";
 
 const BOOK_KEY = "canary.book.v1";
 const THEME_KEY = "canary.theme";
@@ -260,6 +265,24 @@ export default function App() {
   const [tokenSupply, setTokenSupply] = useState("");
   const [tokenPick, setTokenPick] = useState("");
   const [tokenAmount, setTokenAmount] = useState("");
+  const [contracts, setContracts] = useState<ContractRow[]>([]);
+  const [escrowBuyer, setEscrowBuyer] = useState("");
+  const [escrowSeller, setEscrowSeller] = useState("");
+  const [escrowArbiter, setEscrowArbiter] = useState("");
+  const [escrowAmount, setEscrowAmount] = useState("");
+  const [escrowTimeout, setEscrowTimeout] = useState("20");
+  const [escrowClaim, setEscrowClaim] = useState("20");
+  const [escrowToken, setEscrowToken] = useState("");
+  const [escrowTokenAmount, setEscrowTokenAmount] = useState("");
+  const [multiThreshold, setMultiThreshold] = useState("2");
+  const [multiSigners, setMultiSigners] = useState("");
+  const [multiAmount, setMultiAmount] = useState("");
+  const [swapOfferId, setSwapOfferId] = useState("CANARY");
+  const [swapOfferAmount, setSwapOfferAmount] = useState("");
+  const [swapWantId, setSwapWantId] = useState("");
+  const [swapWantAmount, setSwapWantAmount] = useState("");
+  const [swapExpiry, setSwapExpiry] = useState("20");
+  const [multiDest, setMultiDest] = useState("");
   const [payoutDraft, setPayoutDraft] = useState("");
   const [labelDraft, setLabelDraft] = useState("");
   const addressRef = useRef("");
@@ -1026,6 +1049,7 @@ export default function App() {
           <nav className="pills">
             <Pill title="Receive" hint="Your address" onClick={() => go("receive")} />
             <Pill title="Tokens" hint={balance?.tokens_active ? `${balance.tokens?.length ?? 0} held` : "Not active yet"} onClick={() => go("tokens")} />
+            <Pill title="Contracts" hint={balance?.contracts_active ? `${contracts.length} open` : "Not active yet"} onClick={() => { go("contracts"); void rpc<{ contracts: ContractRow[] }>("listcontracts").then((row) => setContracts(row.contracts ?? [])).catch(() => setContracts([])); }} />
             <Pill title="Activity" hint={rows[0] ? rows[0].category : "No payments yet"} onClick={() => go("activity")} />
             <Pill title="Mining" hint="Threads and rate" onClick={() => { go("mining"); void loadMine(); }} />
             <Pill title="Network" hint="Peers and seeds" onClick={() => { go("network"); void loadNet(); }} />
@@ -1138,6 +1162,111 @@ export default function App() {
           <label className="stack"><span className="menu-label">Amount to burn</span><input className="field" inputMode="numeric" value={tokenAmount} onChange={(e) => setTokenAmount(e.target.value)} /></label>
           <p className="hero-foot">Burning is permanent. An ordinary CANARY payment cannot burn tokens.</p>
           <button className="btn btn-primary" type="submit" disabled={busy || !tokenPick}>Burn</button>
+          {error && <p className="error">{error}</p>}
+        </form>
+      )}
+
+      {screen === "contracts" && (
+        <section className="card stack">
+          <button className="btn btn-quiet" type="button" onClick={() => go("home")}>Back</button>
+          {!balance?.contracts_active && <p className="hero-foot">Built-in contracts are not active on this network yet.</p>}
+          {contracts.length === 0 && <p>No open contracts.</p>}
+          {contracts.map((row) => (
+            <div key={row.txid + row.vout} className="stack">
+              <p className="menu-label">{row.kind} · {row.feathers} feathers</p>
+              <p className="hero-foot">{row.role || "open"} · {row.detail}</p>
+              {row.kind === "escrow" && (
+                <div className="hero-row">
+                  <button className="btn btn-quiet" type="button" disabled={!balance?.contracts_active} onClick={() => void rpc<string>("spendescrow", [row.txid, row.vout, "refund"]).then(() => go("home")).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not refund"))}>Refund</button>
+                  <button className="btn btn-quiet" type="button" disabled={!balance?.contracts_active} onClick={() => void rpc<string>("spendescrow", [row.txid, row.vout, "release"]).then(() => go("home")).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not release"))}>Release</button>
+                  <button className="btn btn-quiet" type="button" disabled={!balance?.contracts_active} onClick={() => void rpc<string>("spendescrow", [row.txid, row.vout, "claim"]).then(() => go("home")).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not claim"))}>Claim</button>
+                </div>
+              )}
+              {row.kind === "multisig" && (
+                <div className="stack">
+                  <input className="field" placeholder="Pay to address" value={multiDest} onChange={(e) => setMultiDest(e.target.value)} />
+                  <button className="btn btn-quiet" type="button" disabled={!balance?.contracts_active || !multiDest.trim()} onClick={() => void rpc<string>("spendmulti", [row.txid, row.vout, multiDest.trim()]).then(() => go("home")).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not spend"))}>Spend</button>
+                </div>
+              )}
+              {row.kind === "swap" && (
+                <div className="hero-row">
+                  <button className="btn btn-quiet" type="button" disabled={!balance?.contracts_active} onClick={() => void rpc<string>("fillswap", [row.txid, row.vout]).then(() => go("home")).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not fill"))}>Fill</button>
+                  <button className="btn btn-quiet" type="button" disabled={!balance?.contracts_active} onClick={() => void rpc<string>("cancelswap", [row.txid, row.vout]).then(() => go("home")).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not cancel"))}>Cancel</button>
+                </div>
+              )}
+            </div>
+          ))}
+          <button className="btn btn-primary" type="button" disabled={!balance?.contracts_active} onClick={() => go("escrow-create")}>New escrow</button>
+          <button className="btn btn-quiet" type="button" disabled={!balance?.contracts_active} onClick={() => go("multi-create")}>New multisig</button>
+          <button className="btn btn-quiet" type="button" disabled={!balance?.contracts_active} onClick={() => go("swap-create")}>New swap</button>
+          {error && <p className="error">{error}</p>}
+        </section>
+      )}
+
+      {screen === "escrow-create" && (
+        <form
+          className="card stack"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void rpc<string>("createescrow", [escrowBuyer.trim(), escrowSeller.trim(), escrowArbiter.trim(), escrowAmount.trim(), Number(escrowTimeout), Number(escrowClaim), escrowToken.trim(), escrowTokenAmount.trim()])
+              .then(() => go("contracts"))
+              .catch((err: unknown) => setError(err instanceof Error ? err.message : "could not create the escrow"));
+          }}
+        >
+          <button className="btn btn-quiet" type="button" onClick={() => go("contracts")}>Back</button>
+          <label className="stack"><span className="menu-label">Buyer</span><input className="field" value={escrowBuyer} onChange={(e) => setEscrowBuyer(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Seller</span><input className="field" value={escrowSeller} onChange={(e) => setEscrowSeller(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Arbiter</span><input className="field" value={escrowArbiter} onChange={(e) => setEscrowArbiter(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Amount in feathers</span><input className="field" inputMode="numeric" value={escrowAmount} onChange={(e) => setEscrowAmount(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Timeout blocks</span><input className="field" inputMode="numeric" value={escrowTimeout} onChange={(e) => setEscrowTimeout(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Claim after timeout</span><input className="field" inputMode="numeric" value={escrowClaim} onChange={(e) => setEscrowClaim(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Token id, optional</span><input className="field" value={escrowToken} onChange={(e) => setEscrowToken(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Token amount</span><input className="field" inputMode="numeric" value={escrowTokenAmount} onChange={(e) => setEscrowTokenAmount(e.target.value)} /></label>
+          <p className="hero-foot">The buyer can refund after the timeout. The seller can claim later. Fees are CANARY.</p>
+          <button className="btn btn-primary" type="submit" disabled={busy}>Lock</button>
+          {error && <p className="error">{error}</p>}
+        </form>
+      )}
+
+      {screen === "multi-create" && (
+        <form
+          className="card stack"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const signers = multiSigners.split(/[\s,]+/).map((item) => item.trim()).filter(Boolean);
+            void rpc<string>("createmulti", [Number(multiThreshold), signers, multiAmount.trim()])
+              .then(() => go("contracts"))
+              .catch((err: unknown) => setError(err instanceof Error ? err.message : "could not create the multisig"));
+          }}
+        >
+          <button className="btn btn-quiet" type="button" onClick={() => go("contracts")}>Back</button>
+          <label className="stack"><span className="menu-label">Threshold</span><input className="field" inputMode="numeric" value={multiThreshold} onChange={(e) => setMultiThreshold(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Signer addresses</span><input className="field" value={multiSigners} onChange={(e) => setMultiSigners(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Amount in feathers</span><input className="field" inputMode="numeric" value={multiAmount} onChange={(e) => setMultiAmount(e.target.value)} /></label>
+          <p className="hero-foot">Two to five distinct addresses. Spends need that many signatures.</p>
+          <button className="btn btn-primary" type="submit" disabled={busy}>Lock</button>
+          {error && <p className="error">{error}</p>}
+        </form>
+      )}
+
+      {screen === "swap-create" && (
+        <form
+          className="card stack"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void rpc<string>("createswap", [swapOfferId.trim() || "CANARY", swapOfferAmount.trim(), swapWantId.trim() || "CANARY", swapWantAmount.trim(), Number(swapExpiry)])
+              .then(() => go("contracts"))
+              .catch((err: unknown) => setError(err instanceof Error ? err.message : "could not create the swap"));
+          }}
+        >
+          <button className="btn btn-quiet" type="button" onClick={() => go("contracts")}>Back</button>
+          <label className="stack"><span className="menu-label">Offer id</span><input className="field" value={swapOfferId} onChange={(e) => setSwapOfferId(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Offer amount</span><input className="field" inputMode="numeric" value={swapOfferAmount} onChange={(e) => setSwapOfferAmount(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Want id</span><input className="field" value={swapWantId} onChange={(e) => setSwapWantId(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Want amount</span><input className="field" inputMode="numeric" value={swapWantAmount} onChange={(e) => setSwapWantAmount(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Expiry blocks</span><input className="field" inputMode="numeric" value={swapExpiry} onChange={(e) => setSwapExpiry(e.target.value)} /></label>
+          <p className="hero-foot">Use CANARY for feathers, or a token id. The maker can cancel, including after expiry.</p>
+          <button className="btn btn-primary" type="submit" disabled={busy}>Offer</button>
           {error && <p className="error">{error}</p>}
         </form>
       )}

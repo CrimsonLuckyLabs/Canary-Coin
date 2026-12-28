@@ -299,6 +299,10 @@ pub struct NetworkParams {
     /// A block may carry tokens when its parent's median time past is at least
     /// this value. Tests set `Some(0)` to turn the rules on from height 1.
     pub tokens_activation_mtp_ms: Option<u64>,
+    /// Median time past at which escrow, multisig, and swap outputs become
+    /// valid. `None` leaves the upgrade off on every network. Tests set
+    /// `Some(0)`.
+    pub contracts_activation_mtp_ms: Option<u64>,
     /// A block timestamp more than this far ahead of the node's clock is rejected.
     pub max_future_ms: u64,
     pub genesis_time: u64,
@@ -436,6 +440,7 @@ impl NetworkParams {
             difficulty_upgrade: None,
             asert_retune: None,
             tokens_activation_mtp_ms: None,
+            contracts_activation_mtp_ms: None,
             max_future_ms: 2 * 60 * 60 * 1000,
             genesis_time: 1_735_689_600_000,
             red_num: SVP_RED_NUM,
@@ -460,6 +465,14 @@ impl NetworkParams {
     /// True when a child of a parent with this median time past may carry tokens.
     pub fn tokens_active_after_mtp(&self, parent_mtp: u64) -> bool {
         match self.tokens_activation_mtp_ms {
+            Some(at) => parent_mtp >= at,
+            None => false,
+        }
+    }
+
+    /// True when a child of a parent with this median time past may carry contracts.
+    pub fn contracts_active_after_mtp(&self, parent_mtp: u64) -> bool {
+        match self.contracts_activation_mtp_ms {
             Some(at) => parent_mtp >= at,
             None => false,
         }

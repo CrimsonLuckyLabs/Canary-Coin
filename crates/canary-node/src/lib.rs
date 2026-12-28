@@ -1094,6 +1094,220 @@ impl Shared {
         Ok(hex::encode(txid.0))
     }
 
+    fn submit_wallet_tx(&self, tx: canary_consensus::Tx) -> Result<String, String> {
+        let raw = hex::encode(tx.encode());
+        match self.accept_tx(tx, true) {
+            Ok(txid) => {
+                self.touch();
+                Ok(hex::encode(txid.0))
+            }
+            Err(err) => Err(format!("{err}; partial {raw}")),
+        }
+    }
+
+    fn list_contracts(&self) -> Result<serde_json::Value, String> {
+        let slot = self.wallet.lock().unwrap();
+        let wallet = slot.as_ref().ok_or("no wallet")?;
+        let chain = self.chain.lock().unwrap();
+        let rows: Vec<_> = wallet
+            .list_contracts(&chain)
+            .into_iter()
+            .map(|row| {
+                serde_json::json!({
+                    "txid": row.txid,
+                    "vout": row.vout,
+                    "kind": row.kind,
+                    "height": row.height,
+                    "feathers": row.feathers,
+                    "detail": row.detail,
+                    "role": row.role,
+                })
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "contracts_active": chain.contracts_active(),
+            "contracts": rows,
+        }))
+    }
+
+    fn create_escrow(
+        &self,
+        buyer: &str,
+        seller: &str,
+        arbiter: &str,
+        amount: u64,
+        timeout_blocks: u32,
+        claim_blocks: u32,
+        token: Option<(Hash, u64)>,
+    ) -> Result<String, String> {
+        let skip = self.reserved();
+        let tx = {
+            let mut slot = self.wallet.lock().unwrap();
+            let wallet = slot.as_mut().ok_or("no wallet")?;
+            let chain = self.chain.lock().unwrap();
+            let tx = wallet
+                .create_escrow(
+                    &chain,
+                    buyer,
+                    seller,
+                    arbiter,
+                    amount,
+                    token,
+                    timeout_blocks,
+                    claim_blocks,
+                    &skip,
+                )
+                .map_err(|e| e.to_string())?;
+            drop(chain);
+            Self::save_wallet(wallet, &self.wallet_path)?;
+            tx
+        };
+        self.submit_wallet_tx(tx)
+    }
+
+    fn create_multi(
+        &self,
+        threshold: u8,
+        signers: Vec<String>,
+        amount: u64,
+        token: Option<(Hash, u64)>,
+    ) -> Result<String, String> {
+        let skip = self.reserved();
+        let tx = {
+            let mut slot = self.wallet.lock().unwrap();
+            let wallet = slot.as_mut().ok_or("no wallet")?;
+            let chain = self.chain.lock().unwrap();
+            let tx = wallet
+                .create_multi(&chain, threshold, &signers, amount, token, &skip)
+                .map_err(|e| e.to_string())?;
+            drop(chain);
+            Self::save_wallet(wallet, &self.wallet_path)?;
+            tx
+        };
+        self.submit_wallet_tx(tx)
+    }
+
+    fn create_swap(
+        &self,
+        offer_id: Option<&str>,
+        offer_amount: u64,
+        want_id: Option<&str>,
+        want_amount: u64,
+        expiry_blocks: u32,
+    ) -> Result<String, String> {
+        let offer = match offer_id {
+            Some(id) if !id.is_empty() && id != "CANARY" => Some(parse_token_id(id)?),
+            _ => None,
+        };
+        let want = match want_id {
+            Some(id) if !id.is_empty() && id != "CANARY" => Some(parse_token_id(id)?),
+            _ => None,
+        };
+        let skip = self.reserved();
+        let tx = {
+            let mut slot = self.wallet.lock().unwrap();
+            let wallet = slot.as_mut().ok_or("no wallet")?;
+            let chain = self.chain.lock().unwrap();
+            let tx = wallet
+                .create_swap(
+                    &chain,
+                    offer,
+                    offer_amount,
+                    want,
+                    want_amount,
+                    expiry_blocks,
+                    &skip,
+                )
+                .map_err(|e| e.to_string())?;
+            drop(chain);
+            Self::save_wallet(wallet, &self.wallet_path)?;
+            tx
+        };
+        self.submit_wallet_tx(tx)
+    }
+
+    fn spend_escrow(&self, txid: &str, vout: u32, action: &str) -> Result<String, String> {
+        let id = parse_token_id(txid)?;
+        let skip = self.reserved();
+        let tx = {
+            let mut slot = self.wallet.lock().unwrap();
+            let wallet = slot.as_mut().ok_or("no wallet")?;
+            let chain = self.chain.lock().unwrap();
+            let tx = wallet
+                .spend_escrow(&chain, id, vout, action, &skip)
+                .map_err(|e| e.to_string())?;
+            drop(chain);
+            Self::save_wallet(wallet, &self.wallet_path)?;
+            tx
+        };
+        self.submit_wallet_tx(tx)
+    }
+
+    fn spend_multi(&self, txid: &str, vout: u32, address: &str) -> Result<String, String> {
+        let id = parse_token_id(txid)?;
+        let skip = self.reserved();
+        let tx = {
+            let mut slot = self.wallet.lock().unwrap();
+            let wallet = slot.as_mut().ok_or("no wallet")?;
+            let chain = self.chain.lock().unwrap();
+            let hrp = canary_crypto::address_hrp(address).map_err(|e| e.to_string())?;
+            if hrp != self.params.hrp {
+                return Err("that address is for a different Canary network".into());
+            }
+            let tx = wallet
+                .spend_multi(&chain, id, vout, address, &skip)
+                .map_err(|e| e.to_string())?;
+            drop(chain);
+            Self::save_wallet(wallet, &self.wallet_path)?;
+            tx
+        };
+        self.submit_wallet_tx(tx)
+    }
+
+    fn fill_swap(&self, txid: &str, vout: u32) -> Result<String, String> {
+        let id = parse_token_id(txid)?;
+        let skip = self.reserved();
+        let tx = {
+            let mut slot = self.wallet.lock().unwrap();
+            let wallet = slot.as_mut().ok_or("no wallet")?;
+            let chain = self.chain.lock().unwrap();
+            let tx = wallet
+                .fill_swap(&chain, id, vout, &skip)
+                .map_err(|e| e.to_string())?;
+            drop(chain);
+            Self::save_wallet(wallet, &self.wallet_path)?;
+            tx
+        };
+        self.submit_wallet_tx(tx)
+    }
+
+    fn cancel_swap(&self, txid: &str, vout: u32) -> Result<String, String> {
+        let id = parse_token_id(txid)?;
+        let skip = self.reserved();
+        let tx = {
+            let mut slot = self.wallet.lock().unwrap();
+            let wallet = slot.as_mut().ok_or("no wallet")?;
+            let chain = self.chain.lock().unwrap();
+            let tx = wallet
+                .cancel_swap(&chain, id, vout, &skip)
+                .map_err(|e| e.to_string())?;
+            drop(chain);
+            Self::save_wallet(wallet, &self.wallet_path)?;
+            tx
+        };
+        self.submit_wallet_tx(tx)
+    }
+
+    fn sign_contract(&self, raw_hex: &str) -> Result<String, String> {
+        let mut slot = self.wallet.lock().unwrap();
+        let wallet = slot.as_mut().ok_or("no wallet")?;
+        let chain = self.chain.lock().unwrap();
+        let tx = wallet
+            .sign_contract(&chain, raw_hex)
+            .map_err(|e| e.to_string())?;
+        Ok(hex::encode(tx.encode()))
+    }
+
     fn send_scheme(&self, to: &str, amount: &str, scheme: Option<&str>) -> Result<String, String> {
         let skip = self.reserved();
         let only = match scheme {

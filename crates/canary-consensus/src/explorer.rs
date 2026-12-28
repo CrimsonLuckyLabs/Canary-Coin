@@ -1002,6 +1002,9 @@ fn classify(
             supply.burned = supply.burned.saturating_add(entry.value);
         }
         Script::Honeypot { .. } => add_spendable(supply, entry, next, maturity),
+        Script::Escrow { .. } | Script::Multi { .. } | Script::Swap { .. } => {
+            add_spendable(supply, entry, next, maturity);
+        }
         Script::PayToKey { .. } | Script::Vault { .. } => {
             add_spendable(supply, entry, next, maturity);
             if let Some(address) = script_address(chain.params().hrp, &entry.script) {

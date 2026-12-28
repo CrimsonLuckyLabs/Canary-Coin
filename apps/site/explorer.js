@@ -1463,6 +1463,9 @@ function ioParty(row, full) {
   else if (row.kind === "honeypot") label.textContent = row.scheme ? "honeypot · " + row.scheme : "honeypot";
   else if (row.kind === "treasury") label.textContent = row.treasury ? "treasury · " + row.treasury : "treasury";
   else if (row.kind === "null") label.textContent = "null output";
+  else if (row.kind === "escrow") label.textContent = row.timeout_height ? "escrow · timeout " + row.timeout_height : "escrow";
+  else if (row.kind === "multisig") label.textContent = row.threshold ? row.threshold + " of " + row.signers + " multisig" : "multisig";
+  else if (row.kind === "swap") label.textContent = row.expiry_height ? "swap · expiry " + row.expiry_height : "swap";
   else label.textContent = row.kind || "output";
   return label;
 }

@@ -106,6 +106,8 @@ The mempool accepts a transaction whose inputs are already in a block or already
 
 Native tokens are a later hard fork and are specified in [TOKENS.md](TOKENS.md). `tokens_activation_mtp_ms` is `None` on mainnet, testnet, and devnet, so version 2 transactions are rejected and the UTXO commitment stays `canary-utxo-v1`. Tests may set the activation to `Some(0)`. Token identity is a hash, supply is fixed at issue, and a version 1 transaction cannot spend an output that holds tokens.
 
+Built-in contracts are a separate hard fork, specified in [CONTRACTS.md](CONTRACTS.md). `contracts_activation_mtp_ms` is `None` on every network. The contracts are escrow, M-of-N payments, and atomic swaps. They are fixed scripts, not a virtual machine.
+
 ## Honeypot and canary trigger
 
 The honeypot output uses a public key from a real generated keypair for the active scheme.

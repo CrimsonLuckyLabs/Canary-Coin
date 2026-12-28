@@ -96,6 +96,11 @@ impl Mempool {
         if tx.version == 2 && !chain.tokens_active() {
             return Err(MempoolError::Consensus);
         }
+        if !chain.contracts_active()
+            && tx.outputs.iter().any(|out| canary_consensus::contract_script_ok(&out.script))
+        {
+            return Err(MempoolError::Consensus);
+        }
         let txid = tx.txid();
         if self.txs.contains_key(&txid) {
             return Ok(txid);
@@ -137,6 +142,12 @@ impl Mempool {
             resolved.push(self.output(chain, &input.prev)?);
         }
         if chain.check_tx_tokens(&tx, &resolved).is_err() {
+            return Err(MempoolError::Consensus);
+        }
+        if chain
+            .check_tx_contracts(&tx, chain.height().saturating_add(1))
+            .is_err()
+        {
             return Err(MempoolError::Consensus);
         }
         if let canary_consensus::TokenOp::Burn { id, amount } = tx.token_op {
@@ -365,6 +376,15 @@ fn witnesses_ok(pool: &Mempool, chain: &Chain, tx: &Tx) -> bool {
             return false;
         };
         let msg = sighash(&chain.genesis(), tx, index, entry.value, &entry.script);
+        if canary_consensus::contract_script_ok(&entry.script) {
+            if chain
+                .check_input(tx, &entry, &input.witness, &msg, chain.height().saturating_add(1))
+                .is_err()
+            {
+                return false;
+            }
+            continue;
+        }
         if !verify_entry(pool, &entry, &input.witness, &msg, chain) {
             return false;
         }

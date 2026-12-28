@@ -10,6 +10,10 @@
 //! built: the solved dimension is public in the header immediately.
 
 use crate::error::Error;
+use crate::contracts::{
+    contract_sigops, decode_contract, decode_contract_witness, encode_contract_tail,
+    encode_contract_witness, Party, PartyAuth,
+};
 use crate::tokens::{decode_token_trailer, encode_token_trailer, token_shape_ok, TokenHold, TokenOp};
 use canary_pow::find_vector;
 use canary_primitives::{
@@ -20,7 +24,7 @@ use canary_primitives::{
 const MAX_INPUTS: usize = 4_096;
 const MAX_OUTPUTS: usize = 4_096;
 const MAX_TXS: usize = 50_000;
-const MAX_WITNESS: usize = 16_384;
+pub(crate) const MAX_WITNESS: usize = 16_384;
 const MAX_VECTOR: usize = 128;
 /// One signature check per non-empty witness.
 pub const MAX_SIGOPS: usize = 4_096;
@@ -66,6 +70,33 @@ pub enum Script {
     Honeypot {
         scheme: SchemeId,
     },
+    /// Buyer and seller lock funds. The arbiter can release or refund.
+    /// After `timeout_height` the buyer can refund. After `claim_height` the
+    /// seller can claim. Both heights are absolute block heights.
+    Escrow {
+        buyer: Party,
+        seller: Party,
+        arbiter: Party,
+        timeout_height: u32,
+        claim_height: u32,
+    },
+    /// `threshold` distinct parties from `signers` must authorize a spend.
+    /// Signers are stored in canonical encoded order, with no duplicates.
+    Multi {
+        threshold: u8,
+        signers: Vec<Party>,
+    },
+    /// Maker locks `offer_amount` of `offer_id` (zero id means CANARY feathers).
+    /// A fill pays the maker `want_amount` of `want_id` before `expiry_height`.
+    /// The maker can cancel at any time, including after expiry.
+    Swap {
+        maker: Party,
+        offer_id: Hash,
+        offer_amount: u64,
+        want_id: Hash,
+        want_amount: u64,
+        expiry_height: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +112,12 @@ pub enum Witness {
     Emergency {
         public: Vec<u8>,
         signature: Vec<u8>,
+    },
+    /// Signatures for an escrow, multisig, or swap input. A swap fill carries
+    /// no signatures: the payment in the same transaction is the authorization.
+    Contract {
+        action: u8,
+        auths: Vec<PartyAuth>,
     },
 }
 
@@ -428,8 +465,8 @@ pub fn utxo_commitment_v2(
 pub fn sigop_count(txs: &[Tx]) -> usize {
     txs.iter()
         .flat_map(|tx| tx.inputs.iter())
-        .filter(|input| !matches!(input.witness, Witness::Empty))
-        .count()
+        .map(|input| contract_sigops(&input.witness))
+        .sum()
 }
 
 impl Script {
@@ -471,6 +508,9 @@ fn encode_script(script: &Script, out: &mut Vec<u8>) {
             put_u8(out, 5);
             put_u8(out, *scheme as u8);
         }
+        other => {
+            let _ = encode_contract_tail(other, out);
+        }
     }
 }
 
@@ -510,6 +550,7 @@ fn decode_script(input: &mut &[u8]) -> Result<Script, Error> {
                 SchemeId::from_u8(take_u8(input).map_err(|_| Error::Codec)?).ok_or(Error::Codec)?;
             Ok(Script::Honeypot { scheme })
         }
+        tag @ 6..=8 => decode_contract(tag, input),
         _ => Err(Error::Codec),
     }
 }
@@ -532,6 +573,7 @@ fn encode_witness(w: &Witness, out: &mut Vec<u8>) {
             put_bytes(out, public);
             put_bytes(out, signature);
         }
+        Witness::Contract { action, auths } => encode_contract_witness(*action, auths, out),
     }
 }
 
@@ -551,6 +593,7 @@ fn decode_witness(input: &mut &[u8]) -> Result<Witness, Error> {
             public: take_bytes(input, MAX_WITNESS).map_err(|_| Error::Codec)?,
             signature: take_bytes(input, MAX_WITNESS).map_err(|_| Error::Codec)?,
         }),
+        3 => decode_contract_witness(input),
         _ => Err(Error::Codec),
     }
 }

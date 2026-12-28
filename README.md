@@ -8,7 +8,7 @@ Signatures start on Falcon-512. If that scheme ever weakens, the network can mov
 
 This software is experimental. Read [docs/SECURITY.md](docs/SECURITY.md) and [docs/WHITEPAPER.md](docs/WHITEPAPER.md) before relying on it.
 
-Native tokens are specified in [docs/TOKENS.md](docs/TOKENS.md). Mainnet activation is off until an activation time is chosen. An ordinary CANARY payment cannot spend a token output.
+Native tokens are specified in [docs/TOKENS.md](docs/TOKENS.md). Built-in escrow, multisig, and swaps are specified in [docs/CONTRACTS.md](docs/CONTRACTS.md). Mainnet activation is off for both until an activation time is chosen. An ordinary CANARY payment cannot spend a token output.
 
 ## Desktop app
 

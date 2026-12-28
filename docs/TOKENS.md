@@ -1,6 +1,6 @@
 # Native tokens
 
-This is the first version of native tokens on Canary. Trading tokens for CANARY is not built yet.
+This is the first version of native tokens on Canary. Token-for-CANARY swaps are specified in [CONTRACTS.md](CONTRACTS.md) and stay inactive until contracts are activated.
 
 Mainnet activation is off. `NetworkParams::tokens_activation_mtp_ms` is `None` on mainnet, testnet, and devnet. Tests set `Some(0)` so the rules apply from the first block. Jack chooses the mainnet activation time later. Until then, upgraded nodes reject version 2 transactions and keep the old UTXO commitment, so existing history, transactions, and the CANARY supply stay valid.
 
@@ -53,7 +53,6 @@ Node, seed, pool, and miner operators must run this build before the activation 
 
 ## Not built yet
 
-- Trading between tokens and CANARY
 - Token decimals
 - Multiple token types on one output
 - A mainnet or testnet activation time

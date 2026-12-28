@@ -6,6 +6,7 @@
 //! happen while the witness is still present.
 
 mod chain;
+mod contracts;
 mod error;
 mod explorer;
 mod rules;
@@ -36,7 +37,13 @@ pub use rules::{
 mod tests;
 #[cfg(test)]
 mod token_flow;
+#[cfg(test)]
+mod contract_flow;
 
+pub use contracts::{
+    contract_create_ok, contract_script_ok, Party, PartyAuth, ESCROW_CLAIM, ESCROW_REFUND,
+    ESCROW_RELEASE, MAX_CONTRACT_LIFE, MAX_MULTI_SIGNERS, MULTI_SPEND, SWAP_CANCEL, SWAP_FILL,
+};
 pub use tokens::{
     token_id, token_name_ok, token_script_ok, token_shape_ok, token_supply_ok, token_ticker_ok,
     TokenHold, TokenOp, TokenRecord, MAX_TOKEN_IDS_PER_TX, MAX_TOKEN_NAME, MAX_TOKEN_OUTPUTS,

@@ -204,6 +204,9 @@ pub(crate) fn script_pubkey_json(hrp: &str, script: &Script) -> Value {
         Script::Null => "null",
         Script::Note(_) => "note",
         Script::Honeypot { .. } => "honeypot",
+        Script::Escrow { .. } => "escrow",
+        Script::Multi { .. } => "multisig",
+        Script::Swap { .. } => "swap",
     };
     let mut value = json!({
         "hex": hex::encode(script.encode()),
@@ -260,6 +263,18 @@ pub(crate) fn tx_json(chain: &Chain, pool: Option<&Mempool>, hrp: &str, tx: &Tx)
                 Witness::Emergency { public, signature } => {
                     row["witness_type"] = json!("emergency");
                     row["txinwitness"] = json!([hex::encode(signature), hex::encode(public)]);
+                }
+                Witness::Contract { action, auths } => {
+                    row["witness_type"] = json!("contract");
+                    row["action"] = json!(action);
+                    row["txinwitness"] = json!(auths
+                        .iter()
+                        .map(|auth| json!({
+                            "role": auth.role,
+                            "emergency": auth.emergency,
+                            "scheme": auth.scheme.to_string(),
+                        }))
+                        .collect::<Vec<_>>());
                 }
             }
             if let Some((script, value)) =
@@ -917,6 +932,27 @@ const HELP: &[(&str, &str, &str)] = &[
         "Send token units. The fee is paid in CANARY.",
     ),
     ("burntoken", "\"id\" amount", "Burn token units. The burn is explicit."),
+    ("listcontracts", "", "Open escrow, multisig, and swap outputs this wallet can see."),
+    (
+        "createescrow",
+        "\"buyer\" \"seller\" \"arbiter\" amount timeout_blocks claim_blocks",
+        "Lock CANARY in escrow. Fees are paid in CANARY.",
+    ),
+    (
+        "createmulti",
+        "threshold [\"address\", ...] amount",
+        "Lock CANARY in an M-of-N output.",
+    ),
+    (
+        "createswap",
+        "\"offer_id\" offer_amount \"want_id\" want_amount expiry_blocks",
+        "Offer CANARY or a token for the other asset. Use CANARY as the id for feathers.",
+    ),
+    ("spendescrow", "\"txid\" vout \"release|refund|claim\"", "Spend an escrow this wallet can authorize."),
+    ("spendmulti", "\"txid\" vout \"address\"", "Spend a multisig output this wallet can authorize."),
+    ("fillswap", "\"txid\" vout", "Fill an open swap."),
+    ("cancelswap", "\"txid\" vout", "Cancel a swap and return the offer to the maker."),
+    ("signcontract", "\"hex\"", "Add this wallet's contract signatures to a transaction."),
     ("getnewaddress", "( \"scheme\" )", "New receive address."),
     (
         "getreceivedbyaddress",
