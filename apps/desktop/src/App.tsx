@@ -45,7 +45,8 @@ type Row = {
   confirmations: number;
   mempool: boolean;
 };
-type WalletStatus = { has_wallet: boolean; unlocked: boolean; autolock_seconds: number };
+type WalletStatus = { has_wallet: boolean; unlocked: boolean; watch_only?: boolean; autolock_seconds: number };
+type OfflineReview = { fingerprint: string; fee_feathers: number; lines: string[] };
 type Preview = {
   amount: string;
   amount_feathers: number;
@@ -124,7 +125,8 @@ type Screen =
   | "contracts"
   | "escrow-create"
   | "multi-create"
-  | "swap-create";
+  | "swap-create"
+  | "signer";
 
 const BOOK_KEY = "canary.book.v1";
 const THEME_KEY = "canary.theme";
@@ -238,6 +240,13 @@ export default function App() {
   const [selected, setSelected] = useState<Row | null>(null);
   const [to, setTo] = useState("");
   const [amount, setAmount] = useState("");
+  const [watchText, setWatchText] = useState("");
+  const [requestText, setRequestText] = useState("");
+  const [signedText, setSignedText] = useState("");
+  const [confirmPrint, setConfirmPrint] = useState("");
+  const [offlineLines, setOfflineLines] = useState<string[]>([]);
+  const [prepareKind, setPrepareKind] = useState("send");
+  const [prepareArgs, setPrepareArgs] = useState("");
   const [preview, setPreview] = useState<Preview | null>(null);
   const [mine, setMine] = useState<MineInfo | null>(null);
   const mineGen = useRef(0);
@@ -317,7 +326,7 @@ export default function App() {
       go("explain");
       return;
     }
-    if (!status.unlocked) {
+    if (!status.unlocked && !status.watch_only) {
       if (
         screenRef.current === "boot" ||
         screenRef.current === "home" ||
@@ -1056,6 +1065,7 @@ export default function App() {
             <Pill title="Ladder" hint={ladderName(status)} onClick={() => go("security")} />
             <Pill title="Addresses" hint="Receive, change, payout" onClick={() => { go("addresses"); void rpc<WalletAddress[]>("listaddresses").then(setWalletAddresses); }} />
             <Pill title="Address book" hint={`${book.length} saved`} onClick={() => go("book")} />
+            <Pill title="Offline" hint="Watch-only and air-gap signing" onClick={() => go("signer")} />
             <Pill title="Settings" hint="Lock, theme, units" onClick={() => go("settings")} />
           </nav>
           {error && <p className="error">{error}</p>}
@@ -1164,6 +1174,48 @@ export default function App() {
           <button className="btn btn-primary" type="submit" disabled={busy || !tokenPick}>Burn</button>
           {error && <p className="error">{error}</p>}
         </form>
+      )}
+
+      {screen === "signer" && (
+        <section className="card stack">
+          <button className="btn btn-quiet" type="button" onClick={() => go("home")}>Back</button>
+          <p className="hero-foot">No commercial hardware wallet signs Canary. Keep the seed on an offline machine. This screen prepares a request, shows the decoded review, and checks signatures before broadcast.</p>
+          <button className="btn btn-quiet" type="button" onClick={() => void rpc<string>("exportwatch").then((text) => { setWatchText(text); setNotice("Watch file ready. It has no seed."); }).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not export"))}>Export watch file</button>
+          <textarea className="field" rows={3} value={watchText} onChange={(e) => setWatchText(e.target.value)} placeholder="Watch file" />
+          <button className="btn btn-quiet" type="button" disabled={!watchText.trim()} onClick={() => void rpc<boolean>("loadwatch", [watchText]).then(() => setNotice("Watch-only wallet loaded.")).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not load watch file"))}>Load watch file</button>
+          <label className="stack"><span className="menu-label">Prepare</span>
+            <select className="field" value={prepareKind} onChange={(e) => setPrepareKind(e.target.value)}>
+              <option value="send">CANARY send</option>
+              <option value="sendtoken">Token send</option>
+              <option value="issuetoken">Token issue</option>
+              <option value="burntoken">Token burn</option>
+              <option value="createescrow">Create escrow</option>
+              <option value="createmulti">Create multisig</option>
+              <option value="createswap">Create swap</option>
+              <option value="spendescrow">Spend escrow</option>
+              <option value="spendmulti">Spend multisig</option>
+              <option value="fillswap">Fill swap</option>
+              <option value="cancelswap">Cancel swap</option>
+            </select>
+          </label>
+          <input className="field" value={prepareArgs} onChange={(e) => setPrepareArgs(e.target.value)} placeholder="Arguments, separated by |" />
+          <button className="btn btn-quiet" type="button" onClick={() => {
+            const args = prepareArgs.split("|").map((item) => item.trim()).filter(Boolean);
+            void rpc<Record<string, unknown>>("preparerequest", [prepareKind, args]).then((request) => {
+              setRequestText(JSON.stringify(request, null, 2));
+              setOfflineLines(Array.isArray(request.review) ? request.review.map(String) : []);
+            }).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not prepare"));
+          }}>Prepare request</button>
+          <textarea className="field" rows={4} value={requestText} onChange={(e) => setRequestText(e.target.value)} placeholder="Signing request" />
+          <button className="btn btn-quiet" type="button" disabled={!requestText.trim()} onClick={() => void rpc<OfflineReview>("reviewrequest", [requestText]).then((review) => setOfflineLines(review.lines)).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not review"))}>Review bytes</button>
+          {offlineLines.map((line) => <p key={line} className="hero-foot">{line}</p>)}
+          <input className="field" value={confirmPrint} onChange={(e) => setConfirmPrint(e.target.value)} placeholder="Type the fingerprint to sign" />
+          <button className="btn btn-quiet" type="button" disabled={!requestText.trim() || !confirmPrint.trim()} onClick={() => void rpc<{ signed_tx: string }>("signoffline", [requestText, confirmPrint.trim()]).then((signed) => { setSignedText(signed.signed_tx); setNotice("Signed. Keys stayed in this wallet."); }).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not sign"))}>Sign on this wallet</button>
+          <textarea className="field" rows={3} value={signedText} onChange={(e) => setSignedText(e.target.value)} placeholder="Signed transaction hex" />
+          <button className="btn btn-primary" type="button" disabled={!requestText.trim() || !signedText.trim()} onClick={() => void rpc<string>("submitsigned", [requestText, signedText.trim()]).then((txid) => { setNotice(txid); go("home"); }).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not submit"))}>Verify and broadcast</button>
+          {notice && <p className="hero-foot">{notice}</p>}
+          {error && <p className="error">{error}</p>}
+        </section>
       )}
 
       {screen === "contracts" && (

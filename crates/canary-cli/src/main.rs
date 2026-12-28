@@ -155,6 +155,11 @@ enum Command {
         #[command(subcommand)]
         command: WalletCommand,
     },
+    /// Review or sign an offline request. The seed stays in this wallet.
+    Offline {
+        #[command(subcommand)]
+        command: OfflineCommand,
+    },
     /// Chain and miner status from the local node.
     Status {
         #[arg(long, default_value = ".canary")]
@@ -465,6 +470,55 @@ enum WalletCommand {
         #[arg(long)]
         rpc_port: Option<u16>,
     },
+    /// Write a watch file with public scripts and spare change addresses. No seed.
+    ExportWatch {
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long)]
+        password_file: Option<PathBuf>,
+        #[arg(long, default_value = "")]
+        passphrase: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Load a watch file into a datadir that has no seed wallet.
+    LoadWatch {
+        file: PathBuf,
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+    },
+    /// Build an unsigned request on the online node. Does not sign.
+    Prepare {
+        kind: String,
+        args: Vec<String>,
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Verify a signed response and broadcast it only if every signature checks out.
+    SubmitSigned {
+        request: PathBuf,
+        signed: PathBuf,
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        rpc_port: Option<u16>,
+    },
     /// Move coins to the next ladder scheme.
     Migrate {
         #[arg(long, default_value = ".canary")]
@@ -473,6 +527,32 @@ enum WalletCommand {
         network: String,
         #[arg(long)]
         rpc_port: Option<u16>,
+    },
+}
+
+#[derive(Subcommand)]
+enum OfflineCommand {
+    /// Print the review computed from the request bytes.
+    Review {
+        request: PathBuf,
+    },
+    /// Sign after `--confirm` matches the fingerprint printed by review.
+    Sign {
+        request: PathBuf,
+        #[arg(long)]
+        confirm: String,
+        #[arg(long, default_value = ".canary")]
+        datadir: PathBuf,
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long)]
+        password_file: Option<PathBuf>,
+        #[arg(long, default_value = "")]
+        passphrase: String,
+        #[arg(long)]
+        out: PathBuf,
     },
 }
 
@@ -621,6 +701,7 @@ fn run(cli: Cli) -> Result<(), String> {
             max_peers_per_ip,
         ),
         Command::Wallet { command } => run_wallet(command),
+        Command::Offline { command } => run_offline(command),
         Command::Status {
             datadir,
             network,
@@ -1277,6 +1358,99 @@ fn run_wallet(command: WalletCommand) -> Result<(), String> {
             println!("{}", signed.as_str().unwrap_or(""));
             Ok(())
         }
+        WalletCommand::ExportWatch {
+            datadir,
+            network,
+            password,
+            password_file,
+            passphrase,
+            out,
+        } => {
+            let password = wallet_password(password, password_file)?;
+            let params = params_for(&network)?;
+            let path = datadir.join("wallet.json");
+            let mut wallet = Wallet::load(&path).map_err(|e| e.to_string())?;
+            wallet.set_hrp(&params.hrp);
+            wallet
+                .unlock_with_passphrase(&password, &passphrase)
+                .map_err(|e| e.to_string())?;
+            let text = wallet.export_watch().map_err(|e| e.to_string())?;
+            wallet.save(&path).map_err(|e| e.to_string())?;
+            std::fs::write(&out, text).map_err(|e| e.to_string())?;
+            println!("wrote {}", out.display());
+            Ok(())
+        }
+        WalletCommand::LoadWatch {
+            file,
+            datadir,
+            network,
+            rpc_port,
+        } => {
+            let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+            if node_up(&datadir, &network, rpc_port) {
+                rpc_wallet(&datadir, &network, rpc_port, "loadwatch", json!([text]))?;
+            } else {
+                if datadir.join("wallet.json").exists() {
+                    return Err("this datadir has a seed wallet".into());
+                }
+                std::fs::create_dir_all(&datadir).map_err(|e| e.to_string())?;
+                let wallet = Wallet::from_watch(&text).map_err(|e| e.to_string())?;
+                wallet
+                    .save_watch(&datadir.join("watch.json"))
+                    .map_err(|e| e.to_string())?;
+            }
+            println!("watch-only wallet loaded");
+            Ok(())
+        }
+        WalletCommand::Prepare {
+            kind,
+            args,
+            datadir,
+            network,
+            rpc_port,
+            out,
+        } => {
+            let values: Vec<serde_json::Value> = args.into_iter().map(serde_json::Value::String).collect();
+            let request = rpc_wallet(
+                &datadir,
+                &network,
+                rpc_port,
+                "preparerequest",
+                json!([kind, values]),
+            )?;
+            let text = serde_json::to_string_pretty(&request).map_err(|e| e.to_string())?;
+            std::fs::write(&out, &text).map_err(|e| e.to_string())?;
+            if let Some(lines) = request["review"].as_array() {
+                for line in lines {
+                    println!("{}", line.as_str().unwrap_or(""));
+                }
+            }
+            println!("wrote {}", out.display());
+            Ok(())
+        }
+        WalletCommand::SubmitSigned {
+            request,
+            signed,
+            datadir,
+            network,
+            rpc_port,
+        } => {
+            let raw = std::fs::read_to_string(&request).map_err(|e| e.to_string())?;
+            let signed_text = std::fs::read_to_string(&signed).map_err(|e| e.to_string())?;
+            let signed_hex = serde_json::from_str::<serde_json::Value>(&signed_text)
+                .ok()
+                .and_then(|value| value["signed_tx"].as_str().map(str::to_string))
+                .unwrap_or(signed_text);
+            let result = rpc_wallet(
+                &datadir,
+                &network,
+                rpc_port,
+                "submitsigned",
+                json!([raw, signed_hex.trim()]),
+            )?;
+            println!("{}", result.as_str().unwrap_or(""));
+            Ok(())
+        }
         WalletCommand::Migrate {
             datadir,
             network,
@@ -1285,6 +1459,54 @@ fn run_wallet(command: WalletCommand) -> Result<(), String> {
             let moved = rpc_wallet(&datadir, &network, rpc_port, "migrate", json!([]))?;
             println!("{}", moved["txid"].as_str().unwrap_or(""));
             println!("{}", moved["address"].as_str().unwrap_or(""));
+            Ok(())
+        }
+    }
+}
+
+fn run_offline(command: OfflineCommand) -> Result<(), String> {
+    match command {
+        OfflineCommand::Review { request } => {
+            let text = std::fs::read_to_string(&request).map_err(|e| e.to_string())?;
+            let parsed = canary_wallet::request_from_json(&text).map_err(|e| e.to_string())?;
+            let review = canary_wallet::review_request(&parsed).map_err(|e| e.to_string())?;
+            for line in review.lines {
+                println!("{line}");
+            }
+            Ok(())
+        }
+        OfflineCommand::Sign {
+            request,
+            confirm,
+            datadir,
+            network,
+            password,
+            password_file,
+            passphrase,
+            out,
+        } => {
+            let password = wallet_password(password, password_file)?;
+            let params = params_for(&network)?;
+            let genesis = canary_consensus::Chain::open(params.clone()).genesis();
+            let path = datadir.join("wallet.json");
+            let mut wallet = Wallet::load(&path).map_err(|e| e.to_string())?;
+            wallet.set_hrp(&params.hrp);
+            wallet
+                .unlock_with_passphrase(&password, &passphrase)
+                .map_err(|e| e.to_string())?;
+            let text = std::fs::read_to_string(&request).map_err(|e| e.to_string())?;
+            let parsed = canary_wallet::request_from_json(&text).map_err(|e| e.to_string())?;
+            let review = canary_wallet::review_request(&parsed).map_err(|e| e.to_string())?;
+            for line in &review.lines {
+                println!("{line}");
+            }
+            let signed = wallet
+                .sign_offline(&parsed, &genesis, &confirm)
+                .map_err(|e| e.to_string())?;
+            let body = serde_json::to_string_pretty(&signed).map_err(|e| e.to_string())?;
+            std::fs::write(&out, body).map_err(|e| e.to_string())?;
+            wallet.lock();
+            println!("wrote {}", out.display());
             Ok(())
         }
     }
@@ -1542,7 +1764,12 @@ pub fn parse_cli_for_tests(args: &[&str]) -> Result<String, String> {
             WalletCommand::FillSwap { .. } => "wallet fill-swap".into(),
             WalletCommand::CancelSwap { .. } => "wallet cancel-swap".into(),
             WalletCommand::SignContract { .. } => "wallet sign-contract".into(),
+            WalletCommand::ExportWatch { .. } => "wallet export-watch".into(),
+            WalletCommand::LoadWatch { .. } => "wallet load-watch".into(),
+            WalletCommand::Prepare { .. } => "wallet prepare".into(),
+            WalletCommand::SubmitSigned { .. } => "wallet submit-signed".into(),
         },
+        Command::Offline { .. } => "offline".into(),
         Command::Status { .. } => "status".into(),
         Command::Peers { .. } => "peers".into(),
         Command::MineStart { .. } => "mine-start".into(),

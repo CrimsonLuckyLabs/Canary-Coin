@@ -170,6 +170,7 @@ impl Node {
         }
         let chain = loaded.chain;
         let wallet_path = config.datadir.join("wallet.json");
+        let watch_path = config.datadir.join("watch.json");
         let wallet = if wallet_path.exists() {
             let mut wallet = Wallet::load(&wallet_path).map_err(|e| e.to_string())?;
             wallet.set_hrp(&config.params.hrp);
@@ -179,6 +180,11 @@ impl Node {
                 wallet.set_scanned_height(chain.height());
                 let _ = wallet.save(&wallet_path);
             }
+            Some(wallet)
+        } else if watch_path.exists() {
+            let text = std::fs::read_to_string(&watch_path).map_err(|e| e.to_string())?;
+            let mut wallet = Wallet::from_watch(&text).map_err(|e| e.to_string())?;
+            wallet.set_hrp(&config.params.hrp);
             Some(wallet)
         } else {
             None
@@ -988,6 +994,13 @@ impl Shared {
     }
 
     fn save_wallet(wallet: &Wallet, path: &Path) -> Result<(), String> {
+        if wallet.is_watch_only() {
+            let watch = path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("watch.json");
+            return wallet.save_watch(&watch).map_err(|e| e.to_string());
+        }
         wallet.save(path).map_err(|e| e.to_string())
     }
 
@@ -1298,6 +1311,71 @@ impl Shared {
         self.submit_wallet_tx(tx)
     }
 
+    fn export_watch(&self) -> Result<String, String> {
+        let mut slot = self.wallet.lock().unwrap();
+        let wallet = slot.as_mut().ok_or("no wallet")?;
+        let text = wallet.export_watch().map_err(|e| e.to_string())?;
+        Self::save_wallet(wallet, &self.wallet_path)?;
+        self.touch();
+        Ok(text)
+    }
+
+    fn load_watch(&self, text: &str) -> Result<(), String> {
+        if self.wallet_path.exists() {
+            return Err(
+                "this datadir has a seed wallet; load a watch file only on a machine without wallet.json"
+                    .into(),
+            );
+        }
+        let mut wallet = canary_wallet::Wallet::from_watch(text).map_err(|e| e.to_string())?;
+        wallet.set_hrp(&self.params.hrp);
+        Self::save_wallet(&wallet, &self.wallet_path)?;
+        *self.wallet.lock().unwrap() = Some(wallet);
+        self.touch();
+        Ok(())
+    }
+
+    fn prepare_request(&self, kind: &str, args: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let skip = self.reserved();
+        let mut slot = self.wallet.lock().unwrap();
+        let wallet = slot.as_mut().ok_or("no wallet")?;
+        let chain = self.chain.lock().unwrap();
+        let request = wallet
+            .prepare(&chain, |wallet| {
+                prepare_kind(wallet, &chain, kind, args, &skip)
+            })
+            .map_err(|e| e.to_string())?;
+        drop(chain);
+        Self::save_wallet(wallet, &self.wallet_path)?;
+        serde_json::to_value(request).map_err(|e| e.to_string())
+    }
+
+    fn sign_offline(&self, raw: &str, confirm: &str) -> Result<serde_json::Value, String> {
+        let request = canary_wallet::request_from_json(raw).map_err(|e| e.to_string())?;
+        let mut slot = self.wallet.lock().unwrap();
+        let wallet = slot.as_mut().ok_or("no wallet")?;
+        let genesis = self.chain.lock().unwrap().genesis();
+        let signed = wallet
+            .sign_offline(&request, &genesis, confirm)
+            .map_err(|e| e.to_string())?;
+        self.touch();
+        serde_json::to_value(signed).map_err(|e| e.to_string())
+    }
+
+    fn submit_signed(&self, raw: &str, signed_hex: &str) -> Result<String, String> {
+        let request = canary_wallet::request_from_json(raw).map_err(|e| e.to_string())?;
+        let (tx, complete) = {
+            let chain = self.chain.lock().unwrap();
+            canary_wallet::verify_signed(&chain, &request, signed_hex).map_err(|e| e.to_string())?
+        };
+        if !complete {
+            return Ok(format!("partial {}", hex::encode(tx.encode())));
+        }
+        let id = self.accept_tx(tx, true)?;
+        self.touch();
+        Ok(hex::encode(id.0))
+    }
+
     fn sign_contract(&self, raw_hex: &str) -> Result<String, String> {
         let mut slot = self.wallet.lock().unwrap();
         let wallet = slot.as_mut().ok_or("no wallet")?;
@@ -1406,6 +1484,149 @@ fn parse_token_id(text: &str) -> Result<Hash, String> {
     let mut id = [0u8; 32];
     id.copy_from_slice(&bytes);
     Ok(Hash(id))
+}
+
+fn arg_text(args: &serde_json::Value, index: usize) -> Result<String, String> {
+    args.get(index)
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| format!("missing argument {index}"))
+}
+
+fn arg_u64(args: &serde_json::Value, index: usize) -> Result<u64, String> {
+    if let Some(value) = args.get(index).and_then(|value| value.as_u64()) {
+        return Ok(value);
+    }
+    arg_text(args, index)?
+        .parse()
+        .map_err(|_| format!("bad number at {index}"))
+}
+
+fn prepare_kind(
+    wallet: &mut Wallet,
+    chain: &canary_consensus::Chain,
+    kind: &str,
+    args: &serde_json::Value,
+    skip: &HashSet<OutPoint>,
+) -> Result<canary_consensus::Tx, canary_wallet::WalletError> {
+    let fail = |message: String| canary_wallet::WalletError::Message(message);
+    match kind {
+        "send" => wallet.send_canary(chain, &arg_text(args, 0).map_err(fail)?, &arg_text(args, 1).map_err(fail)?, skip),
+        "sendtoken" => wallet.send_token(
+            chain,
+            parse_token_id(&arg_text(args, 0).map_err(fail)?).map_err(fail)?,
+            &arg_text(args, 1).map_err(fail)?,
+            arg_u64(args, 2).map_err(fail)?,
+            skip,
+        ),
+        "issuetoken" => wallet.issue_token(
+            chain,
+            &arg_text(args, 0).map_err(fail)?,
+            &arg_text(args, 1).map_err(fail)?,
+            arg_u64(args, 2).map_err(fail)?,
+            skip,
+        ),
+        "burntoken" => wallet.burn_token(
+            chain,
+            parse_token_id(&arg_text(args, 0).map_err(fail)?).map_err(fail)?,
+            arg_u64(args, 1).map_err(fail)?,
+            skip,
+        ),
+        "createescrow" => {
+            let token_id = arg_text(args, 6).unwrap_or_default();
+            let token = if token_id.trim().is_empty() {
+                None
+            } else {
+                Some((
+                    parse_token_id(&token_id).map_err(fail)?,
+                    arg_u64(args, 7).map_err(fail)?,
+                ))
+            };
+            wallet.create_escrow(
+                chain,
+                &arg_text(args, 0).map_err(fail)?,
+                &arg_text(args, 1).map_err(fail)?,
+                &arg_text(args, 2).map_err(fail)?,
+                arg_u64(args, 3).map_err(fail)?,
+                token,
+                arg_u64(args, 4).map_err(fail)? as u32,
+                arg_u64(args, 5).map_err(fail)? as u32,
+                skip,
+            )
+        }
+        "createmulti" => {
+            let signers = if let Some(list) = args.get(1).and_then(|value| value.as_array()) {
+                list.iter()
+                    .map(|item| item.as_str().unwrap_or("").to_string())
+                    .collect::<Vec<_>>()
+            } else {
+                arg_text(args, 1)
+                    .map_err(fail)?
+                    .split(',')
+                    .map(|item| item.trim().to_string())
+                    .filter(|item| !item.is_empty())
+                    .collect()
+            };
+            wallet.create_multi(
+                chain,
+                arg_u64(args, 0).map_err(fail)? as u8,
+                &signers,
+                arg_u64(args, 2).map_err(fail)?,
+                None,
+                skip,
+            )
+        }
+        "createswap" => {
+            let offer = arg_text(args, 0).unwrap_or_default();
+            let want = arg_text(args, 2).unwrap_or_default();
+            let offer_id = if offer.is_empty() || offer == "CANARY" {
+                None
+            } else {
+                Some(parse_token_id(&offer).map_err(fail)?)
+            };
+            let want_id = if want.is_empty() || want == "CANARY" {
+                None
+            } else {
+                Some(parse_token_id(&want).map_err(fail)?)
+            };
+            wallet.create_swap(
+                chain,
+                offer_id,
+                arg_u64(args, 1).map_err(fail)?,
+                want_id,
+                arg_u64(args, 3).map_err(fail)?,
+                arg_u64(args, 4).map_err(fail)? as u32,
+                skip,
+            )
+        }
+        "spendescrow" => wallet.spend_escrow(
+            chain,
+            parse_token_id(&arg_text(args, 0).map_err(fail)?).map_err(fail)?,
+            arg_u64(args, 1).map_err(fail)? as u32,
+            &arg_text(args, 2).map_err(fail)?,
+            skip,
+        ),
+        "spendmulti" => wallet.spend_multi(
+            chain,
+            parse_token_id(&arg_text(args, 0).map_err(fail)?).map_err(fail)?,
+            arg_u64(args, 1).map_err(fail)? as u32,
+            &arg_text(args, 2).map_err(fail)?,
+            skip,
+        ),
+        "fillswap" => wallet.fill_swap(
+            chain,
+            parse_token_id(&arg_text(args, 0).map_err(fail)?).map_err(fail)?,
+            arg_u64(args, 1).map_err(fail)? as u32,
+            skip,
+        ),
+        "cancelswap" => wallet.cancel_swap(
+            chain,
+            parse_token_id(&arg_text(args, 0).map_err(fail)?).map_err(fail)?,
+            arg_u64(args, 1).map_err(fail)? as u32,
+            skip,
+        ),
+        _ => Err(fail("unknown prepare kind".into())),
+    }
 }
 
 fn note_mine(shared: &Shared, tries: u64, tickets: u64, elapsed_ms: u64, found: bool) {

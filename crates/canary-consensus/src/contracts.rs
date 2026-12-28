@@ -386,7 +386,7 @@ pub fn contract_sigops(witness: &Witness) -> usize {
     }
 }
 
-fn party_auth_ok(
+pub fn party_auth_ok(
     party: &Party,
     auth: &PartyAuth,
     sighash: &Hash,

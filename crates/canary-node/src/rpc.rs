@@ -473,9 +473,16 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError
         }
         "walletstatus" => {
             let (has_wallet, unlocked) = shared.wallet_status();
+            let watch_only = shared
+                .wallet
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|wallet| wallet.is_watch_only());
             Ok(json!({
                 "has_wallet": has_wallet,
                 "unlocked": unlocked,
+                "watch_only": watch_only,
                 "autolock_seconds": shared.autolock_secs.load(Ordering::Relaxed),
             }))
         }
@@ -903,6 +910,37 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError
         "signcontract" => {
             let raw = text(0)?;
             Ok(json!(shared.sign_contract(&raw)?))
+        }
+        "exportwatch" => Ok(json!(shared.export_watch()?)),
+        "loadwatch" => {
+            let text = text(0)?;
+            shared.load_watch(&text)?;
+            Ok(json!(true))
+        }
+        "preparerequest" => {
+            let kind = text(0)?;
+            let args = p(1);
+            Ok(shared.prepare_request(&kind, &args)?)
+        }
+        "reviewrequest" => {
+            let raw = text(0)?;
+            let request = canary_wallet::request_from_json(&raw).map_err(|e| e.to_string())?;
+            let review = canary_wallet::review_request(&request).map_err(|e| e.to_string())?;
+            Ok(json!({
+                "fingerprint": review.fingerprint,
+                "fee_feathers": review.fee_feathers,
+                "lines": review.lines,
+            }))
+        }
+        "signoffline" => {
+            let raw = text(0)?;
+            let confirm = text(1)?;
+            Ok(shared.sign_offline(&raw, &confirm)?)
+        }
+        "submitsigned" => {
+            let raw = text(0)?;
+            let signed = text(1)?;
+            Ok(json!(shared.submit_signed(&raw, &signed)?))
         }
         _ => Err(format!("unknown method {method}").into()),
     }

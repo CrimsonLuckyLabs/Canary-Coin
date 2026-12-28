@@ -476,6 +476,16 @@ impl Script {
         encode_script(self, &mut out);
         out
     }
+
+    /// Decode one script and reject leftover bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let mut input = bytes;
+        let script = decode_script(&mut input)?;
+        if !input.is_empty() {
+            return Err(Error::Codec);
+        }
+        Ok(script)
+    }
 }
 
 fn encode_script(script: &Script, out: &mut Vec<u8>) {

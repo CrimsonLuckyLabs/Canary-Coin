@@ -41,8 +41,9 @@ mod token_flow;
 mod contract_flow;
 
 pub use contracts::{
-    contract_create_ok, contract_script_ok, Party, PartyAuth, ESCROW_CLAIM, ESCROW_REFUND,
-    ESCROW_RELEASE, MAX_CONTRACT_LIFE, MAX_MULTI_SIGNERS, MULTI_SPEND, SWAP_CANCEL, SWAP_FILL,
+    contract_create_ok, contract_script_ok, party_auth_ok, Party, PartyAuth, ESCROW_CLAIM,
+    ESCROW_REFUND, ESCROW_RELEASE, MAX_CONTRACT_LIFE, MAX_MULTI_SIGNERS, MULTI_SPEND, SWAP_CANCEL,
+    SWAP_FILL,
 };
 pub use tokens::{
     token_id, token_name_ok, token_script_ok, token_shape_ok, token_supply_ok, token_ticker_ok,

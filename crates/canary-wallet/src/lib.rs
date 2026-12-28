@@ -130,7 +130,16 @@ pub struct Wallet {
     meta: Meta,
     opened: Option<Opened>,
     blob: EncryptedBlob,
+    /// Public scripts only. A watch-only wallet cannot unlock or sign.
+    watch_only: bool,
+    /// Build the transaction and leave witnesses empty for an offline signer.
+    defer_sign: bool,
 }
+
+mod offline;
+pub use offline::{
+    request_from_json, review_request, verify_signed, Review, SigningRequest, SPARE_CHANGE,
+};
 
 impl Wallet {
     pub fn create(password: &str, kdf: KdfParams) -> Result<(Self, String), WalletError> {
@@ -185,10 +194,17 @@ impl Wallet {
                 cache: HashMap::new(),
             }),
             blob,
+            watch_only: false,
+            defer_sign: false,
         })
     }
 
     pub fn save(&self, path: &Path) -> Result<(), WalletError> {
+        if self.watch_only {
+            return Err(WalletError::Message(
+                "a watch-only wallet has no seed to save".into(),
+            ));
+        }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| WalletError::Message(e.to_string()))?;
@@ -229,7 +245,13 @@ impl Wallet {
                 ciphertext: hex::decode(&body.ciphertext)
                     .map_err(|e| WalletError::Message(e.to_string()))?,
             },
+            watch_only: false,
+            defer_sign: false,
         })
+    }
+
+    pub fn is_watch_only(&self) -> bool {
+        self.watch_only
     }
 
     pub fn unlock(&mut self, password: &str) -> Result<(), WalletError> {
@@ -241,6 +263,11 @@ impl Wallet {
         password: &str,
         passphrase: &str,
     ) -> Result<(), WalletError> {
+        if self.watch_only {
+            return Err(WalletError::Message(
+                "a watch-only wallet cannot unlock; the seed stays on the offline signer".into(),
+            ));
+        }
         let plain = decrypt_blob(password.as_bytes(), &self.blob)
             .map_err(|_| WalletError::Message("wrong password".into()))?;
         let phrase =
@@ -863,13 +890,12 @@ impl Wallet {
         if emergency && !backup_allowed(chain, scheme) {
             return Err(WalletError::NotRed);
         }
+        self.require_signer()?;
         // before a change key is taken, so a refused send changes nothing
         if estimated_size(inputs.len(), 2, scheme) > MAX_TX_BYTES as u64 {
             return Err(too_large(inputs.len()));
         }
-        let change_index = self.meta.next_change;
-        self.meta.next_change = self.meta.next_change.saturating_add(1);
-        let change_known = self.known_hd(scheme, HD_CHANGE, change_index, "change")?;
+        let change_known = self.take_change(scheme)?;
         let change_script = script_of(&change_known);
         let estimate = estimated_size(inputs.len(), 2, scheme);
         let mut fee =
@@ -949,6 +975,9 @@ impl Wallet {
             output_tokens: Vec::new(),
             token_op: canary_consensus::TokenOp::Transfer,
         };
+        if self.defer_sign {
+            return Ok(tx);
+        }
         for (index, (op, entry, known)) in inputs.iter().enumerate() {
             let _ = op;
             let scheme = SchemeId::from_u8(known.scheme)
@@ -975,6 +1004,41 @@ impl Wallet {
             }
         }
         Ok(tx)
+    }
+
+    fn require_signer(&self) -> Result<(), WalletError> {
+        if self.watch_only && !self.defer_sign {
+            return Err(WalletError::Message(
+                "this wallet is watch-only; prepare an offline signing request".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn take_change(&mut self, scheme: SchemeId) -> Result<Known, WalletError> {
+        let change_index = self.meta.next_change;
+        if self.watch_only {
+            let known = self
+                .meta
+                .known
+                .iter()
+                .find(|known| {
+                    known.kind == "change"
+                        && known.index == change_index
+                        && known.scheme == scheme as u8
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    WalletError::Message(
+                        "no spare change address left; export the watch file again from the offline wallet"
+                            .into(),
+                    )
+                })?;
+            self.meta.next_change = self.meta.next_change.saturating_add(1);
+            return Ok(known);
+        }
+        self.meta.next_change = self.meta.next_change.saturating_add(1);
+        self.known_hd(scheme, HD_CHANGE, change_index, "change")
     }
 
     fn collect(
@@ -1412,6 +1476,7 @@ impl Wallet {
                 "native tokens are not active on this network yet".into(),
             ));
         }
+        self.require_signer()?;
         let scheme = SchemeId::from_u8(inputs[0].2.scheme)
             .ok_or_else(|| WalletError::Message("scheme".into()))?;
         if inputs.iter().any(|(_, _, known)| known.scheme != scheme as u8) {
@@ -1432,9 +1497,7 @@ impl Wallet {
             .try_fold(0u64, |acc, (_, value, _)| acc.checked_add(*value))
             .ok_or(WalletError::Funds)?;
         let rate = chain.params().relay_fee_feathers_per_byte;
-        let change_index = self.meta.next_change;
-        self.meta.next_change = self.meta.next_change.saturating_add(1);
-        let change_known = self.known_hd(scheme, HD_CHANGE, change_index, "change")?;
+        let change_known = self.take_change(scheme)?;
         let change_script = script_of(&change_known);
         let mut fee = fee_feathers(800, rate).unwrap_or(800);
         for _ in 0..8 {
@@ -1474,26 +1537,28 @@ impl Wallet {
                 output_tokens: holds,
                 token_op: op.clone(),
             };
-            for (index, (_, entry, known)) in inputs.iter().enumerate() {
-                let msg = sighash(&chain.genesis(), &tx, index, entry.value, &entry.script);
-                if emergency {
-                    let backup =
-                        self.keypair(SchemeId::SlhDsaShake128s, known.index, known.hd_chain)?;
-                    let sig = sign(SchemeId::SlhDsaShake128s, &backup.secret, &msg.0)
-                        .map_err(|e| WalletError::Message(e.to_string()))?;
-                    tx.inputs[index].witness = Witness::Emergency {
-                        public: backup.public.clone(),
-                        signature: sig,
-                    };
-                } else {
-                    let key = self.keypair(scheme, known.index, known.hd_chain)?;
-                    let sig = sign(scheme, &key.secret, &msg.0)
-                        .map_err(|e| WalletError::Message(e.to_string()))?;
-                    tx.inputs[index].witness = Witness::Standard {
-                        scheme,
-                        public: key.public.clone(),
-                        signature: sig,
-                    };
+            if !self.defer_sign {
+                for (index, (_, entry, known)) in inputs.iter().enumerate() {
+                    let msg = sighash(&chain.genesis(), &tx, index, entry.value, &entry.script);
+                    if emergency {
+                        let backup =
+                            self.keypair(SchemeId::SlhDsaShake128s, known.index, known.hd_chain)?;
+                        let sig = sign(SchemeId::SlhDsaShake128s, &backup.secret, &msg.0)
+                            .map_err(|e| WalletError::Message(e.to_string()))?;
+                        tx.inputs[index].witness = Witness::Emergency {
+                            public: backup.public.clone(),
+                            signature: sig,
+                        };
+                    } else {
+                        let key = self.keypair(scheme, known.index, known.hd_chain)?;
+                        let sig = sign(scheme, &key.secret, &msg.0)
+                            .map_err(|e| WalletError::Message(e.to_string()))?;
+                        tx.inputs[index].witness = Witness::Standard {
+                            scheme,
+                            public: key.public.clone(),
+                            signature: sig,
+                        };
+                    }
                 }
             }
             let size = tx.encode().len();
@@ -1989,6 +2054,7 @@ impl Wallet {
                 "native tokens are not active on this network yet".into(),
             ));
         }
+        self.require_signer()?;
         let sum: u64 = inputs
             .iter()
             .try_fold(0u64, |acc, (_, entry, _)| acc.checked_add(entry.value))
@@ -1998,14 +2064,12 @@ impl Wallet {
             .try_fold(0u64, |acc, (_, value, _)| acc.checked_add(*value))
             .ok_or(WalletError::Funds)?;
         let rate = chain.params().relay_fee_feathers_per_byte;
-        let change_index = self.meta.next_change;
-        self.meta.next_change = self.meta.next_change.saturating_add(1);
         let scheme = inputs
             .iter()
             .find_map(|(_, _, known)| known.as_ref().map(|known| known.scheme))
             .and_then(SchemeId::from_u8)
             .unwrap_or(SchemeId::Falcon512);
-        let change_known = self.known_hd(scheme, HD_CHANGE, change_index, "change")?;
+        let change_known = self.take_change(scheme)?;
         let change_script = script_of(&change_known);
         let mut fee = fee_feathers(1_200, rate).unwrap_or(1_200);
         for _ in 0..8 {
@@ -2053,13 +2117,18 @@ impl Wallet {
                     };
                     continue;
                 }
+                if self.defer_sign {
+                    continue;
+                }
                 let known = known
                     .as_ref()
                     .ok_or_else(|| WalletError::Message("missing key".into()))?;
                 let msg = sighash(&chain.genesis(), &tx, index, entry.value, &entry.script);
                 tx.inputs[index].witness = self.sign_plain(chain, known, &msg)?;
             }
-            self.attach_contract_auths(chain, &mut tx)?;
+            if !self.defer_sign {
+                self.attach_contract_auths(chain, &mut tx)?;
+            }
             let size = tx.encode().len();
             if size > MAX_TX_BYTES {
                 return Err(too_large(inputs.len()));
@@ -2976,5 +3045,158 @@ mod tests {
         let block = chain.mine(script, 20, time, vec![refund], 48).unwrap();
         chain.consider(block, time).unwrap();
         assert!(wallet.list_contracts(&chain).is_empty());
+    }
+
+    fn funded_wallet() -> (Chain, Wallet, String) {
+        use canary_consensus::{Chain, NetworkParams};
+        let params = NetworkParams::devnet();
+        let mut chain = Chain::open(params.clone());
+        let (mut wallet, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        wallet.set_hrp(params.hrp);
+        let receive = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let script = script_from_address(&receive).unwrap();
+        for extra in 1..3 {
+            let time = chain.tip_time() + params.target_spacing_ms;
+            let block = chain.mine(script.clone(), extra, time, vec![], 48).unwrap();
+            chain.consider(block, time).unwrap();
+        }
+        (chain, wallet, receive)
+    }
+
+    #[test]
+    fn offline_sign_roundtrip_and_rejects_tamper_replay_and_wrong_network() {
+        let (mut chain, mut wallet, _) = funded_wallet();
+        let (mut bob, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        bob.set_hrp(chain.params().hrp);
+        let dest = bob.new_address(SchemeId::Falcon512).unwrap();
+        let watch = wallet.export_watch().unwrap();
+        assert!(!watch.contains("ciphertext"));
+        let mut view = Wallet::from_watch(&watch).unwrap();
+        assert!(view.is_watch_only());
+        assert!(view.unlock("pw").is_err());
+        let request = view
+            .prepare(&chain, |wallet| {
+                wallet.send_canary(&chain, &dest, "1", &HashSet::new())
+            })
+            .unwrap();
+        let review = review_request(&request).unwrap();
+        assert!(review.lines.iter().any(|line| line.contains(&dest)));
+        assert!(review.fee_feathers > 0);
+        assert!(wallet
+            .sign_offline(&request, &chain.genesis(), "nope")
+            .is_err());
+        let other = Hash::sha3(b"other-genesis", &[]);
+        assert!(wallet
+            .sign_offline(&request, &other, &review.fingerprint)
+            .is_err());
+        let mut tampered = request.clone();
+        tampered.review[0] = "fingerprint deadbeef".into();
+        let text = serde_json::to_string(&tampered).unwrap();
+        assert!(request_from_json(&text).is_err());
+
+        let signed = wallet
+            .sign_offline(&request, &chain.genesis(), &review.fingerprint)
+            .unwrap();
+        let (tx, complete) = verify_signed(&chain, &request, &signed.signed_tx).unwrap();
+        assert!(complete);
+        let mut bad = Tx::decode(&hex::decode(&signed.signed_tx).unwrap()).unwrap();
+        bad.outputs[0].value = bad.outputs[0].value.saturating_sub(1);
+        assert!(verify_signed(&chain, &request, &hex::encode(bad.encode())).is_err());
+        let mut forged = Tx::decode(&hex::decode(&signed.signed_tx).unwrap()).unwrap();
+        if let Witness::Standard { signature, .. } = &mut forged.inputs[0].witness {
+            let last = signature.len() - 1;
+            signature[last] ^= 1;
+        }
+        assert!(verify_signed(&chain, &request, &hex::encode(forged.encode())).is_err());
+
+        let script = script_from_address(&wallet.address_records()[0].address).unwrap();
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        let block = chain.mine(script, 3, time, vec![tx], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        assert!(verify_signed(&chain, &request, &signed.signed_tx).is_err());
+    }
+
+    #[test]
+    fn offline_review_covers_token_identity_and_escrow_terms() {
+        use canary_consensus::{Chain, NetworkParams};
+        let mut params = NetworkParams::devnet();
+        params.tokens_activation_mtp_ms = Some(0);
+        params.contracts_activation_mtp_ms = Some(0);
+        let mut chain = Chain::open(params.clone());
+        let (mut wallet, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        wallet.set_hrp(params.hrp);
+        let receive = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let script = script_from_address(&receive).unwrap();
+        for extra in 1..3 {
+            let time = chain.tip_time() + params.target_spacing_ms;
+            let block = chain.mine(script.clone(), extra, time, vec![], 48).unwrap();
+            chain.consider(block, time).unwrap();
+        }
+        let issue = wallet
+            .prepare(&chain, |wallet| {
+                wallet.issue_token(&chain, "Gold", "GLD", 50, &HashSet::new())
+            })
+            .unwrap();
+        let issue_review = review_request(&issue).unwrap();
+        assert!(issue_review
+            .lines
+            .iter()
+            .any(|line| line.contains("issue token GLD Gold supply 50")));
+        let signed = wallet
+            .sign_offline(&issue, &chain.genesis(), &issue_review.fingerprint)
+            .unwrap();
+        let (tx, complete) = verify_signed(&chain, &issue, &signed.signed_tx).unwrap();
+        assert!(complete);
+        let id = match &tx.token_op {
+            canary_consensus::TokenOp::Issue { .. } => tx.output_token(0).unwrap().id,
+            _ => panic!("issue"),
+        };
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain.mine(script.clone(), 3, time, vec![tx], 48).unwrap();
+        chain.consider(block, time).unwrap();
+
+        let (mut bob, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        bob.set_hrp(params.hrp);
+        let dest = bob.new_address(SchemeId::Falcon512).unwrap();
+        let send = wallet
+            .prepare(&chain, |wallet| {
+                wallet.send_token(&chain, id, &dest, 7, &HashSet::new())
+            })
+            .unwrap();
+        let send_review = review_request(&send).unwrap();
+        let id_hex = hex::encode(id.0);
+        assert!(send_review.lines.iter().any(|line| line.contains(&id_hex)));
+        assert!(send_review.lines.iter().any(|line| line.contains(&dest)));
+        let signed = wallet
+            .sign_offline(&send, &chain.genesis(), &send_review.fingerprint)
+            .unwrap();
+        assert!(verify_signed(&chain, &send, &signed.signed_tx).unwrap().1);
+
+        let seller = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let arbiter = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let escrow = wallet
+            .prepare(&chain, |wallet| {
+                wallet.create_escrow(
+                    &chain,
+                    &receive,
+                    &seller,
+                    &arbiter,
+                    40_000,
+                    None,
+                    4,
+                    4,
+                    &HashSet::new(),
+                )
+            })
+            .unwrap();
+        let escrow_review = review_request(&escrow).unwrap();
+        assert!(escrow_review
+            .lines
+            .iter()
+            .any(|line| line.contains("escrow") && line.contains("timeout") && line.contains(&seller)));
+        let signed = wallet
+            .sign_offline(&escrow, &chain.genesis(), &escrow_review.fingerprint)
+            .unwrap();
+        assert!(verify_signed(&chain, &escrow, &signed.signed_tx).unwrap().1);
     }
 }
