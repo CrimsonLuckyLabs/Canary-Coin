@@ -201,7 +201,13 @@ impl Chain {
 
     /// Token rules for one transaction whose inputs are already resolved.
     /// The mempool uses this with chain outputs and earlier mempool outputs.
-    pub fn check_tx_tokens(&self, tx: &Tx, inputs: &[UtxoEntry]) -> Result<(), Error> {
+    /// `issued_here` holds tokens issued by those earlier mempool transactions.
+    pub fn check_tx_tokens(
+        &self,
+        tx: &Tx,
+        inputs: &[UtxoEntry],
+        issued_here: &HashMap<Hash, TokenRecord>,
+    ) -> Result<(), Error> {
         if tx.version == 2 && !self.tokens_active() {
             return Err(Error::Tx);
         }
@@ -217,7 +223,7 @@ impl Chain {
         if resolved.len() != tx.inputs.len() {
             return Err(Error::Tx);
         }
-        self.check_tokens(tx, &resolved, &HashMap::new(), self.height().saturating_add(1))
+        self.check_tokens(tx, &resolved, issued_here, self.height().saturating_add(1))
     }
 
     /// Creation checks for contract outputs. Spends are checked with [`Self::check_input`].

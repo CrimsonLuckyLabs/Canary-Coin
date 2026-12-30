@@ -141,7 +141,8 @@ impl Mempool {
         for input in &tx.inputs {
             resolved.push(self.output(chain, &input.prev)?);
         }
-        if chain.check_tx_tokens(&tx, &resolved).is_err() {
+        let issued = self.issued_in_pool(chain, None);
+        if chain.check_tx_tokens(&tx, &resolved, &issued).is_err() {
             return Err(MempoolError::Consensus);
         }
         if chain
@@ -152,13 +153,16 @@ impl Mempool {
         }
         if let canary_consensus::TokenOp::Burn { id, amount } = tx.token_op {
             let pending = self.pending_burn(&id).ok_or(MempoolError::Consensus)?;
-            let burned = chain.token(&id).map(|record| record.burned).unwrap_or(0);
-            let supply = chain.token(&id).map(|record| record.supply).unwrap_or(0);
-            let total = burned
+            let record = chain.token(&id).cloned().or_else(|| issued.get(&id).cloned());
+            let Some(record) = record else {
+                return Err(MempoolError::Consensus);
+            };
+            let total = record
+                .burned
                 .checked_add(pending)
                 .and_then(|v| v.checked_add(amount))
                 .ok_or(MempoolError::Consensus)?;
-            if supply == 0 || total > supply {
+            if total > record.supply {
                 return Err(MempoolError::Consensus);
             }
         }
@@ -209,7 +213,7 @@ impl Mempool {
             let drop_ids: Vec<Hash> = self
                 .txs
                 .iter()
-                .filter(|(_, tx)| !self.allowed_now(chain, tx))
+                .filter(|(_, tx)| !self.still_valid(chain, tx))
                 .map(|(id, _)| *id)
                 .collect();
             if drop_ids.is_empty() {
@@ -228,7 +232,7 @@ impl Mempool {
         let mut left: Vec<Tx> = self
             .txs
             .values()
-            .filter(|tx| self.allowed_now(chain, tx))
+            .filter(|tx| self.still_valid(chain, tx))
             .cloned()
             .collect();
         left.sort_by(|a, b| a.txid().cmp(&b.txid()));
@@ -312,6 +316,107 @@ impl Mempool {
         })
     }
 
+    /// A pooled transaction can stay only while the next block could include it.
+    /// Contract creates and swap fills expire by height. Leaving one in the
+    /// template makes the whole template fail and stops mining.
+    fn still_valid(&self, chain: &Chain, tx: &Tx) -> bool {
+        if !self.allowed_now(chain, tx) {
+            return false;
+        }
+        if tx
+            .inputs
+            .iter()
+            .any(|input| self.output(chain, &input.prev).is_err())
+        {
+            return false;
+        }
+        let height = chain.height().saturating_add(1);
+        if chain.check_tx_contracts(tx, height).is_err() {
+            return false;
+        }
+        for (index, input) in tx.inputs.iter().enumerate() {
+            let Ok(entry) = self.output(chain, &input.prev) else {
+                return false;
+            };
+            if !canary_consensus::contract_script_ok(&entry.script) {
+                continue;
+            }
+            let msg = sighash(&chain.genesis(), tx, index, entry.value, &entry.script);
+            if chain
+                .check_input(tx, &entry, &input.witness, &msg, height, index)
+                .is_err()
+            {
+                return false;
+            }
+        }
+        if tx.version == 2 {
+            let mut resolved = Vec::with_capacity(tx.inputs.len());
+            for input in &tx.inputs {
+                let Ok(entry) = self.output(chain, &input.prev) else {
+                    return false;
+                };
+                resolved.push(entry);
+            }
+            let issued = self.issued_in_pool(chain, Some(tx.txid()));
+            if chain.check_tx_tokens(tx, &resolved, &issued).is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Tokens issued by pooled transactions. `skip` leaves out the transaction
+    /// being checked, so an issue is not treated as already known.
+    fn issued_in_pool(
+        &self,
+        chain: &Chain,
+        skip: Option<Hash>,
+    ) -> HashMap<canary_primitives::Hash, canary_consensus::TokenRecord> {
+        let mut issued = HashMap::new();
+        for tx in self.txs.values() {
+            if skip == Some(tx.txid()) {
+                continue;
+            }
+            let canary_consensus::TokenOp::Issue {
+                name,
+                ticker,
+                supply,
+            } = &tx.token_op
+            else {
+                continue;
+            };
+            let Some(first) = tx.inputs.first() else {
+                continue;
+            };
+            let Ok(entry) = self.output(chain, &first.prev) else {
+                continue;
+            };
+            let id = canary_consensus::token_id(
+                &chain.genesis(),
+                &first.prev.txid,
+                first.prev.vout,
+                name,
+                ticker,
+                *supply,
+                &entry.script,
+            );
+            issued.insert(
+                id,
+                canary_consensus::TokenRecord {
+                    id,
+                    name: name.clone(),
+                    ticker: ticker.clone(),
+                    supply: *supply,
+                    burned: 0,
+                    creator: entry.script,
+                    issue_txid: tx.txid(),
+                    issue_height: chain.height().saturating_add(1),
+                },
+            );
+        }
+        issued
+    }
+
     fn remove_one(&mut self, id: &Hash) {
         if let Some(tx) = self.txs.remove(id) {
             self.bytes = self.bytes.saturating_sub(tx.encode().len());
@@ -371,13 +476,15 @@ impl Mempool {
     }
 
     fn issues_conflict(&self, chain: &Chain, tx: &Tx) -> bool {
-        let Some(id) = issue_id(chain, tx) else {
+        let Some(id) = issue_id(self, chain, tx) else {
             return true;
         };
         if chain.token(&id).is_some() {
             return true;
         }
-        self.txs.values().any(|other| issue_id(chain, other) == Some(id))
+        self.txs
+            .values()
+            .any(|other| issue_id(self, chain, other) == Some(id))
     }
 
     /// Drop primary spends of `scheme` so a revealed key cannot be spent from
@@ -408,7 +515,7 @@ impl Default for Mempool {
     }
 }
 
-fn issue_id(chain: &Chain, tx: &Tx) -> Option<canary_primitives::Hash> {
+fn issue_id(pool: &Mempool, chain: &Chain, tx: &Tx) -> Option<canary_primitives::Hash> {
     let canary_consensus::TokenOp::Issue {
         name,
         ticker,
@@ -418,7 +525,7 @@ fn issue_id(chain: &Chain, tx: &Tx) -> Option<canary_primitives::Hash> {
         return None;
     };
     let first = tx.inputs.first()?;
-    let entry = chain.utxo(&first.prev)?;
+    let entry = pool.output(chain, &first.prev).ok()?;
     Some(canary_consensus::token_id(
         &chain.genesis(),
         &first.prev.txid,
@@ -953,5 +1060,482 @@ mod tests {
             .expect("template skips the inactive token transaction");
         pool.drop_inactive(&chain);
         assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn the_pool_accepts_a_transfer_of_an_unconfirmed_issue() {
+        use canary_consensus::{token_id, TokenHold, TokenOp, TOKEN_CARRIER_FEATHERS};
+
+        let mut params = NetworkParams::devnet();
+        params.tokens_activation_mtp_ms = Some(0);
+        let user = keygen(SchemeId::Falcon512, &[11u8; 32]).unwrap();
+        let script = Script::PayToKey {
+            scheme: SchemeId::Falcon512,
+            pk_hash: canary_crypto::pk_hash(SchemeId::Falcon512, &user.public),
+            backup_hash: canary_primitives::Hash::zero(),
+        };
+        let mut chain = Chain::open(params);
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        let block = chain.mine(script.clone(), 1, time, vec![], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        let (prev, entry) = chain.unspent(&script)[0].clone();
+        let id = token_id(
+            &chain.genesis(),
+            &prev.txid,
+            prev.vout,
+            "Pool",
+            "POOL",
+            6,
+            &script,
+        );
+        let mut issue = Tx {
+            version: 2,
+            inputs: vec![TxIn {
+                prev: prev.clone(),
+                sequence: 0,
+                witness: Witness::Empty,
+            }],
+            outputs: vec![
+                TxOut {
+                    value: TOKEN_CARRIER_FEATHERS,
+                    script: script.clone(),
+                },
+                TxOut {
+                    value: entry.value - TOKEN_CARRIER_FEATHERS - 20_000,
+                    script: script.clone(),
+                },
+            ],
+            lock_time: 0,
+            extra: 0,
+            output_tokens: vec![Some(TokenHold { id, amount: 6 }), None],
+            token_op: TokenOp::Issue {
+                name: "Pool".into(),
+                ticker: "POOL".into(),
+                supply: 6,
+            },
+        };
+        let msg = sighash(&chain.genesis(), &issue, 0, entry.value, &entry.script);
+        issue.inputs[0].witness = Witness::Standard {
+            scheme: user.scheme,
+            public: user.public.clone(),
+            signature: sign(user.scheme, &user.secret, &msg.0).unwrap(),
+        };
+        let issue_id = issue.txid();
+        let mut send = Tx {
+            version: 2,
+            inputs: vec![
+                TxIn {
+                    prev: OutPoint {
+                        txid: issue_id,
+                        vout: 0,
+                    },
+                    sequence: 0,
+                    witness: Witness::Empty,
+                },
+                TxIn {
+                    prev: OutPoint {
+                        txid: issue_id,
+                        vout: 1,
+                    },
+                    sequence: 0,
+                    witness: Witness::Empty,
+                },
+            ],
+            outputs: vec![TxOut {
+                value: TOKEN_CARRIER_FEATHERS,
+                script: script.clone(),
+            }],
+            lock_time: 0,
+            extra: 0,
+            output_tokens: vec![Some(TokenHold { id, amount: 6 })],
+            token_op: TokenOp::Transfer,
+        };
+        let held = UtxoEntry {
+            value: TOKEN_CARRIER_FEATHERS,
+            script: script.clone(),
+            height: u64::MAX,
+            coinbase: false,
+            token: Some(TokenHold { id, amount: 6 }),
+        };
+        let change = UtxoEntry {
+            value: entry.value - TOKEN_CARRIER_FEATHERS - 20_000,
+            script: script.clone(),
+            height: u64::MAX,
+            coinbase: false,
+            token: None,
+        };
+        for (index, spent) in [(0usize, &held), (1, &change)] {
+            let msg = sighash(&chain.genesis(), &send, index, spent.value, &spent.script);
+            send.inputs[index].witness = Witness::Standard {
+                scheme: user.scheme,
+                public: user.public.clone(),
+                signature: sign(user.scheme, &user.secret, &msg.0).unwrap(),
+            };
+        }
+        let mut pool = Mempool::new();
+        pool.insert(&chain, issue).unwrap();
+        pool.insert(&chain, send.clone())
+            .expect("a transfer of an unconfirmed issue must relay");
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        chain
+            .template(script.clone(), 2, time, pool.candidates(&chain))
+            .expect("issue and transfer fit in one block");
+
+        let mut burn_pool = Mempool::new();
+        burn_pool.insert(&chain, {
+            let mut issue = Tx {
+                version: 2,
+                inputs: vec![TxIn {
+                    prev: prev.clone(),
+                    sequence: 0,
+                    witness: Witness::Empty,
+                }],
+                outputs: vec![
+                    TxOut {
+                        value: TOKEN_CARRIER_FEATHERS,
+                        script: script.clone(),
+                    },
+                    TxOut {
+                        value: entry.value - TOKEN_CARRIER_FEATHERS - 20_000,
+                        script: script.clone(),
+                    },
+                ],
+                lock_time: 0,
+                extra: 0,
+                output_tokens: vec![Some(TokenHold { id, amount: 6 }), None],
+                token_op: TokenOp::Issue {
+                    name: "Pool".into(),
+                    ticker: "POOL".into(),
+                    supply: 6,
+                },
+            };
+            let msg = sighash(&chain.genesis(), &issue, 0, entry.value, &entry.script);
+            issue.inputs[0].witness = Witness::Standard {
+                scheme: user.scheme,
+                public: user.public.clone(),
+                signature: sign(user.scheme, &user.secret, &msg.0).unwrap(),
+            };
+            issue
+        }).unwrap();
+        let issue_txid = burn_pool.iter().next().unwrap().txid();
+        let change_value = entry.value - TOKEN_CARRIER_FEATHERS - 20_000;
+        let mut burn = Tx {
+            version: 2,
+            inputs: vec![
+                TxIn {
+                    prev: OutPoint {
+                        txid: issue_txid,
+                        vout: 0,
+                    },
+                    sequence: 0,
+                    witness: Witness::Empty,
+                },
+                TxIn {
+                    prev: OutPoint {
+                        txid: issue_txid,
+                        vout: 1,
+                    },
+                    sequence: 0,
+                    witness: Witness::Empty,
+                },
+            ],
+            outputs: vec![
+                TxOut {
+                    value: TOKEN_CARRIER_FEATHERS,
+                    script: script.clone(),
+                },
+                TxOut {
+                    value: change_value - 20_000,
+                    script: script.clone(),
+                },
+            ],
+            lock_time: 0,
+            extra: 0,
+            output_tokens: vec![Some(TokenHold { id, amount: 4 }), None],
+            token_op: TokenOp::Burn { id, amount: 2 },
+        };
+        for (index, value) in [(0usize, TOKEN_CARRIER_FEATHERS), (1, change_value)] {
+            let msg = sighash(&chain.genesis(), &burn, index, value, &script);
+            burn.inputs[index].witness = Witness::Standard {
+                scheme: user.scheme,
+                public: user.public.clone(),
+                signature: sign(user.scheme, &user.secret, &msg.0).unwrap(),
+            };
+        }
+        burn_pool
+            .insert(&chain, burn)
+            .expect("a burn of an unconfirmed issue must relay");
+    }
+
+    #[test]
+    fn an_expired_swap_create_does_not_stop_the_template() {
+        use canary_consensus::Party;
+
+        let mut params = NetworkParams::devnet();
+        params.contracts_activation_mtp_ms = Some(0);
+        let user = keygen(SchemeId::Falcon512, &[12u8; 32]).unwrap();
+        let script = Script::PayToKey {
+            scheme: SchemeId::Falcon512,
+            pk_hash: canary_crypto::pk_hash(SchemeId::Falcon512, &user.public),
+            backup_hash: canary_primitives::Hash::zero(),
+        };
+        let maker = Party::PayToKey {
+            scheme: SchemeId::Falcon512,
+            pk_hash: canary_crypto::pk_hash(SchemeId::Falcon512, &user.public),
+            backup_hash: canary_primitives::Hash::zero(),
+        };
+        let mut chain = Chain::open(params);
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        let block = chain.mine(script.clone(), 1, time, vec![], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        let (prev, entry) = chain.unspent(&script)[0].clone();
+        let expiry = (chain.height() + 2) as u32;
+        let mut open = Tx {
+            version: 1,
+            inputs: vec![TxIn {
+                prev,
+                sequence: 0,
+                witness: Witness::Empty,
+            }],
+            outputs: vec![
+                TxOut {
+                    value: 25_000,
+                    script: Script::Swap {
+                        maker,
+                        offer_id: canary_primitives::Hash::zero(),
+                        offer_amount: 25_000,
+                        want_id: canary_primitives::Hash([9; 32]),
+                        want_amount: 10_000,
+                        expiry_height: expiry,
+                    },
+                },
+                TxOut {
+                    value: entry.value - 25_000 - 20_000,
+                    script: script.clone(),
+                },
+            ],
+            lock_time: 0,
+            extra: 0,
+            output_tokens: Vec::new(),
+            token_op: canary_consensus::TokenOp::Transfer,
+        };
+        let msg = sighash(&chain.genesis(), &open, 0, entry.value, &entry.script);
+        open.inputs[0].witness = Witness::Standard {
+            scheme: user.scheme,
+            public: user.public.clone(),
+            signature: sign(user.scheme, &user.secret, &msg.0).unwrap(),
+        };
+        let mut pool = Mempool::new();
+        pool.insert(&chain, open).expect("swap create is valid now");
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        let block = chain.mine(script.clone(), 2, time, vec![], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        chain
+            .template(script, 3, time, pool.candidates(&chain))
+            .expect("an expired swap create must not fail the template");
+        pool.drop_inactive(&chain);
+        assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn an_expired_swap_fill_does_not_stop_the_template() {
+        use canary_consensus::{token_id, Party, TokenHold, TokenOp, TOKEN_CARRIER_FEATHERS};
+
+        let mut params = NetworkParams::devnet();
+        params.tokens_activation_mtp_ms = Some(0);
+        params.contracts_activation_mtp_ms = Some(0);
+        let maker_key = keygen(SchemeId::Falcon512, &[13u8; 32]).unwrap();
+        let taker_key = keygen(SchemeId::Falcon512, &[14u8; 32]).unwrap();
+        let maker_script = Script::PayToKey {
+            scheme: SchemeId::Falcon512,
+            pk_hash: canary_crypto::pk_hash(SchemeId::Falcon512, &maker_key.public),
+            backup_hash: canary_primitives::Hash::zero(),
+        };
+        let taker_script = Script::PayToKey {
+            scheme: SchemeId::Falcon512,
+            pk_hash: canary_crypto::pk_hash(SchemeId::Falcon512, &taker_key.public),
+            backup_hash: canary_primitives::Hash::zero(),
+        };
+        let maker = Party::PayToKey {
+            scheme: SchemeId::Falcon512,
+            pk_hash: canary_crypto::pk_hash(SchemeId::Falcon512, &maker_key.public),
+            backup_hash: canary_primitives::Hash::zero(),
+        };
+        let mut chain = Chain::open(params);
+        for extra in 1..3 {
+            let time = chain.tip_time() + chain.params().target_spacing_ms;
+            let block = chain
+                .mine(maker_script.clone(), extra, time, vec![], 48)
+                .unwrap();
+            chain.consider(block, time).unwrap();
+        }
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        let block = chain
+            .mine(taker_script.clone(), 3, time, vec![], 48)
+            .unwrap();
+        chain.consider(block, time).unwrap();
+        let (prev, entry) = chain
+            .unspent(&maker_script)
+            .into_iter()
+            .find(|(_, item)| item.token.is_none() && chain.height() - item.height >= 1)
+            .unwrap();
+        let id = token_id(
+            &chain.genesis(),
+            &prev.txid,
+            prev.vout,
+            "Fill",
+            "FILL",
+            4,
+            &maker_script,
+        );
+        let mut issue = Tx {
+            version: 2,
+            inputs: vec![TxIn {
+                prev,
+                sequence: 0,
+                witness: Witness::Empty,
+            }],
+            outputs: vec![
+                TxOut {
+                    value: TOKEN_CARRIER_FEATHERS,
+                    script: maker_script.clone(),
+                },
+                TxOut {
+                    value: entry.value - TOKEN_CARRIER_FEATHERS - 20_000,
+                    script: maker_script.clone(),
+                },
+            ],
+            lock_time: 0,
+            extra: 0,
+            output_tokens: vec![Some(TokenHold { id, amount: 4 }), None],
+            token_op: TokenOp::Issue {
+                name: "Fill".into(),
+                ticker: "FILL".into(),
+                supply: 4,
+            },
+        };
+        let msg = sighash(&chain.genesis(), &issue, 0, entry.value, &entry.script);
+        issue.inputs[0].witness = Witness::Standard {
+            scheme: maker_key.scheme,
+            public: maker_key.public.clone(),
+            signature: sign(maker_key.scheme, &maker_key.secret, &msg.0).unwrap(),
+        };
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        let block = chain
+            .mine(maker_script.clone(), 4, time, vec![issue.clone()], 48)
+            .unwrap();
+        chain.consider(block, time).unwrap();
+        let held = OutPoint {
+            txid: issue.txid(),
+            vout: 0,
+        };
+        let expiry = (chain.height() + 3) as u32;
+        let swap = Script::Swap {
+            maker,
+            offer_id: id,
+            offer_amount: 4,
+            want_id: canary_primitives::Hash::zero(),
+            want_amount: 25_000,
+            expiry_height: expiry,
+        };
+        let mut open = Tx {
+            version: 2,
+            inputs: vec![TxIn {
+                prev: held,
+                sequence: 0,
+                witness: Witness::Empty,
+            }],
+            outputs: vec![TxOut {
+                value: TOKEN_CARRIER_FEATHERS,
+                script: swap.clone(),
+            }],
+            lock_time: 0,
+            extra: 0,
+            output_tokens: vec![Some(TokenHold { id, amount: 4 })],
+            token_op: TokenOp::Transfer,
+        };
+        let msg = sighash(
+            &chain.genesis(),
+            &open,
+            0,
+            TOKEN_CARRIER_FEATHERS,
+            &maker_script,
+        );
+        open.inputs[0].witness = Witness::Standard {
+            scheme: maker_key.scheme,
+            public: maker_key.public.clone(),
+            signature: sign(maker_key.scheme, &maker_key.secret, &msg.0).unwrap(),
+        };
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        let block = chain
+            .mine(maker_script.clone(), 5, time, vec![open.clone()], 48)
+            .unwrap();
+        chain.consider(block, time).unwrap();
+        let swap_op = OutPoint {
+            txid: open.txid(),
+            vout: 0,
+        };
+        let (coin_op, coin) = chain
+            .unspent(&taker_script)
+            .into_iter()
+            .find(|(_, item)| chain.height() - item.height >= 1)
+            .unwrap();
+        let mut fill = Tx {
+            version: 2,
+            inputs: vec![
+                TxIn {
+                    prev: swap_op,
+                    sequence: 0,
+                    witness: Witness::Contract {
+                        action: canary_consensus::SWAP_FILL,
+                        auths: vec![],
+                    },
+                },
+                TxIn {
+                    prev: coin_op,
+                    sequence: 0,
+                    witness: Witness::Empty,
+                },
+            ],
+            outputs: vec![
+                TxOut {
+                    value: 25_000,
+                    script: maker_script.clone(),
+                },
+                TxOut {
+                    value: TOKEN_CARRIER_FEATHERS,
+                    script: taker_script.clone(),
+                },
+                TxOut {
+                    value: coin.value - 25_000 - TOKEN_CARRIER_FEATHERS - 20_000,
+                    script: taker_script.clone(),
+                },
+            ],
+            lock_time: 0,
+            extra: 0,
+            output_tokens: vec![None, Some(TokenHold { id, amount: 4 }), None],
+            token_op: TokenOp::Transfer,
+        };
+        let msg = sighash(&chain.genesis(), &fill, 1, coin.value, &coin.script);
+        fill.inputs[1].witness = Witness::Standard {
+            scheme: taker_key.scheme,
+            public: taker_key.public.clone(),
+            signature: sign(taker_key.scheme, &taker_key.secret, &msg.0).unwrap(),
+        };
+        let mut pool = Mempool::new();
+        pool.insert(&chain, fill)
+            .expect("fill is valid before expiry");
+        while chain.height() + 1 < u64::from(expiry) {
+            let time = chain.tip_time() + chain.params().target_spacing_ms;
+            let block = chain
+                .mine(maker_script.clone(), 10 + chain.height(), time, vec![], 48)
+                .unwrap();
+            chain.consider(block, time).unwrap();
+        }
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        chain
+            .template(maker_script, 30, time, pool.candidates(&chain))
+            .expect("an expired swap fill must not fail the template");
     }
 }
