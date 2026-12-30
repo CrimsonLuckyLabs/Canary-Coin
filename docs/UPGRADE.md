@@ -1,6 +1,6 @@
-# Upgrade notice: native tokens and built-in contracts
+# Upgrade notice: CHIRPS20 and built-in contracts
 
-Mainnet and testnet activate native tokens and the built-in contracts together. The scheduled time is **12:00:00 UTC on Thursday 14 January 2027**.
+Mainnet and testnet activate CHIRPS20, the native fungible token standard, and the built-in contracts together. The scheduled time is **12:00:00 UTC on Thursday 14 January 2027**.
 
 This is a hard fork. Nodes, miners, pools, wallets, and the desktop app must run a build that includes this upgrade before the chain reaches the switch. Devnet does not schedule this upgrade.
 
@@ -18,13 +18,13 @@ A reorg can replace the tip with another branch. If that branch's median time pa
 
 ## What changes at the switch
 
-- Version 2 transactions become valid. They carry native tokens. Fees stay in CANARY.
+- Version 2 transactions become valid. They carry CHIRPS20 tokens. Fees stay in CANARY.
 - Escrow, M-of-N, and atomic-swap outputs become valid.
 - The header UTXO root switches from `canary-utxo-v1` to `canary-utxo-v2`, even in a block that contains no token transaction. An old node rejects that block.
 - Existing CANARY outputs, version 1 payments, and the CANARY supply stay valid. A version 1 payment still cannot spend an output that holds tokens.
 - Before the switch, an upgraded node rejects version 2 transactions and contract scripts. An old node cannot decode those encodings at all.
 
-Token rules are in [TOKENS.md](TOKENS.md). Contract rules are in [CONTRACTS.md](CONTRACTS.md).
+CHIRPS20 rules are in [TOKENS.md](TOKENS.md). Contract rules are in [CONTRACTS.md](CONTRACTS.md).
 
 ## Node operators
 
@@ -45,7 +45,7 @@ Until the parent median time past reaches the scheduled time, the node will not 
 
 ## Wallet users
 
-Ordinary CANARY balances and version 1 payments do not need a new address format. Upgrade the wallet, CLI, or desktop app before using tokens or contracts.
+Ordinary CANARY balances and version 1 payments do not need a new address format. Upgrade the wallet, CLI, or desktop app before using CHIRPS20 or contracts.
 
 Until the connected node reports that the upgrades are active, token and contract actions stay unavailable. After activation, creating a token, sending a token, and using escrow, multisig, or a swap are ordinary wallet actions. Losing the keys still loses the funds. A multisig output cannot move if fewer than the threshold of keys remain. A swap stays locked until it is filled or the maker cancels it.
 

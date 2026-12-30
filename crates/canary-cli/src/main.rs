@@ -320,7 +320,7 @@ enum WalletCommand {
         #[arg(long)]
         scheme: Option<String>,
     },
-    /// List native tokens held by this wallet.
+    /// List CHIRPS20 tokens held by this wallet.
     Tokens {
         #[arg(long, default_value = ".canary")]
         datadir: PathBuf,
@@ -329,7 +329,7 @@ enum WalletCommand {
         #[arg(long)]
         rpc_port: Option<u16>,
     },
-    /// Create a fixed-supply token. The whole supply goes to this wallet.
+    /// Create a fixed-supply CHIRPS20 token. The whole supply goes to this wallet.
     IssueToken {
         name: String,
         ticker: String,
@@ -341,7 +341,7 @@ enum WalletCommand {
         #[arg(long)]
         rpc_port: Option<u16>,
     },
-    /// Send token units. The fee is paid in CANARY.
+    /// Send CHIRPS20 token units. The fee is paid in CANARY.
     SendToken {
         id: String,
         to: String,
@@ -353,7 +353,7 @@ enum WalletCommand {
         #[arg(long)]
         rpc_port: Option<u16>,
     },
-    /// Burn token units.
+    /// Burn CHIRPS20 token units.
     BurnToken {
         id: String,
         amount: u64,
@@ -1116,14 +1116,14 @@ fn run_wallet(command: WalletCommand) -> Result<(), String> {
             let balance = rpc_wallet(&datadir, &network, rpc_port, "getbalance", json!([]))?;
             if balance["tokens_active"] != true {
                 if balance["tokens_activation_mtp_ms"].as_u64() == Some(1_799_928_000_000) {
-                    println!("native tokens activate when median time past reaches 12:00 UTC on 14 January 2027");
+                    println!("CHIRPS20 activates when median time past reaches 12:00 UTC on 14 January 2027");
                 } else {
-                    println!("native tokens are not active on this network");
+                    println!("CHIRPS20 is not active on this network");
                 }
             }
             if let Some(tokens) = balance["tokens"].as_array() {
                 if tokens.is_empty() {
-                    println!("no tokens");
+                    println!("no CHIRPS20 tokens");
                 }
                 for row in tokens {
                     println!(

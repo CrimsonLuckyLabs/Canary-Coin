@@ -1,8 +1,8 @@
-# Native tokens
+# CHIRPS20
 
-This is the first version of native tokens on Canary. Token-for-CANARY swaps are specified in [CONTRACTS.md](CONTRACTS.md) and stay inactive until contracts are activated.
+CHIRPS20 is the native fungible token standard on Canary. This is its first version. Token-for-CANARY swaps are specified in [CONTRACTS.md](CONTRACTS.md) and stay inactive until contracts are activated.
 
-Mainnet and testnet activate native tokens at `TOKEN_CONTRACT_ACTIVATION_MTP_MS = 1_799_928_000_000` (2027-01-14 12:00:00 UTC). A block may carry tokens when its parent's median time past is at least that value. Devnet leaves `tokens_activation_mtp_ms` unset. Tests set `Some(0)` so the rules apply from the first block. Until the parent median time past reaches the scheduled time, upgraded nodes reject version 2 transactions and keep the old UTXO commitment, so existing history, transactions, and the CANARY supply stay valid. The operator steps are in [UPGRADE.md](UPGRADE.md).
+Mainnet and testnet activate CHIRPS20 at `TOKEN_CONTRACT_ACTIVATION_MTP_MS = 1_799_928_000_000` (2027-01-14 12:00:00 UTC). A block may carry tokens when its parent's median time past is at least that value. Devnet leaves `tokens_activation_mtp_ms` unset. Tests set `Some(0)` so the rules apply from the first block. Until the parent median time past reaches the scheduled time, upgraded nodes reject version 2 transactions and keep the old UTXO commitment, so existing history, transactions, and the CANARY supply stay valid. The operator steps are in [UPGRADE.md](UPGRADE.md).
 
 ## What a token is
 
@@ -11,6 +11,8 @@ Anyone can create a token by choosing a name, a ticker, and a fixed supply. The 
 Each token has a 32-byte id:
 
 `SHA3-256("canary-token-id-v1" || genesis || first input || name || ticker || supply || creator script)`
+
+The domain string `canary-token-id-v1` is part of the token id. Renaming the standard to CHIRPS20 does not change that string.
 
 A copied ticker does not make two tokens the same. Wallets and the explorer key balances by the id, and they show the creator address and how much the creator still holds.
 

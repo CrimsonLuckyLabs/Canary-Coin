@@ -6,7 +6,7 @@ No device in this repository has been tested. The tests sign with a software wal
 
 ## What exists today
 
-Canary signatures are Falcon-512 at launch, then ML-DSA-65, Falcon-1024, and SLH-DSA-SHAKE-128s. A spend also commits to Canary's own signature hash: genesis, the witness-free transaction, the input index, and the prevout value and script. Token transfers use a version 2 trailer. Escrow, multisig, and swaps use contract scripts and a contract witness.
+Canary signatures are Falcon-512 at launch, then ML-DSA-65, Falcon-1024, and SLH-DSA-SHAKE-128s. A spend also commits to Canary's own signature hash: genesis, the witness-free transaction, the input index, and the prevout value and script. CHIRPS20 transfers use a version 2 trailer. Escrow, multisig, and swaps use contract scripts and a contract witness.
 
 As of December 2026:
 
@@ -52,4 +52,4 @@ Until a device does that, and until it has been tested on that hardware, Canary'
 
 ## Not built
 
-USB, Bluetooth, QR animation, PSBT, and any vendor protocol. Activation of tokens and contracts stays off on mainnet, testnet, and devnet. This flow does not turn those rules on.
+USB, Bluetooth, QR animation, PSBT, and any vendor protocol. This flow does not turn CHIRPS20 or contracts on. Mainnet and testnet activate both when a block's parent median time past reaches 12:00 UTC on 14 January 2027. Devnet leaves that switch off.

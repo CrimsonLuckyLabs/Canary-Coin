@@ -809,7 +809,7 @@ function paintAddress(fromNav) {
       const tokenHead = document.createElement("div");
       tokenHead.className = "section-head";
       const tokenTitle = document.createElement("h2");
-      tokenTitle.textContent = "Tokens";
+      tokenTitle.textContent = "CHIRPS20";
       tokenHead.append(tokenTitle);
       out.append(tokenHead);
       held.forEach((token) => {
@@ -1381,7 +1381,7 @@ function paintToken(fromNav) {
     const titles = document.createElement("div");
     const kicker = document.createElement("p");
     kicker.className = "detail-kicker";
-    kicker.textContent = "Token";
+    kicker.textContent = "CHIRPS20";
     const title = document.createElement("h1");
     title.textContent = (data.ticker || "") + " · " + (data.name || "");
     titles.append(kicker, title);
@@ -2168,10 +2168,10 @@ async function refreshAssets(overview) {
   const contractNote = document.querySelector("#ex-contracts-note");
   if (tokenNote) {
     tokenNote.textContent = overview && overview.tokens_active
-      ? "Newest issued tokens. Tap a ticker to open it."
+      ? "Newest issued CHIRPS20 tokens. Tap a ticker to open it."
       : overview && overview.tokens_activation_mtp_ms
-        ? "Native tokens activate when median time past reaches 12:00 UTC on 14 January 2027."
-        : "Native tokens are not active on this network.";
+        ? "CHIRPS20 activates when median time past reaches 12:00 UTC on 14 January 2027."
+        : "CHIRPS20 is not active on this network.";
   }
   if (contractNote) {
     contractNote.textContent = overview && overview.contracts_active
@@ -2183,9 +2183,9 @@ async function refreshAssets(overview) {
   try {
     const tokenResponse = await fetch("/api/tokens", { cache: "no-store" });
     const tokenData = await tokenResponse.json();
-    paintTokenList(tokenResponse.ok ? tokenData : null, tokenResponse.ok ? "" : (tokenData.error || "Tokens are not available from this node."));
+    paintTokenList(tokenResponse.ok ? tokenData : null, tokenResponse.ok ? "" : (tokenData.error || "CHIRPS20 is not available from this node."));
   } catch {
-    paintTokenList(null, "Tokens are not available from this node.");
+    paintTokenList(null, "CHIRPS20 is not available from this node.");
   }
   try {
     const contractResponse = await fetch("/api/contracts", { cache: "no-store" });
@@ -2211,7 +2211,7 @@ function paintTokenList(data, error) {
   if (!rows.length) {
     const line = document.createElement("p");
     line.className = "pool-note";
-    line.textContent = data && data.tokens_active ? "No tokens issued yet." : "No tokens on this chain.";
+    line.textContent = data && data.tokens_active ? "No CHIRPS20 tokens issued yet." : "No CHIRPS20 tokens on this chain.";
     root.append(line);
     return;
   }

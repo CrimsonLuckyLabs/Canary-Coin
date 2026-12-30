@@ -1057,7 +1057,7 @@ export default function App() {
           </div>
           <nav className="pills">
             <Pill title="Receive" hint="Your address" onClick={() => go("receive")} />
-            <Pill title="Tokens" hint={balance?.tokens_active ? `${balance.tokens?.length ?? 0} held` : "Not active yet"} onClick={() => go("tokens")} />
+            <Pill title="CHIRPS20" hint={balance?.tokens_active ? `${balance.tokens?.length ?? 0} held` : "Not active yet"} onClick={() => go("tokens")} />
             <Pill title="Contracts" hint={balance?.contracts_active ? `${contracts.length} open` : "Not active yet"} onClick={() => { go("contracts"); void rpc<{ contracts: ContractRow[] }>("listcontracts").then((row) => setContracts(row.contracts ?? [])).catch(() => setContracts([])); }} />
             <Pill title="Activity" hint={rows[0] ? rows[0].category : "No payments yet"} onClick={() => go("activity")} />
             <Pill title="Mining" hint="Threads and rate" onClick={() => { go("mining"); void loadMine(); }} />
@@ -1075,8 +1075,8 @@ export default function App() {
       {screen === "tokens" && (
         <section className="card stack">
           <button className="btn btn-quiet" type="button" onClick={() => go("home")}>Back</button>
-          {!balance?.tokens_active && <p className="hero-foot">{balance?.tokens_activation_mtp_ms ? "Native tokens activate when median time past reaches 12:00 UTC on 14 January 2027." : "Native tokens are not active on this network."}</p>}
-          {(balance?.tokens ?? []).length === 0 && <p>No tokens in this wallet.</p>}
+          {!balance?.tokens_active && <p className="hero-foot">{balance?.tokens_activation_mtp_ms ? "CHIRPS20 activates when median time past reaches 12:00 UTC on 14 January 2027." : "CHIRPS20 is not active on this network."}</p>}
+          {(balance?.tokens ?? []).length === 0 && <p>No CHIRPS20 tokens in this wallet.</p>}
           {(balance?.tokens ?? []).map((row) => (
             <button
               key={row.id}
@@ -1091,7 +1091,7 @@ export default function App() {
               <span>{row.name} · {row.amount}</span>
             </button>
           ))}
-          <button className="btn btn-primary" type="button" disabled={!balance?.tokens_active} onClick={() => go("token-create")}>Create token</button>
+          <button className="btn btn-primary" type="button" disabled={!balance?.tokens_active} onClick={() => go("token-create")}>Create CHIRPS20 token</button>
           <button className="btn btn-quiet" type="button" disabled={!tokenPick} onClick={() => go("token-burn")}>Burn selected</button>
           {error && <p className="error">{error}</p>}
           {notice && <p className="notice">{notice}</p>}

@@ -8,7 +8,7 @@ Signatures start on Falcon-512. If that scheme ever weakens, the network can mov
 
 This software is experimental. Read [docs/SECURITY.md](docs/SECURITY.md) and [docs/WHITEPAPER.md](docs/WHITEPAPER.md) before relying on it.
 
-Native tokens are specified in [docs/TOKENS.md](docs/TOKENS.md). Built-in escrow, multisig, and swaps are specified in [docs/CONTRACTS.md](docs/CONTRACTS.md). Mainnet and testnet activate both when a block's parent median time past reaches 12:00 UTC on 14 January 2027. See [docs/UPGRADE.md](docs/UPGRADE.md). An ordinary CANARY payment cannot spend a token output. No commercial hardware wallet signs Canary. Air-gapped signing is specified in [docs/OFFLINE.md](docs/OFFLINE.md).
+CHIRPS20, the native fungible token standard, is specified in [docs/TOKENS.md](docs/TOKENS.md). Built-in escrow, multisig, and swaps are specified in [docs/CONTRACTS.md](docs/CONTRACTS.md). Mainnet and testnet activate both when a block's parent median time past reaches 12:00 UTC on 14 January 2027. See [docs/UPGRADE.md](docs/UPGRADE.md). An ordinary CANARY payment cannot spend a token output. No commercial hardware wallet signs Canary. Air-gapped signing is specified in [docs/OFFLINE.md](docs/OFFLINE.md).
 
 ## Desktop app
 

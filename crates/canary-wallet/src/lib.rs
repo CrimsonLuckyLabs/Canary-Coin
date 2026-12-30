@@ -1286,7 +1286,7 @@ impl Wallet {
     ) -> Result<Tx, WalletError> {
         if !chain.tokens_active() {
             return Err(WalletError::Message(
-                "native tokens are not active on this network".into(),
+                "CHIRPS20 is not active on this network".into(),
             ));
         }
         if !canary_consensus::token_name_ok(name)
@@ -1341,7 +1341,7 @@ impl Wallet {
     ) -> Result<Tx, WalletError> {
         if !chain.tokens_active() {
             return Err(WalletError::Message(
-                "native tokens are not active on this network".into(),
+                "CHIRPS20 is not active on this network".into(),
             ));
         }
         if amount == 0 {
@@ -1392,7 +1392,7 @@ impl Wallet {
     ) -> Result<Tx, WalletError> {
         if !chain.tokens_active() {
             return Err(WalletError::Message(
-                "native tokens are not active on this network".into(),
+                "CHIRPS20 is not active on this network".into(),
             ));
         }
         if amount == 0 {
@@ -1496,7 +1496,7 @@ impl Wallet {
         }
         if !chain.tokens_active() {
             return Err(WalletError::Message(
-                "native tokens are not active on this network".into(),
+                "CHIRPS20 is not active on this network".into(),
             ));
         }
         self.require_signer()?;
@@ -1722,12 +1722,12 @@ impl Wallet {
         self.require_contracts(chain)?;
         if offer_id.is_some() && !chain.tokens_active() {
             return Err(WalletError::Message(
-                "native tokens are not active on this network".into(),
+                "CHIRPS20 is not active on this network".into(),
             ));
         }
         if want_id.is_some() && !chain.tokens_active() {
             return Err(WalletError::Message(
-                "native tokens are not active on this network".into(),
+                "CHIRPS20 is not active on this network".into(),
             ));
         }
         let maker_script = self
@@ -1989,7 +1989,7 @@ impl Wallet {
         if let Some((id, units)) = token {
             if !chain.tokens_active() {
                 return Err(WalletError::Message(
-                    "native tokens are not active on this network".into(),
+                    "CHIRPS20 is not active on this network".into(),
                 ));
             }
             let (token_inputs, have) = self.gather_token(chain, &id, units, skip)?;
@@ -2077,7 +2077,7 @@ impl Wallet {
         };
         if version == 2 && !chain.tokens_active() {
             return Err(WalletError::Message(
-                "native tokens are not active on this network".into(),
+                "CHIRPS20 is not active on this network".into(),
             ));
         }
         self.require_signer()?;
