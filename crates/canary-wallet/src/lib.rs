@@ -1372,16 +1372,12 @@ impl Wallet {
                 }),
             ));
         }
-        let fee_inputs = self.gather(
-            chain,
-            None,
-            canary_consensus::TOKEN_CARRIER_FEATHERS
-                .saturating_mul(outputs.len() as u64)
-                .saturating_add(100_000),
-            skip,
-        )?;
         let mut inputs = token_inputs;
-        inputs.extend(fee_inputs);
+        let selected: Vec<_> = inputs
+            .iter()
+            .map(|(op, entry, _)| (op.clone(), entry.clone()))
+            .collect();
+        inputs.extend(self.fee_inputs_for(chain, &selected, &outputs, skip)?);
         self.finish_token(chain, inputs, outputs, canary_consensus::TokenOp::Transfer)
     }
 
@@ -1418,15 +1414,42 @@ impl Wallet {
             // A transaction needs an output. Return the carrier CANARY.
             outputs.push((token_inputs[0].1.script.clone(), 1, None));
         }
-        let fee_inputs = self.gather(chain, None, 100_000, skip)?;
         let mut inputs = token_inputs;
-        inputs.extend(fee_inputs);
+        let selected: Vec<_> = inputs
+            .iter()
+            .map(|(op, entry, _)| (op.clone(), entry.clone()))
+            .collect();
+        inputs.extend(self.fee_inputs_for(chain, &selected, &outputs, skip)?);
         self.finish_token(
             chain,
             inputs,
             outputs,
             canary_consensus::TokenOp::Burn { id, amount },
         )
+    }
+
+    /// Plain CANARY still needed after the inputs already selected.
+    /// Token carriers and a swap offer count toward the outputs they fund.
+    fn fee_inputs_for(
+        &self,
+        chain: &Chain,
+        inputs: &[(OutPoint, UtxoEntry)],
+        payments: &[(Script, u64, Option<canary_consensus::TokenHold>)],
+        skip: &HashSet<OutPoint>,
+    ) -> Result<Vec<(OutPoint, UtxoEntry, Known)>, WalletError> {
+        let already = inputs
+            .iter()
+            .try_fold(0u64, |acc, (_, entry)| acc.checked_add(entry.value))
+            .ok_or(WalletError::Funds)?;
+        let pay = payments
+            .iter()
+            .try_fold(0u64, |acc, (_, value, _)| acc.checked_add(*value))
+            .ok_or(WalletError::Funds)?;
+        let need = pay.saturating_add(100_000).saturating_sub(already);
+        if need == 0 {
+            return Ok(Vec::new());
+        }
+        self.gather(chain, None, need, skip)
     }
 
     fn gather_token(
@@ -1878,13 +1901,13 @@ impl Wallet {
                 inputs.push((prev, spent, Some(known)));
             }
         }
-        let need = payments
+        // The swap input already contributes the offered CANARY, and token
+        // inputs contribute their carriers. Gather only the CANARY still missing.
+        let selected: Vec<_> = inputs
             .iter()
-            .try_fold(0u64, |acc, (_, value, _)| acc.checked_add(*value))
-            .ok_or(WalletError::Funds)?
-            .saturating_add(100_000);
-        let fee_inputs = self.gather(chain, None, need, skip)?;
-        for (prev, spent, known) in fee_inputs {
+            .map(|(op, entry, _)| (op.clone(), entry.clone()))
+            .collect();
+        for (prev, spent, known) in self.fee_inputs_for(chain, &selected, &payments, skip)? {
             if inputs.iter().any(|(seen, _, _)| seen == &prev) {
                 continue;
             }
@@ -1990,8 +2013,11 @@ impl Wallet {
             for (prev, entry, known) in token_inputs {
                 inputs.push((prev, entry, Some(known)));
             }
-            let fee_inputs = self.gather(chain, None, lock_value.saturating_add(100_000), skip)?;
-            for (prev, entry, known) in fee_inputs {
+            let selected: Vec<_> = inputs
+                .iter()
+                .map(|(op, entry, _)| (op.clone(), entry.clone()))
+                .collect();
+            for (prev, entry, known) in self.fee_inputs_for(chain, &selected, &payments, skip)? {
                 if inputs.iter().any(|(seen, _, _)| seen == &prev) {
                     continue;
                 }
@@ -3198,5 +3224,159 @@ mod tests {
             .sign_offline(&escrow, &chain.genesis(), &escrow_review.fingerprint)
             .unwrap();
         assert!(verify_signed(&chain, &escrow, &signed.signed_tx).unwrap().1);
+    }
+
+    fn mine_to(chain: &mut Chain, script: Script, extra: u64) {
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        let block = chain.mine(script, extra, time, vec![], 48).unwrap();
+        chain.consider(block, time).unwrap();
+    }
+
+    fn plain_balance(wallet: &Wallet, chain: &Chain) -> u64 {
+        wallet
+            .meta
+            .known
+            .iter()
+            .flat_map(|known| chain.unspent(&script_of(known)))
+            .filter(|(_, entry)| entry.token.is_none())
+            .map(|(_, entry)| entry.value)
+            .fold(0u64, |sum, value| sum.saturating_add(value))
+    }
+
+    #[test]
+    fn a_swap_fill_counts_the_offer_the_swap_already_returns() {
+        use canary_consensus::{Chain, NetworkParams};
+
+        let mut params = NetworkParams::devnet();
+        params.tokens_activation_mtp_ms = Some(0);
+        params.contracts_activation_mtp_ms = Some(0);
+        let mut chain = Chain::open(params.clone());
+        let (mut maker, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        maker.set_hrp(params.hrp);
+        let maker_addr = maker.new_address(SchemeId::Falcon512).unwrap();
+        let maker_script = script_from_address(&maker_addr).unwrap();
+        let (mut taker, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        taker.set_hrp(params.hrp);
+        let taker_addr = taker.new_address(SchemeId::Falcon512).unwrap();
+        let taker_script = script_from_address(&taker_addr).unwrap();
+        for extra in 1..4 {
+            mine_to(&mut chain, maker_script.clone(), extra);
+        }
+        for extra in 4..6 {
+            mine_to(&mut chain, taker_script.clone(), extra);
+        }
+        let issue = taker
+            .issue_token(&chain, "Fill", "FILL", 5, &HashSet::new())
+            .unwrap();
+        let id = issue.output_tokens[0].clone().unwrap().id;
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain
+            .mine(taker_script.clone(), 6, time, vec![issue], 48)
+            .unwrap();
+        chain.consider(block, time).unwrap();
+        let offer = 400_000;
+        let open = maker
+            .create_swap(
+                &chain,
+                None,
+                offer,
+                Some(id),
+                5,
+                20,
+                &HashSet::new(),
+            )
+            .unwrap();
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain
+            .mine(maker_script, 7, time, vec![open], 48)
+            .unwrap();
+        chain.consider(block, time).unwrap();
+        let listed = maker.list_contracts(&chain);
+        let swap = listed.iter().find(|row| row.kind == "swap").unwrap();
+        let txid = Hash(hex::decode(&swap.txid).unwrap().try_into().unwrap());
+        let (mut sink, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        sink.set_hrp(params.hrp);
+        let sink_addr = sink.new_address(SchemeId::Falcon512).unwrap();
+        let plain = plain_balance(&taker, &chain);
+        let leave = 80_000;
+        let send_away = taker
+            .send(&chain, &sink_addr, plain - leave - 200_000)
+            .unwrap();
+        let sink_script = script_from_address(&sink_addr).unwrap();
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain
+            .mine(sink_script.clone(), 8, time, vec![send_away], 48)
+            .unwrap();
+        chain.consider(block, time).unwrap();
+        let plain = plain_balance(&taker, &chain);
+        assert!(
+            plain < offer,
+            "taker plain balance {plain} must be below the {offer} offer"
+        );
+        let fill = taker
+            .fill_swap(&chain, txid, swap.vout, &HashSet::new())
+            .expect("fill must use the CANARY the swap returns");
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain.mine(sink_script, 9, time, vec![fill], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        assert_eq!(taker.token_balances(&chain).iter().map(|row| row.1).sum::<u64>(), 0);
+        assert_eq!(maker.token_balances(&chain)[0].1, 5);
+    }
+
+    #[test]
+    fn a_token_send_uses_carriers_already_on_the_token_inputs() {
+        use canary_consensus::{Chain, NetworkParams};
+
+        let mut params = NetworkParams::devnet();
+        params.tokens_activation_mtp_ms = Some(0);
+        let mut chain = Chain::open(params.clone());
+        let (mut wallet, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        wallet.set_hrp(params.hrp);
+        let receive = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let script = script_from_address(&receive).unwrap();
+        for extra in 1..3 {
+            mine_to(&mut chain, script.clone(), extra);
+        }
+        let issue = wallet
+            .issue_token(&chain, "Send", "SEND", 4, &HashSet::new())
+            .unwrap();
+        let id = issue.output_tokens[0].clone().unwrap().id;
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain.mine(script.clone(), 3, time, vec![issue], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        let (mut sink, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        sink.set_hrp(params.hrp);
+        let sink_addr = sink.new_address(SchemeId::Falcon512).unwrap();
+        let sink_script = script_from_address(&sink_addr).unwrap();
+        mine_to(&mut chain, sink_script.clone(), 4);
+        let spendable = wallet
+            .meta
+            .known
+            .iter()
+            .flat_map(|known| chain.unspent(&script_of(known)))
+            .filter(|(_, entry)| {
+                entry.token.is_none()
+                    && !(entry.coinbase
+                        && chain.height() - entry.height < chain.params().coinbase_maturity)
+            })
+            .map(|(_, entry)| entry.value)
+            .fold(0u64, |sum, value| sum.saturating_add(value));
+        let send_away = wallet
+            .send(&chain, &sink_addr, spendable - 120_000)
+            .unwrap();
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain
+            .mine(sink_script.clone(), 5, time, vec![send_away], 48)
+            .unwrap();
+        chain.consider(block, time).unwrap();
+        mine_to(&mut chain, sink_script.clone(), 6);
+        assert!(plain_balance(&wallet, &chain) < 120_000);
+        let sent = wallet
+            .send_token(&chain, id, &sink_addr, 1, &HashSet::new())
+            .expect("token carriers can fund the send fee");
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain.mine(sink_script, 7, time, vec![sent], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        assert_eq!(sink.token_balances(&chain)[0].1, 1);
     }
 }
