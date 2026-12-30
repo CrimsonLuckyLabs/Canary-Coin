@@ -3379,4 +3379,147 @@ mod tests {
         chain.consider(block, time).unwrap();
         assert_eq!(sink.token_balances(&chain)[0].1, 1);
     }
+
+    fn drain_plain(
+        wallet: &mut Wallet,
+        chain: &mut Chain,
+        sink_addr: &str,
+        sink_script: Script,
+        leave: u64,
+        extra: u64,
+    ) {
+        let spendable = wallet
+            .meta
+            .known
+            .iter()
+            .flat_map(|known| chain.unspent(&script_of(known)))
+            .filter(|(_, entry)| {
+                entry.token.is_none()
+                    && !(entry.coinbase
+                        && chain.height() - entry.height < chain.params().coinbase_maturity)
+            })
+            .map(|(_, entry)| entry.value)
+            .fold(0u64, |sum, value| sum.saturating_add(value));
+        let send_away = wallet.send(chain, sink_addr, spendable - leave).unwrap();
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        let block = chain
+            .mine(sink_script, extra, time, vec![send_away], 48)
+            .unwrap();
+        chain.consider(block, time).unwrap();
+    }
+
+    #[test]
+    fn a_token_burn_uses_carriers_already_on_the_token_inputs() {
+        use canary_consensus::{Chain, NetworkParams};
+
+        let mut params = NetworkParams::devnet();
+        params.tokens_activation_mtp_ms = Some(0);
+        let mut chain = Chain::open(params.clone());
+        let (mut wallet, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        wallet.set_hrp(params.hrp);
+        let receive = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let script = script_from_address(&receive).unwrap();
+        for extra in 1..3 {
+            mine_to(&mut chain, script.clone(), extra);
+        }
+        let issue = wallet
+            .issue_token(&chain, "Burn", "BURN", 4, &HashSet::new())
+            .unwrap();
+        let id = issue.output_tokens[0].clone().unwrap().id;
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain.mine(script, 3, time, vec![issue], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        let (mut sink, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        sink.set_hrp(params.hrp);
+        let sink_addr = sink.new_address(SchemeId::Falcon512).unwrap();
+        let sink_script = script_from_address(&sink_addr).unwrap();
+        mine_to(&mut chain, sink_script.clone(), 4);
+        // A full burn returns 1 feather and keeps the 10,000-feather carrier.
+        // The shortfall helper therefore needs about 90,001 plain feathers.
+        // Leaving less than 100,000 would fail a gather that ignored the carrier.
+        drain_plain(
+            &mut wallet,
+            &mut chain,
+            &sink_addr,
+            sink_script.clone(),
+            100_000,
+            5,
+        );
+        mine_to(&mut chain, sink_script.clone(), 6);
+        let plain = plain_balance(&wallet, &chain);
+        assert!(plain < 100_000, "plain balance {plain} must stay below 100000");
+        assert!(plain >= 90_001, "plain balance {plain} must cover the burn shortfall");
+        let burned = wallet
+            .burn_token(&chain, id, 4, &HashSet::new())
+            .expect("token carriers can fund the burn fee");
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain.mine(sink_script, 7, time, vec![burned], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        assert!(wallet.token_balances(&chain).is_empty());
+    }
+
+    #[test]
+    fn a_token_lock_uses_carriers_already_on_the_token_inputs() {
+        use canary_consensus::{Chain, NetworkParams};
+
+        let mut params = NetworkParams::devnet();
+        params.tokens_activation_mtp_ms = Some(0);
+        params.contracts_activation_mtp_ms = Some(0);
+        let mut chain = Chain::open(params.clone());
+        let (mut wallet, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        wallet.set_hrp(params.hrp);
+        let buyer = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let seller = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let arbiter = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let script = script_from_address(&buyer).unwrap();
+        for extra in 1..3 {
+            mine_to(&mut chain, script.clone(), extra);
+        }
+        let issue = wallet
+            .issue_token(&chain, "Lock", "LOCK", 4, &HashSet::new())
+            .unwrap();
+        let id = issue.output_tokens[0].clone().unwrap().id;
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain.mine(script, 3, time, vec![issue], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        let (mut sink, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        sink.set_hrp(params.hrp);
+        let sink_addr = sink.new_address(SchemeId::Falcon512).unwrap();
+        let sink_script = script_from_address(&sink_addr).unwrap();
+        mine_to(&mut chain, sink_script.clone(), 4);
+        // Locking 40,000 feathers of tokens needs 40,000 + 100,000 - 10,000.
+        // Leaving less than 140,000 would fail a gather that ignored the carrier.
+        drain_plain(
+            &mut wallet,
+            &mut chain,
+            &sink_addr,
+            sink_script.clone(),
+            140_000,
+            5,
+        );
+        mine_to(&mut chain, sink_script.clone(), 6);
+        let plain = plain_balance(&wallet, &chain);
+        assert!(plain < 140_000, "plain balance {plain} must stay below 140000");
+        assert!(plain >= 130_000, "plain balance {plain} must cover the lock shortfall");
+        let locked = wallet
+            .create_escrow(
+                &chain,
+                &buyer,
+                &seller,
+                &arbiter,
+                40_000,
+                Some((id, 4)),
+                20,
+                10,
+                &HashSet::new(),
+            )
+            .expect("token carriers can fund the escrow lock");
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain.mine(sink_script, 7, time, vec![locked], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        assert!(wallet
+            .list_contracts(&chain)
+            .iter()
+            .any(|row| row.kind == "escrow"));
+    }
 }
