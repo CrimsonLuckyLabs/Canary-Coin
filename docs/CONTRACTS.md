@@ -22,7 +22,7 @@ Buyer, seller, and arbiter must be three distinct addresses. The creating transa
 - Buyer and seller together, the arbiter alone, or the buyer alone at or after the timeout, can refund the buyer.
 - The seller alone can claim at or after the claim height.
 
-The destination must receive the locked CANARY and the full token hold. The fee has to come from other inputs. After the claim height, a buyer timeout refund and a seller claim can both be valid; the first confirmed spend wins.
+The destination must receive the locked CANARY and the full token hold. Escrow input `i` is settled only by output `i`, so one payment cannot release two escrows. The fee has to come from other inputs. After the claim height, a buyer timeout refund and a seller claim can both be valid; the first confirmed spend wins.
 
 ## Multi-approval payments
 
@@ -30,13 +30,15 @@ An output names 2 to 5 distinct signers in canonical order and a threshold from 
 
 ## Atomic swaps
 
-The maker locks an offer of CANARY or one token, and names the asset and amount wanted in return. The two asset ids must differ. Before the expiry height, anyone can fill the swap by paying the maker the wanted asset in the same transaction. The fill carries no signature: payment and delivery happen together or not at all.
+The maker locks an offer of CANARY or one token, and names the asset and amount wanted in return. The two asset ids must differ. Before the expiry height, anyone can fill the swap by paying the maker the wanted asset in the same transaction. The fill carries no signature: payment and delivery happen together or not at all. Swap input `i` is settled only by output `i`, so one payment cannot fill two offers.
 
-The maker can cancel at any time, including after expiry, and must receive the offered asset back, including the CANARY locked with a token offer. A fill at or after expiry is rejected.
+The maker can cancel at any time, including after expiry, and must receive the offered asset back, including the CANARY locked with a token offer. Cancel input `i` is settled only by output `i`. A fill at or after expiry is rejected.
 
 ## Wallets
 
 `canary wallet contracts`, the desktop Contracts screen, and the explorer show open outputs. Cooperative escrow and multisig spends that this wallet cannot finish alone return the partial transaction so another signer can run `signcontract`.
+
+This wallet spends one contract at a time. It puts that contract first among the inputs and puts the settlement payment first among the outputs. A transaction that spends more than one escrow or swap must put each settlement payment at the same index as the contract input it pays.
 
 ## Not built yet
 

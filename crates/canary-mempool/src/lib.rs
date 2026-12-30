@@ -438,7 +438,14 @@ fn witnesses_ok(pool: &Mempool, chain: &Chain, tx: &Tx) -> bool {
         let msg = sighash(&chain.genesis(), tx, index, entry.value, &entry.script);
         if canary_consensus::contract_script_ok(&entry.script) {
             if chain
-                .check_input(tx, &entry, &input.witness, &msg, chain.height().saturating_add(1))
+                .check_input(
+                    tx,
+                    &entry,
+                    &input.witness,
+                    &msg,
+                    chain.height().saturating_add(1),
+                    index,
+                )
                 .is_err()
             {
                 return false;

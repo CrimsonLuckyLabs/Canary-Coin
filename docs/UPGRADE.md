@@ -33,7 +33,7 @@ Token rules are in [TOKENS.md](TOKENS.md). Contract rules are in [CONTRACTS.md](
 3. Watch `mediantime`. The new rules apply to the next block only after that median reaches the scheduled time.
 4. An old node will fall off the chain at the first block whose parent median time past is at least the scheduled time, because that block's UTXO root uses the new commitment.
 
-Seeds and public explorers need the same build. The explorer in this repository reads a local node and does not change consensus.
+Seeds and public explorers need the same build. The explorer in this repository reads a local node and does not change consensus. Any other program that decodes Canary blocks or transactions, including an explorer backend pinned to an older revision, must be rebuilt before the switch. An older decoder cannot read a version 2 trailer or script tags 6 through 8, and it stops at the first block that contains one.
 
 ## Miners and pools
 

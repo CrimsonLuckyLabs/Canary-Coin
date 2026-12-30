@@ -445,7 +445,7 @@ fn verify_returned_signatures(
             if let Some(chain) = chain {
                 let height = chain.height().saturating_add(1);
                 if chain
-                    .check_input(tx, entry, witness, &msg, height)
+                    .check_input(tx, entry, witness, &msg, height, index)
                     .is_err()
                 {
                     complete = false;
@@ -462,7 +462,7 @@ fn verify_returned_signatures(
         if let Some(chain) = chain {
             let height = chain.height().saturating_add(1);
             chain
-                .check_input(tx, entry, witness, &msg, height)
+                .check_input(tx, entry, witness, &msg, height, index)
                 .map_err(|_| WalletError::Message("signature failed verification".into()))?;
         }
     }

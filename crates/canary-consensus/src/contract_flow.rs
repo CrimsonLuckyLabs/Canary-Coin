@@ -1254,6 +1254,379 @@ fn changing_escrow_terms_breaks_the_signature() {
     assert!(canary_crypto::verify(key.scheme, public, &msg.0, signature).is_err());
 }
 
+fn sign_plain(
+    chain: &Chain,
+    tx: &mut Tx,
+    spent: &[UtxoEntry],
+    key: &canary_crypto::Keypair,
+    skip: &[usize],
+) {
+    for index in 0..tx.inputs.len() {
+        if skip.contains(&index) {
+            continue;
+        }
+        let msg = sighash(
+            &chain.genesis(),
+            tx,
+            index,
+            spent[index].value,
+            &spent[index].script,
+        );
+        tx.inputs[index].witness = Witness::Standard {
+            scheme: key.scheme,
+            public: key.public.clone(),
+            signature: sign(key.scheme, &key.secret, &msg.0).unwrap(),
+        };
+    }
+}
+
+#[test]
+fn two_swap_fills_cannot_share_one_payment() {
+    let (mut chain, maker_key, maker_bak, prev, entry) = funded();
+    let maker = party(&maker_key, maker_bak);
+    let creator = script(&maker_key, maker_bak);
+    let taker_key = keys(5);
+    let taker = script(&taker_key, bak_hash(5));
+    let id = crate::tokens::token_id(
+        &chain.genesis(),
+        &prev.txid,
+        prev.vout,
+        "Twin Jay",
+        "TWJ",
+        8,
+        &creator,
+    );
+    let mut issue = Tx {
+        version: 2,
+        inputs: vec![TxIn {
+            prev: prev.clone(),
+            sequence: 0,
+            witness: Witness::Empty,
+        }],
+        outputs: vec![
+            TxOut {
+                value: TOKEN_CARRIER_FEATHERS,
+                script: creator.clone(),
+            },
+            TxOut {
+                value: TOKEN_CARRIER_FEATHERS,
+                script: creator.clone(),
+            },
+            TxOut {
+                value: entry.value - 2 * TOKEN_CARRIER_FEATHERS - 20_000,
+                script: creator.clone(),
+            },
+        ],
+        lock_time: 0,
+        extra: 0,
+        output_tokens: vec![
+            Some(TokenHold { id, amount: 4 }),
+            Some(TokenHold { id, amount: 4 }),
+            None,
+        ],
+        token_op: TokenOp::Issue {
+            name: "Twin Jay".into(),
+            ticker: "TWJ".into(),
+            supply: 8,
+        },
+    };
+    sign_plain(&chain, &mut issue, &[entry.clone()], &maker_key, &[]);
+    let block = mine_to(&chain, creator.clone(), 2, vec![issue.clone()]);
+    apply(&mut chain, block);
+    let issued = issue.txid();
+    let held = |chain: &Chain, vout: u32| {
+        let op = OutPoint {
+            txid: issued,
+            vout,
+        };
+        let entry = chain
+            .unspent(&creator)
+            .into_iter()
+            .find(|(seen, _)| *seen == op)
+            .unwrap()
+            .1;
+        (op, entry)
+    };
+    let (first, first_entry) = held(&chain, 0);
+    let (second, second_entry) = held(&chain, 1);
+    let (change, change_entry) = held(&chain, 2);
+    let expiry = (chain.height() + 20) as u32;
+    let swap = Script::Swap {
+        maker: maker.clone(),
+        offer_id: id,
+        offer_amount: 4,
+        want_id: Hash::zero(),
+        want_amount: 25_000,
+        expiry_height: expiry,
+    };
+    let mut open = Tx {
+        version: 2,
+        inputs: vec![
+            TxIn {
+                prev: first,
+                sequence: 0,
+                witness: Witness::Empty,
+            },
+            TxIn {
+                prev: second,
+                sequence: 0,
+                witness: Witness::Empty,
+            },
+            TxIn {
+                prev: change,
+                sequence: 0,
+                witness: Witness::Empty,
+            },
+        ],
+        outputs: vec![
+            TxOut {
+                value: TOKEN_CARRIER_FEATHERS,
+                script: swap.clone(),
+            },
+            TxOut {
+                value: TOKEN_CARRIER_FEATHERS,
+                script: swap.clone(),
+            },
+            TxOut {
+                value: change_entry.value - 20_000,
+                script: creator.clone(),
+            },
+        ],
+        lock_time: 0,
+        extra: 0,
+        output_tokens: vec![
+            Some(TokenHold { id, amount: 4 }),
+            Some(TokenHold { id, amount: 4 }),
+            None,
+        ],
+        token_op: TokenOp::Transfer,
+    };
+    sign_plain(
+        &chain,
+        &mut open,
+        &[first_entry, second_entry, change_entry],
+        &maker_key,
+        &[],
+    );
+    let block = mine_to(&chain, taker.clone(), 3, vec![open.clone()]);
+    apply(&mut chain, block);
+    mine_empty(&mut chain, creator.clone(), 4);
+    mine_empty(&mut chain, creator.clone(), 5);
+    let opened = open.txid();
+    let swaps: Vec<(OutPoint, UtxoEntry)> = (0..2u32)
+        .map(|vout| {
+            let op = OutPoint {
+                txid: opened,
+                vout,
+            };
+            let entry = chain
+                .unspent(&swap)
+                .into_iter()
+                .find(|(seen, _)| *seen == op)
+                .unwrap()
+                .1;
+            (op, entry)
+        })
+        .collect();
+    let (coin_op, coin) = chain.unspent(&taker).into_iter().next().unwrap();
+    let fill = |pay_second: bool| {
+        let maker_pay = if pay_second { 50_000 } else { 25_000 };
+        let mut tx = Tx {
+            version: 2,
+            inputs: vec![
+                TxIn {
+                    prev: swaps[0].0.clone(),
+                    sequence: 0,
+                    witness: Witness::Contract {
+                        action: SWAP_FILL,
+                        auths: vec![],
+                    },
+                },
+                TxIn {
+                    prev: swaps[1].0.clone(),
+                    sequence: 0,
+                    witness: Witness::Contract {
+                        action: SWAP_FILL,
+                        auths: vec![],
+                    },
+                },
+                TxIn {
+                    prev: coin_op.clone(),
+                    sequence: 0,
+                    witness: Witness::Empty,
+                },
+            ],
+            outputs: vec![
+                TxOut {
+                    value: 25_000,
+                    script: creator.clone(),
+                },
+                TxOut {
+                    value: if pay_second { 25_000 } else { 2 * TOKEN_CARRIER_FEATHERS },
+                    script: if pay_second {
+                        creator.clone()
+                    } else {
+                        taker.clone()
+                    },
+                },
+                TxOut {
+                    value: coin.value - maker_pay - 20_000,
+                    script: taker.clone(),
+                },
+            ],
+            lock_time: 0,
+            extra: 0,
+            output_tokens: if pay_second {
+                vec![None, None, Some(TokenHold { id, amount: 8 })]
+            } else {
+                vec![None, Some(TokenHold { id, amount: 8 }), None]
+            },
+            token_op: TokenOp::Transfer,
+        };
+        sign_plain(
+            &chain,
+            &mut tx,
+            &[swaps[0].1.clone(), swaps[1].1.clone(), coin.clone()],
+            &taker_key,
+            &[0, 1],
+        );
+        tx
+    };
+    let time = chain.tip_time() + chain.params().target_spacing_ms;
+    assert!(chain
+        .mine(taker.clone(), 6, time, vec![fill(false)], 48)
+        .is_err());
+    let block = mine_to(&chain, taker.clone(), 6, vec![fill(true)]);
+    apply(&mut chain, block);
+    assert_eq!(chain.token_balance(&taker, &id), 8);
+    assert!(chain.balance(&creator) >= 50_000);
+}
+
+#[test]
+fn two_escrow_releases_cannot_share_one_payment() {
+    let (mut chain, buyer_key, buyer_bak, _, _) = funded();
+    let seller_key = keys(7);
+    let seller_bak = bak_hash(7);
+    let arbiter_key = keys(8);
+    let buyer = party(&buyer_key, buyer_bak);
+    let seller = party(&seller_key, seller_bak);
+    let arbiter = party(&arbiter_key, bak_hash(8));
+    let first = open_escrow(
+        &mut chain,
+        &buyer_key,
+        buyer_bak,
+        buyer.clone(),
+        seller.clone(),
+        arbiter.clone(),
+        40_000,
+    );
+    let second = open_escrow(
+        &mut chain,
+        &buyer_key,
+        buyer_bak,
+        buyer,
+        seller.clone(),
+        arbiter,
+        30_000,
+    );
+    let fee = fee_utxo(&chain, &script(&buyer_key, buyer_bak));
+    let release = |pay_second: bool| {
+        let mut tx = Tx {
+            version: 1,
+            inputs: vec![
+                TxIn {
+                    prev: first.0.clone(),
+                    sequence: 0,
+                    witness: Witness::Empty,
+                },
+                TxIn {
+                    prev: second.0.clone(),
+                    sequence: 0,
+                    witness: Witness::Empty,
+                },
+                TxIn {
+                    prev: fee.0.clone(),
+                    sequence: 0,
+                    witness: Witness::Empty,
+                },
+            ],
+            outputs: if pay_second {
+                vec![
+                    TxOut {
+                        value: 40_000,
+                        script: seller.payout_script(),
+                    },
+                    TxOut {
+                        value: 30_000,
+                        script: seller.payout_script(),
+                    },
+                    TxOut {
+                        value: fee.1.value - 20_000,
+                        script: script(&buyer_key, buyer_bak),
+                    },
+                ]
+            } else {
+                vec![
+                    TxOut {
+                        value: 40_000,
+                        script: seller.payout_script(),
+                    },
+                    TxOut {
+                        value: 30_000 + fee.1.value - 20_000,
+                        script: script(&buyer_key, buyer_bak),
+                    },
+                ]
+            },
+            lock_time: 0,
+            extra: 0,
+            output_tokens: Vec::new(),
+            token_op: TokenOp::Transfer,
+        };
+        for index in 0..2 {
+            let msg = sighash(
+                &chain.genesis(),
+                &tx,
+                index,
+                if index == 0 { first.1.value } else { second.1.value },
+                if index == 0 {
+                    &first.1.script
+                } else {
+                    &second.1.script
+                },
+            );
+            tx.inputs[index].witness = Witness::Contract {
+                action: ESCROW_RELEASE,
+                auths: vec![auth(3, &arbiter_key, &msg)],
+            };
+        }
+        let msg = sighash(&chain.genesis(), &tx, 2, fee.1.value, &fee.1.script);
+        tx.inputs[2].witness = Witness::Standard {
+            scheme: buyer_key.scheme,
+            public: buyer_key.public.clone(),
+            signature: sign(buyer_key.scheme, &buyer_key.secret, &msg.0).unwrap(),
+        };
+        tx
+    };
+    let time = chain.tip_time() + chain.params().target_spacing_ms;
+    assert!(chain
+        .mine(
+            script(&buyer_key, buyer_bak),
+            8,
+            time,
+            vec![release(false)],
+            48
+        )
+        .is_err());
+    let block = mine_to(
+        &chain,
+        script(&buyer_key, buyer_bak),
+        8,
+        vec![release(true)],
+    );
+    apply(&mut chain, block);
+    assert_eq!(chain.balance(&seller.payout_script()), 70_000);
+}
+
 #[test]
 fn contracts_follow_parent_median_time_across_the_boundary() {
     let key = keys(30);

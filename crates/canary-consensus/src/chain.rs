@@ -42,7 +42,9 @@ struct Undo {
     /// or a reorg seals a root that replay will reject.
     replaced: Vec<(OutPoint, UtxoEntry)>,
     canary_before: CanaryState,
-    tokens_before: HashMap<Hash, TokenRecord>,
+    /// Token records this block changed, with the value from before the block.
+    /// `None` means the block created the record.
+    tokens_touched: Vec<(Hash, Option<TokenRecord>)>,
 }
 
 struct Delta {
@@ -169,6 +171,7 @@ impl Chain {
         witness: &Witness,
         sighash: &Hash,
         height: u64,
+        index: usize,
     ) -> Result<(), Error> {
         if crate::contracts::contract_script_ok(&entry.script) {
             if !self.contracts_active() {
@@ -176,6 +179,7 @@ impl Chain {
             }
             return crate::contracts::check_contract_input(
                 tx,
+                index,
                 &entry.script,
                 entry.value,
                 &entry.token,
@@ -753,7 +757,16 @@ impl Chain {
             self.tx_loc.remove(&tx.txid());
         }
         self.canary = undo.canary_before;
-        self.tokens = undo.tokens_before;
+        for (id, before) in undo.tokens_touched.into_iter().rev() {
+            match before {
+                Some(record) => {
+                    self.tokens.insert(id, record);
+                }
+                None => {
+                    self.tokens.remove(&id);
+                }
+            }
+        }
         self.canon.pop();
         self.height_of.remove(&hash);
         self.height -= 1;
@@ -769,8 +782,7 @@ impl Chain {
             .cloned()
             .unwrap_or(BigUint::from(0u32));
         let canary_before = self.canary.clone();
-        let tokens_before = self.tokens.clone();
-        self.apply_token_records(&block, height);
+        let tokens_touched = self.apply_token_records(&block, height);
         self.canary = advance_canary(
             &canary_before,
             height,
@@ -804,7 +816,7 @@ impl Chain {
                 inserted: delta.inserted.into_iter().map(|(op, _)| op).collect(),
                 replaced,
                 canary_before,
-                tokens_before,
+                tokens_touched,
             },
         );
         self.work
@@ -1040,6 +1052,7 @@ impl Chain {
                     if crate::contracts::contract_script_ok(&entry.script) {
                         crate::contracts::check_contract_input(
                             tx,
+                            index,
                             &entry.script,
                             entry.value,
                             &entry.token,
@@ -1257,10 +1270,16 @@ impl Chain {
         utxo_commitment_v2(&entries)
     }
 
-    fn apply_token_records(&mut self, block: &Block, height: u64) {
+    fn apply_token_records(
+        &mut self,
+        block: &Block,
+        height: u64,
+    ) -> Vec<(Hash, Option<TokenRecord>)> {
         // Spent outputs are still in the UTXO set here. An input created
         // earlier in this same block is read from that earlier transaction.
         let mut created: HashMap<OutPoint, Script> = HashMap::new();
+        let mut touched = Vec::new();
+        let mut seen = HashSet::new();
         for tx in block.txs.iter().skip(1) {
             if let TokenOp::Issue {
                 name,
@@ -1284,6 +1303,9 @@ impl Chain {
                             *supply,
                             &creator,
                         );
+                        if seen.insert(id) {
+                            touched.push((id, self.tokens.get(&id).cloned()));
+                        }
                         self.tokens.insert(
                             id,
                             TokenRecord {
@@ -1301,10 +1323,15 @@ impl Chain {
                 }
             }
             if let TokenOp::Burn { id, amount } = &tx.token_op {
-                if let Some(record) = self.tokens.get_mut(id) {
-                    // Simulate already rejected a burn past the fixed supply.
-                    // Checked add keeps a bug from wrapping the burned count.
-                    record.burned = record.burned.checked_add(*amount).unwrap_or(record.supply);
+                if self.tokens.contains_key(id) {
+                    if seen.insert(*id) {
+                        touched.push((*id, self.tokens.get(id).cloned()));
+                    }
+                    if let Some(record) = self.tokens.get_mut(id) {
+                        // Simulate already rejected a burn past the fixed supply.
+                        // Checked add keeps a bug from wrapping the burned count.
+                        record.burned = record.burned.checked_add(*amount).unwrap_or(record.supply);
+                    }
                 }
             }
             let txid = tx.txid();
@@ -1318,6 +1345,7 @@ impl Chain {
                 );
             }
         }
+        touched
     }
 
     /// Token conservation. Version 1 may not spend a token output: that is

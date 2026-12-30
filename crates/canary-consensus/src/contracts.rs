@@ -438,27 +438,22 @@ pub fn party_auth_ok(
     }
 }
 
-fn paid_to(tx: &Tx, party: &Party) -> Result<(u64, Vec<(Hash, u64)>), Error> {
-    let script = party.payout_script();
-    let mut feathers = 0u64;
-    let mut tokens = Vec::new();
-    for (vout, out) in tx.outputs.iter().enumerate() {
-        if out.script != script {
-            continue;
-        }
-        feathers = feathers.checked_add(out.value).ok_or(Error::Tx)?;
-        if let Some(hold) = tx.output_token(vout) {
-            tokens.push((hold.id, hold.amount));
-        }
+/// Output `index` must pay `party`. Escrow and swap input `index` is settled
+/// only by that output, so one payment cannot satisfy two contract inputs.
+fn paid_at<'a>(
+    tx: &'a Tx,
+    index: usize,
+    party: &Party,
+) -> Result<(u64, Option<&'a TokenHold>), Error> {
+    let out = tx.outputs.get(index).ok_or(Error::Tx)?;
+    if out.script != party.payout_script() {
+        return Err(Error::Tx);
     }
-    Ok((feathers, tokens))
+    Ok((out.value, tx.output_token(index)))
 }
 
-fn token_paid(tokens: &[(Hash, u64)], id: Hash) -> Result<u64, Error> {
-    tokens
-        .iter()
-        .filter(|(got, _)| *got == id)
-        .try_fold(0u64, |acc, (_, amount)| acc.checked_add(*amount).ok_or(Error::Tx))
+fn token_paid(hold: Option<&TokenHold>, id: Hash, amount: u64) -> bool {
+    hold.is_some_and(|got| got.id == id && got.amount >= amount)
 }
 
 fn holds_match(entry_token: &Option<TokenHold>, offer_id: &Hash, offer_amount: u64, value: u64) -> bool {
@@ -471,9 +466,11 @@ fn holds_match(entry_token: &Option<TokenHold>, offer_id: &Hash, offer_amount: u
     }
 }
 
-/// Check one contract input. `height` is the block that would include `tx`.
+/// Check one contract input. `index` is that input's position in `tx`.
+/// `height` is the block that would include `tx`.
 pub fn check_contract_input(
     tx: &Tx,
+    index: usize,
     script: &Script,
     value: u64,
     token: &Option<TokenHold>,
@@ -529,12 +526,12 @@ pub fn check_contract_input(
             if !allowed {
                 return Err(Error::Witness);
             }
-            let (feathers, tokens) = paid_to(tx, dest)?;
+            let (feathers, got) = paid_at(tx, index, dest)?;
             if feathers < value {
                 return Err(Error::Tx);
             }
             if let Some(hold) = token {
-                if token_paid(&tokens, hold.id)? < hold.amount {
+                if !token_paid(got, hold.id, hold.amount) {
                     return Err(Error::Tx);
                 }
             }
@@ -573,12 +570,12 @@ pub fn check_contract_input(
                     if !matches!(tx.token_op, TokenOp::Transfer) {
                         return Err(Error::Tx);
                     }
-                    let (feathers, tokens) = paid_to(tx, maker)?;
+                    let (feathers, got) = paid_at(tx, index, maker)?;
                     if want_id.is_zero() {
                         if feathers < *want_amount {
                             return Err(Error::Tx);
                         }
-                    } else if token_paid(&tokens, *want_id)? < *want_amount {
+                    } else if !token_paid(got, *want_id, *want_amount) {
                         return Err(Error::Tx);
                     }
                     Ok(())
@@ -590,11 +587,11 @@ pub fn check_contract_input(
                     if !party_auth_ok(maker, &auths[0], sighash, canary, params) {
                         return Err(Error::Witness);
                     }
-                    let (feathers, tokens) = paid_to(tx, maker)?;
+                    let (feathers, got) = paid_at(tx, index, maker)?;
                     if feathers < value {
                         return Err(Error::Tx);
                     }
-                    if !offer_id.is_zero() && token_paid(&tokens, *offer_id)? < *offer_amount {
+                    if !offer_id.is_zero() && !token_paid(got, *offer_id, *offer_amount) {
                         return Err(Error::Tx);
                     }
                     Ok(())

@@ -235,6 +235,33 @@ fn issue_transfer_and_burn_conserve_supply() {
     assert_eq!(chain.token_balance(&script(&bob), &id), 5);
     assert_eq!(chain.token(&id).unwrap().burned, 15);
     assert_eq!(chain.token(&id).unwrap().circulating(), 35);
+
+    let parent = chain.block(&chain.tip()).unwrap().header.prev;
+    let mut alt = Chain::open(token_params());
+    for hash in chain.canon_hashes().iter().skip(1) {
+        let stored = chain.block(hash).unwrap().clone();
+        let now = stored.header.time;
+        alt.consider_stored(stored, now).unwrap();
+        if alt.tip() == parent {
+            break;
+        }
+    }
+    let side = mine_to(&alt, script(&alice), 40, vec![]);
+    apply(&mut alt, side.clone());
+    let heavier = mine_to(&alt, script(&alice), 41, vec![]);
+    let first = chain.consider(side.clone(), side.header.time).unwrap();
+    let second = chain.consider(heavier.clone(), heavier.header.time).unwrap();
+    assert!(
+        matches!(
+            (first.result, second.result),
+            (ApplyResult::Side, ApplyResult::Reorg) | (ApplyResult::Reorg, ApplyResult::Extended)
+        ),
+        "first {:?}, second {:?}",
+        first.result,
+        second.result
+    );
+    assert_eq!(chain.token(&id).unwrap().burned, 0);
+    assert_eq!(chain.token_balance(&script(&bob), &id), 20);
 }
 
 #[test]
