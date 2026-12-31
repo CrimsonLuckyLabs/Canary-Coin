@@ -1017,7 +1017,7 @@ impl Shared {
         (seen, height)
     }
 
-    fn migrate(&self) -> Result<MigrateReport, String> {
+    fn migrate(&self, early: bool) -> Result<MigrateReport, String> {
         self.touch();
         let mut txids = Vec::new();
         let mut address = String::new();
@@ -1031,7 +1031,7 @@ impl Shared {
                 let mut slot = self.wallet.lock().unwrap();
                 let wallet = slot.as_mut().ok_or("no wallet")?;
                 let chain = self.chain.lock().unwrap();
-                let built = wallet.migrate(&chain, false, &skip);
+                let built = wallet.migrate(&chain, false, &skip, early);
                 drop(chain);
                 match built {
                     Ok((tx, dest)) => {
@@ -1057,7 +1057,12 @@ impl Shared {
                     txids.push(hex::encode(id.0));
                     address = dest;
                 }
-                Err(err) if err.contains("not enough feathers") => {
+                Err(err)
+                    if err.contains("nothing to migrate")
+                        || err.contains("no coins on the active scheme")
+                        || err.contains("cannot pay the migration fee")
+                        || err.contains("not enough feathers") =>
+                {
                     stopped = Some(if txids.is_empty() {
                         "nothing moved".to_string()
                     } else {
@@ -1076,10 +1081,14 @@ impl Shared {
             let slot = self.wallet.lock().unwrap();
             let wallet = slot.as_ref().ok_or("no wallet")?;
             let chain = self.chain.lock().unwrap();
-            wallet.migrate_left(&chain, &skip)
+            wallet.migrate_left(&chain, &skip, early)
         };
         if txids.is_empty() && left.is_empty() {
-            return Err("not enough feathers".to_string());
+            return Err(if early {
+                "no coins on the active scheme to move".to_string()
+            } else {
+                "nothing to migrate".to_string()
+            });
         }
         let mut left_rows = Vec::new();
         let mut left_feathers = 0u64;
@@ -5550,6 +5559,110 @@ mod tests {
             again.get("result").is_none(),
             "a second migrate must not move healthy Falcon coins: {again}"
         );
+        assert!(
+            again["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("nothing to migrate"),
+            "{again}"
+        );
+        let early = ok_rpc(&node, "migrate", json!([true]));
+        assert!(early["moved_feathers"].as_u64().unwrap_or(0) > 0, "{early}");
+        let early_dest = early["address"].as_str().unwrap();
+        let early_script = canary_wallet::script_from_address(early_dest).unwrap();
+        assert!(
+            matches!(
+                early_script,
+                canary_consensus::Script::PayToKey {
+                    scheme: canary_primitives::SchemeId::Falcon1024,
+                    ..
+                }
+            ),
+            "early migrate skips tripped ML-DSA: {early}"
+        );
+        mine_blocks(&node, 1);
+        let schemes = ok_rpc(&node, "getbalance", json!([]));
+        let falcon_1024 = schemes["schemes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["scheme"] == "falcon-1024")
+            .and_then(|row| row["feathers"].as_u64())
+            .unwrap_or(0);
+        assert!(falcon_1024 > 0, "{schemes}");
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_rpc_early_moves_falcon_before_activation() {
+        let dir = std::env::temp_dir().join(format!(
+            "canary-migrate-early-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut params = NetworkParams::devnet();
+        params.ladder_activation_mtp_ms = Some(params.genesis_time + params.target_spacing_ms * 80);
+        let node = Node::start(NodeConfig {
+            datadir: dir.clone(),
+            rpc_port: 0,
+            params,
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        })
+        .expect("devnet starts");
+        node.create_wallet("pw").unwrap();
+        let empty = node.rpc("migrate", json!([true])).unwrap();
+        assert!(
+            empty["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("no coins on the active scheme to move"),
+            "{empty}"
+        );
+        mine_blocks(&node, 3);
+        assert!(
+            !ok_rpc(&node, "getblockchaininfo", json!([]))["ladder_active"]
+                .as_bool()
+                .unwrap()
+        );
+        let refused = node.rpc("migrate", json!([])).unwrap();
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("nothing to migrate"),
+            "{refused}"
+        );
+        let moved = ok_rpc(&node, "migrate", json!([true]));
+        assert!(moved["moved_feathers"].as_u64().unwrap_or(0) > 0, "{moved}");
+        let dest = moved["address"].as_str().unwrap();
+        let dest_script = canary_wallet::script_from_address(dest).unwrap();
+        assert!(matches!(
+            dest_script,
+            canary_consensus::Script::PayToKey {
+                scheme: canary_primitives::SchemeId::MlDsa65,
+                ..
+            }
+        ));
+        mine_blocks(&node, 1);
+        let schemes = ok_rpc(&node, "getbalance", json!([]));
+        let mldsa = schemes["schemes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["scheme"] == "ml-dsa-65")
+            .and_then(|row| row["feathers"].as_u64())
+            .unwrap_or(0);
+        assert!(mldsa > 0, "{schemes}");
         drop(node);
         let _ = std::fs::remove_dir_all(&dir);
     }

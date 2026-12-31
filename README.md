@@ -63,6 +63,7 @@ canary wallet addresses --datadir .canary
 canary wallet balance --datadir .canary
 canary wallet send <address> 1.25 --scheme falcon-512 --datadir .canary
 canary wallet migrate --datadir .canary
+canary wallet migrate --early --datadir .canary
 canary wallet tokens --datadir .canary
 canary wallet issue-token "Blue Jay" JAY 1000 --datadir .canary
 canary wallet send-token <token-id> <address> 10 --datadir .canary

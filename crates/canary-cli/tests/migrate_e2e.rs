@@ -218,6 +218,27 @@ fn cli_migrate_sweeps_after_ladder_activation() {
     })
     .expect("devnet starts");
     node.create_wallet("pw").unwrap();
+    let port = node.rpc_addr().port().to_string();
+    let empty = Command::new(env!("CARGO_BIN_EXE_canary"))
+        .args([
+            "wallet",
+            "migrate",
+            "--early",
+            "--datadir",
+            dir.to_str().unwrap(),
+            "--network",
+            "devnet",
+            "--rpc-port",
+            &port,
+        ])
+        .output()
+        .expect("run empty early migrate");
+    assert!(!empty.status.success());
+    let empty_err = String::from_utf8_lossy(&empty.stderr);
+    assert!(
+        empty_err.contains("no coins on the active scheme to move"),
+        "empty early migrate message: {empty_err}"
+    );
     mine_blocks(&node, 4);
     let mldsa = ok_rpc(&node, "getnewaddress", json!(["ml-dsa-65"]))
         .as_str()
@@ -245,7 +266,6 @@ fn cli_migrate_sweeps_after_ladder_activation() {
     {
         mine_blocks(&node, 1);
     }
-    let port = node.rpc_addr().port().to_string();
     let output = Command::new(env!("CARGO_BIN_EXE_canary"))
         .args([
             "wallet",
@@ -291,6 +311,65 @@ fn cli_migrate_sweeps_after_ladder_activation() {
         .unwrap_or(0);
     assert_eq!(mldsa_left, 0, "{schemes}");
     assert!(falcon_left > 0, "healthy Falcon coins stay put: {schemes}");
+    let refused = Command::new(env!("CARGO_BIN_EXE_canary"))
+        .args([
+            "wallet",
+            "migrate",
+            "--datadir",
+            dir.to_str().unwrap(),
+            "--network",
+            "devnet",
+            "--rpc-port",
+            &port,
+        ])
+        .output()
+        .expect("run canary wallet migrate again");
+    assert!(
+        !refused.status.success(),
+        "automatic migrate must not hop healthy Falcon coins"
+    );
+    let refused_err = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        refused_err.contains("nothing to migrate"),
+        "automatic migrate message: {refused_err}"
+    );
+    let early = Command::new(env!("CARGO_BIN_EXE_canary"))
+        .args([
+            "wallet",
+            "migrate",
+            "--early",
+            "--datadir",
+            dir.to_str().unwrap(),
+            "--network",
+            "devnet",
+            "--rpc-port",
+            &port,
+        ])
+        .output()
+        .expect("run canary wallet migrate --early");
+    assert!(
+        early.status.success(),
+        "cli early migrate failed: {}",
+        String::from_utf8_lossy(&early.stderr)
+    );
+    let early_out = String::from_utf8_lossy(&early.stdout);
+    assert!(
+        early_out.contains("moved "),
+        "cli early migrate printed no moved amount: {early_out}"
+    );
+    mine_blocks(&node, 1);
+    let schemes = ok_rpc(&node, "getbalance", json!([]));
+    let falcon_1024 = schemes["schemes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["scheme"] == "falcon-1024")
+        .and_then(|row| row["feathers"].as_u64())
+        .unwrap_or(0);
+    assert!(
+        falcon_1024 > 0,
+        "early migrate skips tripped ML-DSA: {schemes}"
+    );
     drop(node);
     let _ = std::fs::remove_dir_all(&dir);
 }

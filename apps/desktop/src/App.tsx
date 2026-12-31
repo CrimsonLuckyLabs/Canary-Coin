@@ -760,14 +760,20 @@ export default function App() {
             note?: string;
             moved_feathers?: number;
             left_feathers?: number;
-          }>("migrate");
+          }>("migrate", [true]);
           batches += moved.txids?.length ?? 1;
           if (moved.complete !== undefined) {
             break;
           }
         } catch (err) {
           const message = err instanceof Error ? err.message : "migration failed";
-          if (moved && message.includes("not enough feathers")) {
+          if (
+            moved &&
+            (message.includes("nothing to migrate") ||
+              message.includes("no coins on the active scheme") ||
+              message.includes("cannot pay the migration fee") ||
+              message.includes("not enough feathers"))
+          ) {
             break;
           }
           throw err;

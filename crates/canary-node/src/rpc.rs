@@ -563,7 +563,8 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError
             Ok(json!(true))
         }
         "migrate" => {
-            let report = shared.migrate()?;
+            let early = p(0).as_bool().unwrap_or(false);
+            let report = shared.migrate(early)?;
             Ok(json!({
                 "txid": report.txid,
                 "address": report.address,

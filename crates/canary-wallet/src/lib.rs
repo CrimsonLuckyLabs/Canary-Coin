@@ -1007,10 +1007,16 @@ impl Wallet {
 
     /// Move unlocked outputs to a fresh address on a healthy scheme.
     ///
-    /// Sweep coins off a tripped or disabled scheme, including a scheme that
-    /// is no longer the active one, once a backup spend of that scheme is
-    /// allowed. The active scheme moves only when it is itself tripped or
-    /// disabled. Healthy coins on the active scheme stay where they are.
+    /// With `early` false, sweep coins off a tripped or disabled scheme,
+    /// including a scheme that is no longer the active one, once a backup
+    /// spend of that scheme is allowed. The active scheme moves only when it
+    /// is itself tripped or disabled. Healthy coins on the active scheme stay
+    /// where they are.
+    ///
+    /// With `early` true, move the active scheme's coins to the next scheme
+    /// that is not tripped or disabled. This is the deliberate early move,
+    /// and it works before and after the ladder rules.
+    ///
     /// Inputs are limited so the signed transaction fits in `MAX_TX_BYTES`.
     /// Call again to sweep the next batch. The returned address is the
     /// destination of this batch. No address is created when nothing moves.
@@ -1019,11 +1025,16 @@ impl Wallet {
         chain: &Chain,
         emergency: bool,
         skip: &HashSet<OutPoint>,
+        early: bool,
     ) -> Result<(Tx, String), WalletError> {
-        let source = self.migrate_source(chain, skip)?;
+        let source = self.migrate_source(chain, skip, early)?;
         let mut inputs = self.collect(chain, Some(source), u64::MAX, skip)?;
         if inputs.is_empty() {
-            return Err(WalletError::Funds);
+            return Err(WalletError::Message(if early {
+                "no coins on the active scheme to move".into()
+            } else {
+                "nothing to migrate".into()
+            }));
         }
         let force = emergency || scheme_needs_backup(chain, source);
         let sign_scheme = if force {
@@ -1040,9 +1051,11 @@ impl Wallet {
         let fee = fee_feathers(estimated_size(inputs.len(), 2, sign_scheme), rate)
             .ok_or_else(|| WalletError::Message("fee".into()))?;
         if sum <= fee {
-            return Err(WalletError::Funds);
+            return Err(WalletError::Message(
+                "the coins left cannot pay the migration fee".into(),
+            ));
         }
-        let dest_scheme = migrate_dest(chain, source)?;
+        let dest_scheme = migrate_dest(chain, source, early)?;
         let dest_addr = self.new_address(dest_scheme)?;
         let dest = script_from_address(&dest_addr)?;
         let tx = self.finish(chain, inputs, dest, None, force)?;
@@ -1050,9 +1063,19 @@ impl Wallet {
     }
 
     /// Coins migrate cannot move yet, grouped by scheme and reason.
-    pub fn migrate_left(&self, chain: &Chain, skip: &HashSet<OutPoint>) -> Vec<MigrateLeft> {
+    pub fn migrate_left(
+        &self,
+        chain: &Chain,
+        skip: &HashSet<OutPoint>,
+        early: bool,
+    ) -> Vec<MigrateLeft> {
         let mut rows = Vec::new();
-        for scheme in self.migrate_schemes(chain) {
+        let schemes = if early {
+            vec![chain.canary().active]
+        } else {
+            self.migrate_schemes(chain)
+        };
+        for scheme in schemes {
             let mut immature = 0u64;
             let mut token = 0u64;
             let mut spendable = 0u64;
@@ -1122,13 +1145,23 @@ impl Wallet {
         &self,
         chain: &Chain,
         skip: &HashSet<OutPoint>,
+        early: bool,
     ) -> Result<SchemeId, WalletError> {
+        if early {
+            let active = chain.canary().active;
+            if self.collect_preview(chain, active, skip)?.is_empty() {
+                return Err(WalletError::Message(
+                    "no coins on the active scheme to move".into(),
+                ));
+            }
+            return Ok(active);
+        }
         for scheme in self.migrate_schemes(chain) {
             if !self.collect_preview(chain, scheme, skip)?.is_empty() {
                 return Ok(scheme);
             }
         }
-        Err(WalletError::Funds)
+        Err(WalletError::Message("nothing to migrate".into()))
     }
 
     fn collect_preview(
@@ -2983,10 +3016,21 @@ pub struct MigrateLeft {
     pub reason: &'static str,
 }
 
-/// Destination scheme for a migrate. The source is tripped or disabled, so
-/// the coins go to the healthy scheme, or to the next scheme when the healthy
-/// scheme is the source itself.
-fn migrate_dest(chain: &Chain, source: SchemeId) -> Result<SchemeId, WalletError> {
+/// Destination scheme for a migrate. An early move goes to the next scheme
+/// that is not tripped or disabled. A sweep of a tripped or disabled source
+/// goes to the healthy scheme, or to the next scheme when the healthy scheme
+/// is the source itself.
+fn migrate_dest(chain: &Chain, source: SchemeId, early: bool) -> Result<SchemeId, WalletError> {
+    if early {
+        let mut candidate = source.next();
+        while let Some(scheme) = candidate {
+            if !scheme_needs_backup(chain, scheme) {
+                return Ok(scheme);
+            }
+            candidate = scheme.next();
+        }
+        return Err(WalletError::Message("no further scheme".into()));
+    }
     let healthy = chain.healthy_scheme();
     if healthy != source {
         return Ok(healthy);
@@ -4750,7 +4794,7 @@ mod tests {
                 break;
             }
             let (moved, _) = wallet
-                .migrate(&chain, false, &HashSet::new())
+                .migrate(&chain, false, &HashSet::new(), false)
                 .expect("migrate uses the backup key during a trip");
             assert!(moved.encode().len() <= canary_consensus::MAX_TX_BYTES);
             assert!(moved
@@ -4894,7 +4938,7 @@ mod tests {
             "need ML-DSA coins still on the tripped scheme"
         );
         let (moved, dest) = wallet
-            .migrate(&chain, false, &HashSet::new())
+            .migrate(&chain, false, &HashSet::new(), false)
             .expect("migrate sweeps the earlier tripped scheme");
         assert!(wallet.meta.known.iter().any(|known| known.address == dest));
         assert!(moved
@@ -4924,10 +4968,29 @@ mod tests {
         assert!(falcon_left > 0);
         let known_before = wallet.meta.known.len();
         let err = wallet
-            .migrate(&chain, false, &HashSet::new())
+            .migrate(&chain, false, &HashSet::new(), false)
             .expect_err("healthy Falcon coins stay on the active scheme");
-        assert!(matches!(err, WalletError::Funds));
+        assert!(err.to_string().contains("nothing to migrate"), "{err}");
         assert_eq!(wallet.meta.known.len(), known_before);
+        let (moved, dest) = wallet
+            .migrate(&chain, false, &HashSet::new(), true)
+            .expect("early migrate moves healthy Falcon coins on purpose");
+        assert!(moved
+            .inputs
+            .iter()
+            .all(|input| matches!(input.witness, canary_consensus::Witness::Standard { .. })));
+        let dest_script = script_from_address(&dest).unwrap();
+        assert!(
+            matches!(
+                dest_script,
+                Script::PayToKey {
+                    scheme: SchemeId::Falcon1024,
+                    ..
+                }
+            ),
+            "tripped ML-DSA is skipped: {dest}"
+        );
+        assert!(wallet.meta.known.iter().any(|known| known.address == dest));
     }
 
     #[test]
@@ -4962,9 +5025,9 @@ mod tests {
         let falcon_before = plain_balance(&wallet, &chain);
         assert!(falcon_before > 0);
         let err = wallet
-            .migrate(&chain, false, &HashSet::new())
+            .migrate(&chain, false, &HashSet::new(), false)
             .expect_err("healthy active coins stay put");
-        assert!(matches!(err, WalletError::Funds));
+        assert!(err.to_string().contains("nothing to migrate"), "{err}");
         assert_eq!(wallet.meta.known.len(), before);
         assert_eq!(plain_balance(&wallet, &chain), falcon_before);
     }
@@ -5112,16 +5175,126 @@ mod tests {
         assert!(chain.canary().tripped[SchemeId::MlDsa65 as u8 as usize]);
         let known_before = wallet.meta.known.len();
         let err = wallet
-            .migrate(&chain, false, &HashSet::new())
+            .migrate(&chain, false, &HashSet::new(), false)
             .expect_err("dust cannot pay the backup-spend fee");
-        assert!(matches!(err, WalletError::Funds));
+        assert!(
+            err.to_string().contains("cannot pay the migration fee"),
+            "{err}"
+        );
         assert_eq!(wallet.meta.known.len(), known_before);
-        let left = wallet.migrate_left(&chain, &HashSet::new());
+        let left = wallet.migrate_left(&chain, &HashSet::new(), false);
         assert!(
             left.iter().any(|row| row.scheme == SchemeId::MlDsa65
                 && row.reason == "dust"
                 && row.feathers == dust),
             "{left:?}"
         );
+    }
+
+    #[test]
+    fn early_migrate_moves_healthy_falcon_before_activation() {
+        use canary_consensus::{Chain, NetworkParams, Script};
+
+        let params = NetworkParams::devnet();
+        let mut chain = Chain::open(params.clone());
+        assert!(!chain.ladder_active());
+        let (mut wallet, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        wallet.set_hrp(params.hrp);
+        let falcon = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let falcon_script = script_from_address(&falcon).unwrap();
+        mine_to(&mut chain, falcon_script.clone(), 1);
+        mine_to(&mut chain, falcon_script.clone(), 2);
+        mine_to(&mut chain, falcon_script.clone(), 3);
+        mine_to(&mut chain, falcon_script, 4);
+        let err = wallet
+            .migrate(&chain, false, &HashSet::new(), false)
+            .expect_err("automatic migrate leaves healthy coins");
+        assert!(err.to_string().contains("nothing to migrate"), "{err}");
+        let (moved, dest) = wallet
+            .migrate(&chain, false, &HashSet::new(), true)
+            .expect("early migrate works before activation");
+        assert!(moved
+            .inputs
+            .iter()
+            .all(|input| matches!(input.witness, canary_consensus::Witness::Standard { .. })));
+        let dest_script = script_from_address(&dest).unwrap();
+        assert!(matches!(
+            dest_script,
+            Script::PayToKey {
+                scheme: SchemeId::MlDsa65,
+                ..
+            }
+        ));
+        let sink = Script::PayToKey {
+            scheme: SchemeId::MlDsa65,
+            pk_hash: canary_primitives::Hash([9; 32]),
+            backup_hash: canary_primitives::Hash([8; 32]),
+        };
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain.mine(sink.clone(), 5, time, vec![moved], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        // The tip coinbase is still immature after the first batch. Mine once
+        // more and sweep the rest.
+        mine_to(&mut chain, sink.clone(), 6);
+        let (rest, _) = wallet
+            .migrate(&chain, false, &HashSet::new(), true)
+            .expect("early migrate sweeps the remaining active-scheme coin");
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain.mine(sink, 7, time, vec![rest], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        let falcon_left = wallet
+            .meta
+            .known
+            .iter()
+            .filter(|known| known.scheme == SchemeId::Falcon512 as u8)
+            .flat_map(|known| chain.unspent(&script_of(known)))
+            .filter(|(_, item)| item.token.is_none())
+            .count();
+        assert_eq!(falcon_left, 0);
+        let mldsa_held = wallet
+            .meta
+            .known
+            .iter()
+            .filter(|known| known.scheme == SchemeId::MlDsa65 as u8)
+            .flat_map(|known| chain.unspent(&script_of(known)))
+            .filter(|(_, item)| item.token.is_none())
+            .count();
+        assert!(mldsa_held > 0);
+        let known_before = wallet.meta.known.len();
+        let err = wallet
+            .migrate(&chain, false, &HashSet::new(), true)
+            .expect_err("nothing left on the active scheme");
+        assert!(
+            err.to_string()
+                .contains("no coins on the active scheme to move"),
+            "{err}"
+        );
+        assert_eq!(wallet.meta.known.len(), known_before);
+    }
+
+    #[test]
+    fn early_migrate_with_no_coins_creates_no_address() {
+        use canary_consensus::{Chain, NetworkParams};
+
+        let params = NetworkParams::devnet();
+        let chain = Chain::open(params.clone());
+        let (mut wallet, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        wallet.set_hrp(params.hrp);
+        wallet.new_address(SchemeId::Falcon512).unwrap();
+        let known_before = wallet.meta.known.len();
+        let err = wallet
+            .migrate(&chain, false, &HashSet::new(), true)
+            .expect_err("empty wallet has nothing to move");
+        assert!(
+            err.to_string()
+                .contains("no coins on the active scheme to move"),
+            "{err}"
+        );
+        assert_eq!(wallet.meta.known.len(), known_before);
+        let err = wallet
+            .migrate(&chain, false, &HashSet::new(), false)
+            .expect_err("empty sweep");
+        assert!(err.to_string().contains("nothing to migrate"), "{err}");
+        assert_eq!(wallet.meta.known.len(), known_before);
     }
 }

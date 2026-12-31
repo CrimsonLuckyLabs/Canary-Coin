@@ -519,7 +519,7 @@ enum WalletCommand {
         #[arg(long)]
         rpc_port: Option<u16>,
     },
-    /// Move coins to the next ladder scheme.
+    /// Move coins off a tripped scheme, or, with `--early`, move the active scheme on purpose.
     Migrate {
         #[arg(long, default_value = ".canary")]
         datadir: PathBuf,
@@ -527,6 +527,9 @@ enum WalletCommand {
         network: String,
         #[arg(long)]
         rpc_port: Option<u16>,
+        /// Move the active scheme's coins to the next healthy scheme, even when nothing is tripped.
+        #[arg(long)]
+        early: bool,
     },
 }
 
@@ -1460,6 +1463,7 @@ fn run_wallet(command: WalletCommand) -> Result<(), String> {
             datadir,
             network,
             rpc_port,
+            early,
         } => {
             let mut address = String::new();
             let mut moved_any = false;
@@ -1468,7 +1472,13 @@ fn run_wallet(command: WalletCommand) -> Result<(), String> {
             // request until the wallet has nothing left to sweep. A node that
             // already sweeps every batch reports `complete`.
             for _ in 0..256 {
-                match rpc_wallet(&datadir, &network, rpc_port, "migrate", json!([])) {
+                match rpc_wallet(
+                    &datadir,
+                    &network,
+                    rpc_port,
+                    "migrate",
+                    if early { json!([true]) } else { json!([]) },
+                ) {
                     Ok(moved) => {
                         moved_any = true;
                         if let Some(txids) = moved["txids"].as_array() {
@@ -1486,7 +1496,15 @@ fn run_wallet(command: WalletCommand) -> Result<(), String> {
                             break;
                         }
                     }
-                    Err(err) if moved_any && err.contains("not enough feathers") => break,
+                    Err(err)
+                        if moved_any
+                            && (err.contains("nothing to migrate")
+                                || err.contains("no coins on the active scheme")
+                                || err.contains("cannot pay the migration fee")
+                                || err.contains("not enough feathers")) =>
+                    {
+                        break
+                    }
                     Err(err) => return Err(err),
                 }
             }
@@ -1797,7 +1815,7 @@ pub fn parse_cli_for_tests(args: &[&str]) -> Result<String, String> {
             WalletCommand::Addresses { .. } => "wallet addresses".into(),
             WalletCommand::Balance { .. } => "wallet balance".into(),
             WalletCommand::Send { scheme, .. } => format!("wallet send scheme={scheme:?}"),
-            WalletCommand::Migrate { .. } => "wallet migrate".into(),
+            WalletCommand::Migrate { early, .. } => format!("wallet migrate early={early}"),
             WalletCommand::Tokens { .. } => "wallet tokens".into(),
             WalletCommand::IssueToken { .. } => "wallet issue-token".into(),
             WalletCommand::SendToken { .. } => "wallet send-token".into(),
@@ -1913,7 +1931,11 @@ mod tests {
         );
         assert_eq!(
             parse_cli_for_tests(&["canary", "wallet", "migrate"]).unwrap(),
-            "wallet migrate"
+            "wallet migrate early=false"
+        );
+        assert_eq!(
+            parse_cli_for_tests(&["canary", "wallet", "migrate", "--early"]).unwrap(),
+            "wallet migrate early=true"
         );
         assert_eq!(
             parse_cli_for_tests(&["canary", "status"]).unwrap(),
