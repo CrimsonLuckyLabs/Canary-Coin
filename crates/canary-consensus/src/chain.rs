@@ -6,8 +6,9 @@
 
 use crate::error::Error;
 use crate::rules::{
-    advance_canary, block_work, coinbase_extra_ok, median_time_past, required_work_for,
-    split_subsidy, tag_coinbase_extra, CanaryState, CanaryStatus, NetworkParams,
+    advance_canary, block_work, bounty_script, coinbase_extra_ok, emergency_spend_allowed,
+    median_time_past, required_work_for, split_subsidy, tag_coinbase_extra, CanaryState,
+    CanaryStatus, NetworkParams,
 };
 use crate::tokens::{
     token_id, token_script_ok, token_shape_ok, TokenHold, TokenOp, TokenRecord,
@@ -163,6 +164,17 @@ impl Chain {
             .contracts_active_after_mtp(self.tip_median_time_past())
     }
 
+    /// True when the next block on the tip uses the ladder spend and bounty rules.
+    pub fn ladder_active(&self) -> bool {
+        self.params
+            .ladder_active_after_mtp(self.tip_median_time_past())
+    }
+
+    /// Active scheme that is not tripped or disabled, or the last scheme.
+    pub fn healthy_scheme(&self) -> canary_primitives::SchemeId {
+        crate::rules::healthy_scheme(&self.canary)
+    }
+
     /// Check one input's witness, including contract covenants.
     pub fn check_input(
         &self,
@@ -188,6 +200,7 @@ impl Chain {
                 height,
                 &self.canary,
                 &self.params,
+                self.ladder_active(),
             );
         }
         check_witness(
@@ -196,6 +209,7 @@ impl Chain {
             sighash,
             &self.canary,
             &self.params,
+            self.ladder_active(),
         )
     }
 
@@ -500,9 +514,7 @@ impl Chain {
                 },
                 TxOut {
                     value: bounty,
-                    script: Script::Honeypot {
-                        scheme: self.canary.active,
-                    },
+                    script: bounty_script(&self.canary, self.ladder_active()),
                 },
                 TxOut {
                     value: ladder,
@@ -789,12 +801,14 @@ impl Chain {
             .unwrap_or(BigUint::from(0u32));
         let canary_before = self.canary.clone();
         let tokens_touched = self.apply_token_records(&block, height);
+        let ladder_on = self.ladder_active();
         self.canary = advance_canary(
             &canary_before,
             height,
             block.header.dimension,
             &self.params,
             delta.tripped,
+            ladder_on,
         );
         let spent_set: HashSet<OutPoint> = delta.spent.iter().map(|(op, _)| op.clone()).collect();
         let mut replaced = Vec::new();
@@ -971,10 +985,7 @@ impl Chain {
         ) {
             return Err(Error::Coinbase);
         }
-        if cb.outputs[1].script
-            != (Script::Honeypot {
-                scheme: self.canary.active,
-            })
+        if cb.outputs[1].script != bounty_script(&self.canary, self.ladder_active())
             || cb.outputs[2].script
                 != (Script::Treasury {
                     kind: TreasuryKind::Ladder,
@@ -1067,6 +1078,7 @@ impl Chain {
                             height,
                             &self.canary,
                             &self.params,
+                            self.ladder_active(),
                         )?;
                     } else {
                         check_witness(
@@ -1075,6 +1087,7 @@ impl Chain {
                             &msg,
                             &self.canary,
                             &self.params,
+                            self.ladder_active(),
                         )?;
                     }
                     if let Script::Honeypot { scheme } = entry.script {
@@ -1652,6 +1665,7 @@ fn check_witness(
     sighash: &Hash,
     canary: &CanaryState,
     params: &NetworkParams,
+    ladder_on: bool,
 ) -> Result<(), Error> {
     let status = canary.status(params);
     match (script, witness) {
@@ -1687,7 +1701,11 @@ fn check_witness(
             },
             Witness::Emergency { public, signature },
         ) => {
-            let allowed = status == CanaryStatus::Red || canary.disabled[*scheme as u8 as usize];
+            let allowed = if ladder_on {
+                emergency_spend_allowed(canary, params, *scheme, true)
+            } else {
+                status == CanaryStatus::Red || canary.disabled[*scheme as u8 as usize]
+            };
             if !allowed
                 || canary.tripped[SchemeId::SlhDsaShake128s as u8 as usize]
                 || canary_crypto::backup_hash(public) != *backup_hash

@@ -315,6 +315,11 @@ pub struct NetworkParams {
     /// [`TOKEN_CONTRACT_ACTIVATION_MTP_MS`]. Devnet stays `None`. Tests set
     /// `Some(0)`.
     pub contracts_activation_mtp_ms: Option<u64>,
+    /// Median time past at which the ladder spends, bounty routing, and
+    /// tripped-rung skip become valid. `None` leaves those rules off.
+    /// Mainnet and testnet use [`TOKEN_CONTRACT_ACTIVATION_MTP_MS`].
+    /// Devnet stays `None`. Tests set `Some(0)`.
+    pub ladder_activation_mtp_ms: Option<u64>,
     /// A block timestamp more than this far ahead of the node's clock is rejected.
     pub max_future_ms: u64,
     pub genesis_time: u64,
@@ -386,6 +391,7 @@ impl NetworkParams {
         p.asert_retune = Some(AsertRetune::launch());
         p.tokens_activation_mtp_ms = Some(TOKEN_CONTRACT_ACTIVATION_MTP_MS);
         p.contracts_activation_mtp_ms = Some(TOKEN_CONTRACT_ACTIVATION_MTP_MS);
+        p.ladder_activation_mtp_ms = Some(TOKEN_CONTRACT_ACTIVATION_MTP_MS);
         p.launchable = true;
         p
     }
@@ -399,6 +405,7 @@ impl NetworkParams {
         p.asert_retune = Some(AsertRetune::launch());
         p.tokens_activation_mtp_ms = Some(TOKEN_CONTRACT_ACTIVATION_MTP_MS);
         p.contracts_activation_mtp_ms = Some(TOKEN_CONTRACT_ACTIVATION_MTP_MS);
+        p.ladder_activation_mtp_ms = Some(TOKEN_CONTRACT_ACTIVATION_MTP_MS);
         p.launchable =
             !MAINNET_HEADLINE.contains("PLACEHOLDER") && p.honeypot_keys_configured();
         p
@@ -457,6 +464,7 @@ impl NetworkParams {
             asert_retune: None,
             tokens_activation_mtp_ms: None,
             contracts_activation_mtp_ms: None,
+            ladder_activation_mtp_ms: None,
             max_future_ms: 2 * 60 * 60 * 1000,
             genesis_time: 1_735_689_600_000,
             red_num: SVP_RED_NUM,
@@ -489,6 +497,15 @@ impl NetworkParams {
     /// True when a child of a parent with this median time past may carry contracts.
     pub fn contracts_active_after_mtp(&self, parent_mtp: u64) -> bool {
         match self.contracts_activation_mtp_ms {
+            Some(at) => parent_mtp >= at,
+            None => false,
+        }
+    }
+
+    /// True when a child of a parent with this median time past uses the
+    /// ladder spend, bounty, and rung-skip rules.
+    pub fn ladder_active_after_mtp(&self, parent_mtp: u64) -> bool {
+        match self.ladder_activation_mtp_ms {
             Some(at) => parent_mtp >= at,
             None => false,
         }
@@ -645,12 +662,71 @@ fn crossed(max_solved: u16, dim: u16, num: u32, den: u32) -> bool {
 
 /// State after `block_height` is applied. Transactions in that block were
 /// checked against `before`.
+/// First scheme at or after `active` that is not tripped and not disabled.
+/// If every later scheme is tripped or disabled, the last scheme is returned.
+pub fn healthy_scheme(state: &CanaryState) -> SchemeId {
+    let mut scheme = state.active;
+    loop {
+        let index = scheme as u8 as usize;
+        if !state.tripped[index] && !state.disabled[index] {
+            return scheme;
+        }
+        match scheme.next() {
+            Some(next) => scheme = next,
+            None => return SchemeId::SlhDsaShake128s,
+        }
+    }
+}
+
+/// Coinbase bounty destination. Before the ladder rules, this is always the
+/// active scheme's honeypot. After those rules, a tripped scheme is skipped
+/// and the bounty goes to the next untripped honeypot. If every remaining
+/// scheme is tripped, the bounty goes to the bounty treasury, which has no
+/// spend path.
+pub fn bounty_script(state: &CanaryState, ladder_on: bool) -> crate::types::Script {
+    if !ladder_on {
+        return crate::types::Script::Honeypot {
+            scheme: state.active,
+        };
+    }
+    let mut scheme = state.active;
+    loop {
+        if !state.tripped[scheme as u8 as usize] {
+            return crate::types::Script::Honeypot { scheme };
+        }
+        match scheme.next() {
+            Some(next) => scheme = next,
+            None => {
+                return crate::types::Script::Treasury {
+                    kind: crate::types::TreasuryKind::Bounty,
+                };
+            }
+        }
+    }
+}
+
+/// Emergency spends stay limited to a red canary or a disabled scheme until
+/// the ladder rules activate. After that, a tripped scheme may also spend
+/// with the backup key, including a scheme that is not the active one.
+pub fn emergency_spend_allowed(
+    state: &CanaryState,
+    params: &NetworkParams,
+    scheme: SchemeId,
+    ladder_on: bool,
+) -> bool {
+    let allowed = state.status(params) == CanaryStatus::Red
+        || state.disabled[scheme as u8 as usize]
+        || (ladder_on && state.tripped[scheme as u8 as usize]);
+    allowed && !state.tripped[SchemeId::SlhDsaShake128s as u8 as usize]
+}
+
 pub fn advance_canary(
     before: &CanaryState,
     block_height: u64,
     dimension: u16,
     params: &NetworkParams,
     tripped: [bool; 4],
+    ladder_on: bool,
 ) -> CanaryState {
     let mut s = before.clone();
     for i in 0..4 {
@@ -665,7 +741,18 @@ pub fn advance_canary(
         if block_height >= deadline {
             if s.active != SchemeId::SlhDsaShake128s {
                 s.disabled[s.active as u8 as usize] = true;
-                s.active = s.active.next().unwrap_or(SchemeId::SlhDsaShake128s);
+                s.active = if ladder_on {
+                    let mut next = s.active.next().unwrap_or(SchemeId::SlhDsaShake128s);
+                    while s.tripped[next as u8 as usize] {
+                        match next.next() {
+                            Some(later) => next = later,
+                            None => break,
+                        }
+                    }
+                    next
+                } else {
+                    s.active.next().unwrap_or(SchemeId::SlhDsaShake128s)
+                };
             }
             s.migration_deadline = None;
         }

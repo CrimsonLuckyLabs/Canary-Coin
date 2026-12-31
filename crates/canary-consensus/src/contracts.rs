@@ -392,6 +392,7 @@ pub fn party_auth_ok(
     sighash: &Hash,
     canary: &CanaryState,
     params: &NetworkParams,
+    ladder_on: bool,
 ) -> bool {
     let status = canary.status(params);
     match party {
@@ -401,7 +402,9 @@ pub fn party_auth_ok(
             backup_hash,
         } => {
             if auth.emergency {
-                let allowed = status == CanaryStatus::Red || canary.disabled[*scheme as u8 as usize];
+                let allowed = status == CanaryStatus::Red
+                    || canary.disabled[*scheme as u8 as usize]
+                    || (ladder_on && canary.tripped[*scheme as u8 as usize]);
                 allowed
                     && auth.scheme == SchemeId::SlhDsaShake128s
                     && !canary.tripped[SchemeId::SlhDsaShake128s as u8 as usize]
@@ -479,6 +482,7 @@ pub fn check_contract_input(
     height: u64,
     canary: &CanaryState,
     params: &NetworkParams,
+    ladder_on: bool,
 ) -> Result<(), Error> {
     let Witness::Contract { action, auths } = witness else {
         return Err(Error::Witness);
@@ -508,7 +512,7 @@ pub fn check_contract_input(
                     3 => arbiter,
                     _ => return Err(Error::Witness),
                 };
-                if !party_auth_ok(party, auth, sighash, canary, params) {
+                if !party_auth_ok(party, auth, sighash, canary, params, ladder_on) {
                     return Err(Error::Witness);
                 }
             }
@@ -545,7 +549,7 @@ pub fn check_contract_input(
                 let Some(party) = signers.get(auth.role as usize) else {
                     return Err(Error::Witness);
                 };
-                if !party_auth_ok(party, auth, sighash, canary, params) {
+                if !party_auth_ok(party, auth, sighash, canary, params, ladder_on) {
                     return Err(Error::Witness);
                 }
             }
@@ -584,7 +588,7 @@ pub fn check_contract_input(
                     if auths.len() != 1 || auths[0].role != 1 {
                         return Err(Error::Witness);
                     }
-                    if !party_auth_ok(maker, &auths[0], sighash, canary, params) {
+                    if !party_auth_ok(maker, &auths[0], sighash, canary, params, ladder_on) {
                         return Err(Error::Witness);
                     }
                     let (feathers, got) = paid_at(tx, index, maker)?;

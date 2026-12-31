@@ -23,8 +23,9 @@ pub use explorer::{
     HASHRATE_WINDOW_BLOCKS,
 };
 pub use rules::{
-    asert_target, block_work, canary_status, coinbase_extra_ok, deterministic_interval_ms,
-    main_subsidy, median_time_past, required_work, split_subsidy, subsidy, tag_coinbase_extra,
+    asert_target, block_work, bounty_script, canary_status, coinbase_extra_ok,
+    deterministic_interval_ms, emergency_spend_allowed, healthy_scheme, main_subsidy,
+    median_time_past, required_work, split_subsidy, subsidy, tag_coinbase_extra,
     target_one_in, AsertRetune, CanaryState, CanaryStatus, DifficultyUpgrade, NetworkParams,
     WorkParams, ASERT_HALF_LIFE_MS, ASERT_RETUNE_HALF_LIFE_MS, ASERT_RETUNE_MTP_MS,
     COINBASE_UNIQUE_FROM, DEVNET_HEADLINE, DEVNET_HRP, DEVNET_ID, DIFFICULTY_UPGRADE_MTP_MS,
