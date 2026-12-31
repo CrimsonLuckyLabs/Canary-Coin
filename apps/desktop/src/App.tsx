@@ -1335,7 +1335,7 @@ export default function App() {
             type="button"
             onClick={() => {
               setBusy(true);
-              void rpc<string>("getnewaddress", ["falcon-512"])
+              void rpc<string>("getnewaddress", [])
                 .then((next) => {
                   addressRef.current = next;
                   setAddress(next);

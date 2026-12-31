@@ -432,7 +432,14 @@ fn verify_returned_signatures(
                 })?;
                 let ok = match (&canary, &params) {
                     (Some(canary), Some(params)) => {
-                        party_auth_ok(&party, auth, &msg, canary, params)
+                        party_auth_ok(
+                            &party,
+                            auth,
+                            &msg,
+                            canary,
+                            params,
+                            chain.map(|chain| chain.ladder_active()).unwrap_or(false),
+                        )
                     }
                     _ => party_sig_matches(&party, auth, &msg),
                 };

@@ -345,7 +345,12 @@ impl Wallet {
             }
             let sum: u64 = inputs.iter().map(|(_, e, _)| e.value).sum();
             let scheme = SchemeId::from_u8(inputs[0].2.scheme).unwrap_or(SchemeId::Falcon512);
-            let bytes = estimated_size(inputs.len(), 2, scheme);
+            let sign_scheme = if scheme_needs_backup(chain, scheme) {
+                SchemeId::SlhDsaShake128s
+            } else {
+                scheme
+            };
+            let bytes = estimated_size(inputs.len(), 2, sign_scheme);
             let fee =
                 fee_feathers(bytes, rate).ok_or_else(|| WalletError::Message("fee".into()))?;
             let pay = if amount_feathers == u64::MAX {
@@ -751,9 +756,10 @@ impl Wallet {
         self.spend(chain, dest, feathers, false, skip, only)
     }
 
-    /// Move every unlocked Falcon-512 output to a fresh address on the next scheme.
-    /// Uses the backup key only when Falcon-512 is already disabled or the canary is red
-    /// and the caller sets `emergency`.
+    /// Move unlocked outputs of the active scheme to a fresh address on the
+    /// next healthy scheme. Uses the backup key when that scheme is tripped
+    /// or disabled, or when the caller sets `emergency`. Inputs are limited
+    /// so the signed transaction fits in `MAX_TX_BYTES`.
     pub fn migrate(
         &mut self,
         chain: &Chain,
@@ -761,17 +767,43 @@ impl Wallet {
         skip: &HashSet<OutPoint>,
     ) -> Result<Tx, WalletError> {
         let active = chain.canary().active;
-        let next = active
-            .next()
-            .ok_or_else(|| WalletError::Message("no further scheme".into()))?;
+        let tripped = chain.canary().tripped[active as u8 as usize]
+            || chain.canary().disabled[active as u8 as usize];
+        let next = if tripped {
+            let healthy = chain.healthy_scheme();
+            if healthy == active {
+                active
+                    .next()
+                    .ok_or_else(|| WalletError::Message("no further scheme".into()))?
+            } else {
+                healthy
+            }
+        } else {
+            active
+                .next()
+                .ok_or_else(|| WalletError::Message("no further scheme".into()))?
+        };
         let dest_addr = self.new_address(next)?;
         let dest = script_from_address(&dest_addr)?;
-        let inputs = self.collect(chain, Some(active), u64::MAX, skip)?;
+        let mut inputs = self.collect(chain, Some(active), u64::MAX, skip)?;
         if inputs.is_empty() {
             return Err(WalletError::Funds);
         }
-        let force = emergency || chain.canary().disabled[active as u8 as usize];
+        let force = emergency || tripped;
+        let sign_scheme = if force {
+            SchemeId::SlhDsaShake128s
+        } else {
+            active
+        };
+        while inputs.len() > 1 && estimated_size(inputs.len(), 2, sign_scheme) > MAX_TX_BYTES as u64 {
+            inputs.pop();
+        }
         self.finish(chain, inputs, dest, None, force)
+    }
+
+    /// Receive address on the current healthy scheme.
+    pub fn new_healthy_address(&mut self, chain: &Chain) -> Result<String, WalletError> {
+        self.new_address(chain.healthy_scheme())
     }
 
     fn spend_scheme(
@@ -884,20 +916,30 @@ impl Wallet {
                 "this spend mixes schemes; send a smaller amount so one scheme pays it".into(),
             ));
         }
-        if chain.canary().disabled[scheme as u8 as usize] {
+        if scheme_needs_backup(chain, scheme) {
             emergency = true;
         }
         if emergency && !backup_allowed(chain, scheme) {
             return Err(WalletError::NotRed);
         }
         self.require_signer()?;
+        let sign_scheme = if emergency {
+            SchemeId::SlhDsaShake128s
+        } else {
+            scheme
+        };
         // before a change key is taken, so a refused send changes nothing
-        if estimated_size(inputs.len(), 2, scheme) > MAX_TX_BYTES as u64 {
+        if estimated_size(inputs.len(), 2, sign_scheme) > MAX_TX_BYTES as u64 {
             return Err(too_large(inputs.len()));
         }
-        let change_known = self.take_change(scheme)?;
+        let change_scheme = if scheme_needs_backup(chain, scheme) {
+            chain.healthy_scheme()
+        } else {
+            scheme
+        };
+        let change_known = self.take_change(change_scheme)?;
         let change_script = script_of(&change_known);
-        let estimate = estimated_size(inputs.len(), 2, scheme);
+        let estimate = estimated_size(inputs.len(), 2, sign_scheme);
         let mut fee =
             fee_feathers(estimate, rate).ok_or_else(|| WalletError::Message("fee".into()))?;
         for _ in 0..6 {
@@ -1507,7 +1549,7 @@ impl Wallet {
                 "this token transaction mixes schemes".into(),
             ));
         }
-        let emergency = chain.canary().disabled[scheme as u8 as usize];
+        let emergency = scheme_needs_backup(chain, scheme);
         if emergency && !backup_allowed(chain, scheme) {
             return Err(WalletError::NotRed);
         }
@@ -1520,7 +1562,12 @@ impl Wallet {
             .try_fold(0u64, |acc, (_, value, _)| acc.checked_add(*value))
             .ok_or(WalletError::Funds)?;
         let rate = chain.params().relay_fee_feathers_per_byte;
-        let change_known = self.take_change(scheme)?;
+        let change_scheme = if emergency {
+            chain.healthy_scheme()
+        } else {
+            scheme
+        };
+        let change_known = self.take_change(change_scheme)?;
         let change_script = script_of(&change_known);
         let mut fee = fee_feathers(800, rate).unwrap_or(800);
         for _ in 0..8 {
@@ -2095,7 +2142,12 @@ impl Wallet {
             .find_map(|(_, _, known)| known.as_ref().map(|known| known.scheme))
             .and_then(SchemeId::from_u8)
             .unwrap_or(SchemeId::Falcon512);
-        let change_known = self.take_change(scheme)?;
+        let change_scheme = if scheme_needs_backup(chain, scheme) {
+            chain.healthy_scheme()
+        } else {
+            scheme
+        };
+        let change_known = self.take_change(change_scheme)?;
         let change_script = script_of(&change_known);
         let mut fee = fee_feathers(1_200, rate).unwrap_or(1_200);
         for _ in 0..8 {
@@ -2448,9 +2500,15 @@ fn seed_tag(master: &[u8]) -> String {
     hex::encode(Hash::sha3(b"canary-seed-tag-v1", &[master]).0)
 }
 
+fn scheme_needs_backup(chain: &Chain, scheme: SchemeId) -> bool {
+    chain.canary().disabled[scheme as u8 as usize] || chain.canary().tripped[scheme as u8 as usize]
+}
+
 fn backup_allowed(chain: &Chain, scheme: SchemeId) -> bool {
     let status = chain.canary().status(chain.params());
-    status == canary_consensus::CanaryStatus::Red || chain.canary().disabled[scheme as u8 as usize]
+    status == canary_consensus::CanaryStatus::Red
+        || chain.canary().disabled[scheme as u8 as usize]
+        || chain.canary().tripped[scheme as u8 as usize]
 }
 
 /// Schemes that actually appear in `seen`. A gap scan does not derive a scheme
@@ -3521,5 +3579,120 @@ mod tests {
             .list_contracts(&chain)
             .iter()
             .any(|row| row.kind == "escrow"));
+    }
+
+    #[test]
+    fn migrate_during_a_trip_moves_more_than_thirteen_outputs() {
+        use canary_consensus::{Chain, NetworkParams, Script, TxOut};
+
+        let mut params = NetworkParams::devnet();
+        params.ladder_activation_mtp_ms = Some(0);
+        params.migration_window = 2;
+        let mut chain = Chain::open(params.clone());
+        let (mut wallet, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        wallet.set_hrp(params.hrp);
+        let receive = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let script = script_from_address(&receive).unwrap();
+        for extra in 1..16 {
+            mine_to(&mut chain, script.clone(), extra);
+        }
+        mine_to(&mut chain, script.clone(), 16);
+        let honeypot =
+            canary_crypto::honeypot_test_keypair(params.network_id, SchemeId::Falcon512).unwrap();
+        let pot = Script::Honeypot {
+            scheme: SchemeId::Falcon512,
+        };
+        let (prev, entry) = chain.unspent(&pot)[0].clone();
+        let mut trip = canary_consensus::Tx {
+            version: 1,
+            inputs: vec![canary_consensus::TxIn {
+                prev,
+                sequence: 0,
+                witness: canary_consensus::Witness::Empty,
+            }],
+            outputs: vec![TxOut {
+                value: entry.value,
+                script: script.clone(),
+            }],
+            lock_time: 0,
+            extra: 0,
+            output_tokens: Vec::new(),
+            token_op: canary_consensus::TokenOp::Transfer,
+        };
+        let msg = canary_consensus::sighash(&chain.genesis(), &trip, 0, entry.value, &entry.script);
+        trip.inputs[0].witness = canary_consensus::Witness::Standard {
+            scheme: honeypot.scheme,
+            public: honeypot.public.clone(),
+            signature: canary_crypto::sign(honeypot.scheme, &honeypot.secret, &msg.0).unwrap(),
+        };
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain.mine(script.clone(), 17, time, vec![trip], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        assert!(chain.canary().tripped[SchemeId::Falcon512 as u8 as usize]);
+        let deadline = chain.canary().migration_deadline.unwrap();
+        let outputs = wallet
+            .meta
+            .known
+            .iter()
+            .flat_map(|known| chain.unspent(&script_of(known)))
+            .filter(|(_, item)| item.token.is_none())
+            .count();
+        assert!(outputs > 13, "need more than 13 outputs, got {outputs}");
+        let sink = Script::PayToKey {
+            scheme: SchemeId::MlDsa65,
+            pk_hash: Hash([3; 32]),
+            backup_hash: Hash([4; 32]),
+        };
+        let mut swept = 0usize;
+        let mut extra = 18u64;
+        loop {
+            let left = wallet
+                .meta
+                .known
+                .iter()
+                .filter(|known| known.scheme == SchemeId::Falcon512 as u8)
+                .flat_map(|known| chain.unspent(&script_of(known)))
+                .filter(|(_, item)| {
+                    item.token.is_none()
+                        && (!item.coinbase
+                            || chain.height() - item.height >= params.coinbase_maturity)
+                })
+                .count();
+            if left == 0 {
+                break;
+            }
+            let moved = wallet
+                .migrate(&chain, false, &HashSet::new())
+                .expect("migrate uses the backup key during a trip");
+            assert!(moved.encode().len() <= canary_consensus::MAX_TX_BYTES);
+            assert!(moved.inputs.iter().all(|input| matches!(
+                input.witness,
+                canary_consensus::Witness::Emergency { .. }
+            )));
+            swept += moved.inputs.len();
+            let time = chain.tip_time() + params.target_spacing_ms;
+            let block = chain
+                .mine(sink.clone(), extra, time, vec![moved], 48)
+                .unwrap();
+            chain.consider(block, time).unwrap();
+            extra += 1;
+        }
+        assert!(swept > 13, "swept {swept} outputs");
+        while chain.height() < deadline {
+            mine_to(&mut chain, sink.clone(), extra);
+            extra += 1;
+        }
+        assert_eq!(chain.canary().active, SchemeId::MlDsa65);
+        let next = wallet
+            .new_healthy_address(&chain)
+            .expect("healthy scheme after advancement");
+        let next_script = script_from_address(&next).unwrap();
+        assert!(matches!(
+            next_script,
+            Script::PayToKey {
+                scheme: SchemeId::MlDsa65,
+                ..
+            }
+        ));
     }
 }

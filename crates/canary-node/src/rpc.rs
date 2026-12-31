@@ -326,6 +326,8 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError
                 "tokens_activation_mtp_ms": chain.params().tokens_activation_mtp_ms,
                 "contracts_active": chain.contracts_active(),
                 "contracts_activation_mtp_ms": chain.params().contracts_activation_mtp_ms,
+                "ladder_active": chain.ladder_active(),
+                "ladder_activation_mtp_ms": chain.params().ladder_activation_mtp_ms,
             }))
         }
         "getbestblockhash" => Ok(json!(hex::encode(shared.chain.lock().unwrap().tip().0))),
@@ -561,14 +563,13 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError
             Ok(json!({"txid": txid, "address": address}))
         }
         "getreceivingaddress" => {
+            let scheme = shared.chain.lock().unwrap().healthy_scheme();
             let mut slot = shared.wallet.lock().unwrap();
             let wallet = slot.as_mut().ok_or("no wallet")?;
             if let Some(address) = wallet.receive_address() {
                 return Ok(json!(address));
             }
-            let address = wallet
-                .new_address(SchemeId::Falcon512)
-                .map_err(|e| e.to_string())?;
+            let address = wallet.new_address(scheme).map_err(|e| e.to_string())?;
             wallet
                 .save(&shared.wallet_path)
                 .map_err(|e| e.to_string())?;
@@ -578,11 +579,10 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError
         }
         "getnewaddress" => {
             let scheme = if p(0).is_null() {
-                "falcon-512".to_string()
+                shared.chain.lock().unwrap().healthy_scheme()
             } else {
-                text(0).unwrap_or_else(|_| "falcon-512".to_string())
+                parse_scheme(&text(0).unwrap_or_else(|_| "falcon-512".to_string()))?
             };
-            let scheme = parse_scheme(&scheme)?;
             let mut slot = shared.wallet.lock().unwrap();
             let wallet = slot.as_mut().ok_or("no wallet")?;
             let address = wallet.new_address(scheme).map_err(|e| e.to_string())?;

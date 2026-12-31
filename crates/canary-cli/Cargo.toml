@@ -15,6 +15,7 @@ canary-node = { workspace = true }
 canary-consensus = { workspace = true }
 canary-crypto = { workspace = true }
 canary-wallet = { workspace = true }
+canary-storage = { workspace = true }
 canary-primitives = { workspace = true }
 canary-miner = { workspace = true }
 hex = { workspace = true }

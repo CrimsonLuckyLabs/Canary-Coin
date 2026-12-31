@@ -1016,9 +1016,8 @@ impl Shared {
         let (mut wallet, phrase) = Wallet::create_with_passphrase(password, self.kdf(), passphrase)
             .map_err(|e| e.to_string())?;
         wallet.set_hrp(&self.params.hrp);
-        wallet
-            .new_address(canary_primitives::SchemeId::Falcon512)
-            .map_err(|e| e.to_string())?;
+        let scheme = self.chain.lock().unwrap().healthy_scheme();
+        wallet.new_address(scheme).map_err(|e| e.to_string())?;
         Self::save_wallet(&wallet, &self.wallet_path)?;
         *self.wallet.lock().unwrap() = Some(wallet);
         self.touch();
@@ -1026,11 +1025,10 @@ impl Shared {
     }
 
     fn new_address(&self) -> Result<String, String> {
+        let scheme = self.chain.lock().unwrap().healthy_scheme();
         let mut slot = self.wallet.lock().unwrap();
         let wallet = slot.as_mut().ok_or("no wallet")?;
-        let address = wallet
-            .new_address(canary_primitives::SchemeId::Falcon512)
-            .map_err(|e| e.to_string())?;
+        let address = wallet.new_address(scheme).map_err(|e| e.to_string())?;
         Self::save_wallet(wallet, &self.wallet_path)?;
         drop(slot);
         self.touch();

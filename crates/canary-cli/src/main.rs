@@ -283,7 +283,7 @@ enum WalletCommand {
         network: String,
         #[arg(long)]
         rpc_port: Option<u16>,
-        #[arg(long, default_value = "falcon-512")]
+        #[arg(long, default_value = "")]
         scheme: String,
     },
     /// List receive, change, and legacy addresses.
@@ -1027,7 +1027,11 @@ fn run_wallet(command: WalletCommand) -> Result<(), String> {
                 &network,
                 rpc_port,
                 "getnewaddress",
-                json!([scheme]),
+                if scheme.is_empty() {
+                    json!([])
+                } else {
+                    json!([scheme])
+                },
             )?;
             println!("{}", address.as_str().unwrap_or(""));
             Ok(())
@@ -1520,6 +1524,17 @@ fn run_offline(command: OfflineCommand) -> Result<(), String> {
     }
 }
 
+fn healthy_scheme_in(datadir: &Path, params: &NetworkParams) -> canary_primitives::SchemeId {
+    let path = datadir.join("chain.redb");
+    if !path.exists() {
+        return canary_primitives::SchemeId::Falcon512;
+    }
+    canary_storage::Store::open(&path)
+        .and_then(|store| store.load(params.clone()))
+        .map(|loaded| loaded.chain.healthy_scheme())
+        .unwrap_or(canary_primitives::SchemeId::Falcon512)
+}
+
 fn create_wallet_file(
     datadir: &Path,
     network: &str,
@@ -1536,9 +1551,8 @@ fn create_wallet_file(
         Wallet::create_with_passphrase(password, KdfParams::recommended(), passphrase)
             .map_err(|e| e.to_string())?;
     wallet.set_hrp(&params.hrp);
-    wallet
-        .new_address(canary_primitives::SchemeId::Falcon512)
-        .map_err(|e| e.to_string())?;
+    let scheme = healthy_scheme_in(datadir, &params);
+    wallet.new_address(scheme).map_err(|e| e.to_string())?;
     wallet.save(&path).map_err(|e| e.to_string())?;
     println!("{phrase}");
     println!("shown once; write these 24 words down");
