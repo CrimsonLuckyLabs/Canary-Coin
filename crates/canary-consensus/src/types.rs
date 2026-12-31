@@ -286,7 +286,9 @@ impl Block {
         if n > MAX_TXS || n as u32 != header.tx_count {
             return Err(Error::Codec);
         }
-        let mut txs = Vec::with_capacity(n);
+        // Grow as transactions decode. A claimed count must not allocate
+        // before the bytes for those transactions are present.
+        let mut txs = Vec::new();
         for _ in 0..n {
             txs.push(decode_tx(&mut input)?);
         }
@@ -534,7 +536,7 @@ fn decode_tx(input: &mut &[u8]) -> Result<Tx, Error> {
     if n_in > MAX_INPUTS {
         return Err(Error::Codec);
     }
-    let mut inputs = Vec::with_capacity(n_in);
+    let mut inputs = Vec::new();
     for _ in 0..n_in {
         let prev = OutPoint {
             txid: take_hash(input).map_err(|_| Error::Codec)?,
@@ -552,7 +554,7 @@ fn decode_tx(input: &mut &[u8]) -> Result<Tx, Error> {
     if n_out > MAX_OUTPUTS {
         return Err(Error::Codec);
     }
-    let mut outputs = Vec::with_capacity(n_out);
+    let mut outputs = Vec::new();
     for _ in 0..n_out {
         outputs.push(TxOut {
             value: take_u64(input).map_err(|_| Error::Codec)?,
@@ -616,7 +618,7 @@ fn decode_header(input: &mut &[u8]) -> Result<Header, Error> {
     if n > MAX_VECTOR {
         return Err(Error::Codec);
     }
-    let mut vector = Vec::with_capacity(n);
+    let mut vector = Vec::new();
     for _ in 0..n {
         vector.push(take_i64(input).map_err(|_| Error::Codec)?);
     }

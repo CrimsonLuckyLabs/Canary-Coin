@@ -238,7 +238,10 @@ fn restore_resting(chain: &mut Chain, bodies: Vec<Vec<u8>>) {
                 later.push(block);
                 continue;
             }
-            let now = block.header.time;
+            // Use a `now` at least as late as the current tip so a side block
+            // whose timestamp is older than the canonical tip can still reorg
+            // and roll back. `consider_stored` also skips the future-time check.
+            let now = block.header.time.max(chain.tip_time());
             if chain.consider_stored(block, now).is_ok() {
                 moved = true;
             }
@@ -649,9 +652,7 @@ mod tests {
         }
         let first = rival[0].clone();
         let side = first.hash();
-        let apply = main
-            .consider(first.clone(), first.header.time)
-            .unwrap();
+        let apply = main.consider(first.clone(), first.header.time).unwrap();
         assert_eq!(apply.result, canary_consensus::ApplyResult::Side);
         let loaded = reload(&params, &main, "side");
         assert!(

@@ -10,7 +10,8 @@
 //! 25 transactions. The pool itself stops at 4,096 transactions or 8 MB.
 
 use canary_consensus::{
-    is_coinbase, sighash, Chain, OutPoint, Script, Tx, UtxoEntry, Witness, MAX_TX_BYTES,
+    is_coinbase, sighash, sigop_count, Chain, OutPoint, Script, Tx, UtxoEntry, Witness, MAX_SIGOPS,
+    MAX_TX_BYTES,
 };
 use canary_primitives::{fee_feathers, Hash};
 use std::collections::{HashMap, HashSet};
@@ -18,6 +19,8 @@ use std::collections::{HashMap, HashSet};
 const MAX_TXS: usize = 4_096;
 const MAX_BYTES: usize = 8_000_000;
 const MAX_ANCESTORS: usize = 25;
+/// Header, proof vector, and coinbase reserved inside `max_block_bytes`.
+const TEMPLATE_OVERHEAD: usize = 16_384;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MempoolError {
@@ -28,6 +31,12 @@ pub enum MempoolError {
     Consensus,
     Full,
     Ancestors,
+    /// `lock_time` is above the next block height, so the transaction is not final.
+    LockTime,
+    /// A coinbase input is younger than this network's maturity.
+    Immature,
+    /// The same outpoint appears twice in one transaction.
+    Duplicate,
     /// Encoded size over `MAX_TX_BYTES`. Peers cannot decode it, so it can
     /// neither relay nor go into a block.
     TooLarge,
@@ -104,12 +113,10 @@ impl Mempool {
         if self.txs.len() >= MAX_TXS || self.bytes.saturating_add(size) > MAX_BYTES {
             return Err(MempoolError::Full);
         }
+        self.consensus_ready(chain, &tx)?;
         for input in &tx.inputs {
             if self.spent.contains_key(&input.prev) {
                 return Err(MempoolError::Conflict);
-            }
-            if self.output(chain, &input.prev).is_err() {
-                return Err(MempoolError::MissingInput);
             }
         }
         if self.ancestor_count(&tx) > MAX_ANCESTORS {
@@ -122,10 +129,9 @@ impl Mempool {
         if fee < need {
             return Err(MempoolError::Fee);
         }
-        // Signature and locktime checks go through the same rules as a block
-        // by asking the chain to simulate via a throwaway mine only when the
-        // caller submits through the node. Here we re-check the witness
-        // against the current UTXO so a bad signature never enters the pool.
+        // Re-check the witness against the current UTXO so a bad signature
+        // never enters the pool. Shape, lock time, duplicate inputs, output
+        // scripts, and coinbase maturity were checked above.
         if !witnesses_ok(self, chain, &tx) {
             return Err(MempoolError::Consensus);
         }
@@ -163,10 +169,18 @@ impl Mempool {
     }
 
     /// Transactions in an order a block can apply: a mempool parent comes first.
+    /// Entries the next block cannot include are left out. The packed set stays
+    /// inside the block byte limit, after room for the header and coinbase, and
+    /// inside `MAX_SIGOPS`.
     pub fn candidates(&self, chain: &Chain) -> Vec<Tx> {
-        let mut left: Vec<Tx> = self.txs.values().cloned().collect();
+        let mut left: Vec<Tx> = self
+            .txs
+            .values()
+            .filter(|tx| self.still_valid(chain, tx))
+            .cloned()
+            .collect();
         left.sort_by(|a, b| a.txid().cmp(&b.txid()));
-        let mut out = Vec::new();
+        let mut ordered = Vec::new();
         let mut ready: HashSet<Hash> = HashSet::new();
         while !left.is_empty() {
             let mut progress = false;
@@ -177,7 +191,7 @@ impl Mempool {
                 });
                 if ok {
                     ready.insert(tx.txid());
-                    out.push(tx);
+                    ordered.push(tx);
                     progress = true;
                 } else {
                     still.push(tx);
@@ -188,7 +202,67 @@ impl Mempool {
             }
             left = still;
         }
-        out
+        pack_for_block(chain, ordered)
+    }
+
+    /// Drop pool entries the next block cannot include, including children of
+    /// a dropped parent. Returns how many transactions left the pool.
+    pub fn drop_unusable(&mut self, chain: &Chain) -> usize {
+        let mut removed = 0usize;
+        loop {
+            let drop_ids: Vec<Hash> = self
+                .txs
+                .values()
+                .filter(|tx| !self.still_valid(chain, tx))
+                .map(Tx::txid)
+                .collect();
+            if drop_ids.is_empty() {
+                break;
+            }
+            for id in drop_ids {
+                if self.forget(&id) {
+                    removed += 1;
+                }
+            }
+        }
+        removed
+    }
+
+    /// Remove one transaction and any pool child that spent it.
+    pub fn remove_txid(&mut self, txid: &Hash) -> bool {
+        if !self.forget(txid) {
+            return false;
+        }
+        loop {
+            let children: Vec<Hash> = self
+                .txs
+                .values()
+                .filter(|tx| tx.inputs.iter().any(|input| input.prev.txid == *txid))
+                .map(Tx::txid)
+                .collect();
+            if children.is_empty() {
+                break;
+            }
+            for id in children {
+                self.forget(&id);
+            }
+        }
+        true
+    }
+
+    /// Insert without policy checks. Tests use this to place a stale entry
+    /// that `insert` would now refuse, then confirm a template still builds.
+    #[doc(hidden)]
+    pub fn insert_unchecked(&mut self, tx: Tx) {
+        let txid = tx.txid();
+        if self.txs.contains_key(&txid) {
+            return;
+        }
+        for input in &tx.inputs {
+            self.spent.insert(input.prev.clone(), txid);
+        }
+        self.bytes = self.bytes.saturating_add(tx.encode().len());
+        self.txs.insert(txid, tx);
     }
 
     /// Newest-first references for the explorer. This does not clone witnesses.
@@ -223,6 +297,56 @@ impl Mempool {
         }
         ordered.reverse();
         ordered
+    }
+
+    /// Reject a transaction the next block cannot include. These are the same
+    /// limits consensus applies to a non-coinbase transaction.
+    fn consensus_ready(&self, chain: &Chain, tx: &Tx) -> Result<(), MempoolError> {
+        if tx.inputs.is_empty() || tx.outputs.is_empty() || tx.inputs.len() > 4_096 {
+            return Err(MempoolError::Consensus);
+        }
+        if sigop_count(std::slice::from_ref(tx)) > MAX_SIGOPS {
+            return Err(MempoolError::Consensus);
+        }
+        let next = chain.height().saturating_add(1);
+        if tx.lock_time != 0 && u64::from(tx.lock_time) > next {
+            return Err(MempoolError::LockTime);
+        }
+        for output in &tx.outputs {
+            if output.value == 0 || matches!(output.script, Script::Note(_)) {
+                return Err(MempoolError::Consensus);
+            }
+        }
+        let mut seen = HashSet::new();
+        for input in &tx.inputs {
+            if !seen.insert(input.prev.clone()) {
+                return Err(MempoolError::Duplicate);
+            }
+            let entry = self.output(chain, &input.prev)?;
+            if entry.coinbase
+                && next.saturating_sub(entry.height) < chain.params().coinbase_maturity
+            {
+                return Err(MempoolError::Immature);
+            }
+        }
+        Ok(())
+    }
+
+    fn still_valid(&self, chain: &Chain, tx: &Tx) -> bool {
+        self.consensus_ready(chain, tx).is_ok() && witnesses_ok(self, chain, tx)
+    }
+
+    fn forget(&mut self, id: &Hash) -> bool {
+        let Some(tx) = self.txs.remove(id) else {
+            return false;
+        };
+        self.bytes = self.bytes.saturating_sub(tx.encode().len());
+        for input in &tx.inputs {
+            if self.spent.get(&input.prev) == Some(id) {
+                self.spent.remove(&input.prev);
+            }
+        }
+        true
     }
 
     fn output(&self, chain: &Chain, op: &OutPoint) -> Result<UtxoEntry, MempoolError> {
@@ -404,6 +528,33 @@ fn pool_has_honeypot(pool: &Mempool, chain: &Chain, scheme: canary_primitives::S
     })
 }
 
+fn pack_for_block(chain: &Chain, ordered: Vec<Tx>) -> Vec<Tx> {
+    let budget = (chain.params().max_block_bytes as usize).saturating_sub(TEMPLATE_OVERHEAD);
+    let mut bytes = 0usize;
+    let mut sigops = 0usize;
+    let mut out = Vec::new();
+    let mut kept: HashSet<Hash> = HashSet::new();
+    for tx in ordered {
+        if tx
+            .inputs
+            .iter()
+            .any(|input| chain.utxo(&input.prev).is_none() && !kept.contains(&input.prev.txid))
+        {
+            continue;
+        }
+        let size = tx.encode().len();
+        let ops = sigop_count(std::slice::from_ref(&tx));
+        if bytes.saturating_add(size) > budget || sigops.saturating_add(ops) > MAX_SIGOPS {
+            continue;
+        }
+        bytes += size;
+        sigops += ops;
+        kept.insert(tx.txid());
+        out.push(tx);
+    }
+    out
+}
+
 fn is_primary_spend(
     pool: &Mempool,
     chain: &Chain,
@@ -427,9 +578,7 @@ fn is_primary_spend(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use canary_consensus::{
-        sighash, Chain, NetworkParams, Script, Tx, TxIn, TxOut, Witness,
-    };
+    use canary_consensus::{sighash, Chain, NetworkParams, Script, Tx, TxIn, TxOut, Witness};
     use canary_crypto::{keygen, sign};
     use canary_primitives::{fee_feathers, SchemeId};
 
@@ -478,8 +627,8 @@ mod tests {
     #[test]
     fn a_pooled_honeypot_spend_evicts_primary_spends() {
         let params = NetworkParams::devnet();
-        let pot = canary_crypto::honeypot_test_keypair(params.network_id, SchemeId::Falcon512)
-            .unwrap();
+        let pot =
+            canary_crypto::honeypot_test_keypair(params.network_id, SchemeId::Falcon512).unwrap();
         let user = keygen(SchemeId::Falcon512, &[8u8; 32]).unwrap();
         let mut chain = Chain::open(params);
         let script = Script::PayToKey {
@@ -495,13 +644,30 @@ mod tests {
             scheme: SchemeId::Falcon512,
         };
         let (pot_prev, pot_entry) = chain.unspent(&pot_script)[0].clone();
-        let primary = signed(&chain, &user, user_prev, &user_entry, user_entry.value - 8_000, script.clone());
-        let reveal = signed(&chain, &pot, pot_prev, &pot_entry, pot_entry.value - 8_000, script);
+        let primary = signed(
+            &chain,
+            &user,
+            user_prev,
+            &user_entry,
+            user_entry.value - 8_000,
+            script.clone(),
+        );
+        let reveal = signed(
+            &chain,
+            &pot,
+            pot_prev,
+            &pot_entry,
+            pot_entry.value - 8_000,
+            script,
+        );
         let mut pool = Mempool::new();
         let primary_id = pool.insert(&chain, primary).unwrap();
         assert!(pool.get(&primary_id).is_some());
         pool.insert(&chain, reveal).unwrap();
-        assert!(pool.get(&primary_id).is_none(), "primary spend must leave the pool");
+        assert!(
+            pool.get(&primary_id).is_none(),
+            "primary spend must leave the pool"
+        );
         let fresh = {
             let (prev, entry) = chain
                 .unspent(&Script::PayToKey {
@@ -512,7 +678,14 @@ mod tests {
                 .into_iter()
                 .next()
                 .unwrap();
-            signed(&chain, &user, prev, &entry, entry.value - 8_000, Script::Null)
+            signed(
+                &chain,
+                &user,
+                prev,
+                &entry,
+                entry.value - 8_000,
+                Script::Null,
+            )
         };
         assert_eq!(pool.insert(&chain, fresh), Err(MempoolError::Consensus));
     }
@@ -544,5 +717,362 @@ mod tests {
             signature,
         };
         tx
+    }
+
+    fn funded_chain(maturity: u64) -> (Chain, canary_crypto::Keypair, Script) {
+        let user = keygen(SchemeId::Falcon512, &[21u8; 32]).unwrap();
+        let script = Script::PayToKey {
+            scheme: SchemeId::Falcon512,
+            pk_hash: canary_crypto::pk_hash(SchemeId::Falcon512, &user.public),
+            backup_hash: canary_primitives::Hash::zero(),
+        };
+        let mut params = NetworkParams::devnet();
+        params.coinbase_maturity = maturity;
+        let mut chain = Chain::open(params);
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        let block = chain.mine(script.clone(), 1, time, vec![], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        (chain, user, script)
+    }
+
+    fn mine_one(chain: &mut Chain, script: Script, extra: u64) {
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        let block = chain.mine(script, extra, time, vec![], 48).unwrap();
+        chain.consider(block, time).unwrap();
+    }
+
+    fn signed_lock(
+        chain: &Chain,
+        key: &canary_crypto::Keypair,
+        prev: OutPoint,
+        entry: &UtxoEntry,
+        value: u64,
+        script: Script,
+        lock_time: u32,
+    ) -> Tx {
+        let mut tx = signed(chain, key, prev, entry, value, script);
+        tx.lock_time = lock_time;
+        tx.inputs[0].witness = Witness::Empty;
+        let msg = sighash(&chain.genesis(), &tx, 0, entry.value, &entry.script);
+        tx.inputs[0].witness = Witness::Standard {
+            scheme: key.scheme,
+            public: key.public.clone(),
+            signature: sign(key.scheme, &key.secret, &msg.0).unwrap(),
+        };
+        tx
+    }
+
+    fn resign(chain: &Chain, key: &canary_crypto::Keypair, tx: &mut Tx, entry: &UtxoEntry) {
+        for index in 0..tx.inputs.len() {
+            tx.inputs[index].witness = Witness::Empty;
+        }
+        for index in 0..tx.inputs.len() {
+            let msg = sighash(&chain.genesis(), tx, index, entry.value, &entry.script);
+            tx.inputs[index].witness = Witness::Standard {
+                scheme: key.scheme,
+                public: key.public.clone(),
+                signature: sign(key.scheme, &key.secret, &msg.0).unwrap(),
+            };
+        }
+    }
+
+    #[test]
+    fn a_future_lock_time_stays_out_of_the_pool() {
+        let (chain, user, script) = funded_chain(1);
+        let (prev, entry) = chain.unspent(&script)[0].clone();
+        let next = (chain.height() + 1) as u32;
+        let future = signed_lock(
+            &chain,
+            &user,
+            prev.clone(),
+            &entry,
+            entry.value - 5_000,
+            script.clone(),
+            next + 1,
+        );
+        let mut pool = Mempool::new();
+        assert_eq!(pool.insert(&chain, future), Err(MempoolError::LockTime));
+        assert!(pool.is_empty());
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        chain
+            .template(script.clone(), 2, time, pool.candidates(&chain))
+            .expect("a rejected future lock time must not fail the template");
+
+        let ready = signed_lock(
+            &chain,
+            &user,
+            prev,
+            &entry,
+            entry.value - 5_000,
+            script.clone(),
+            next,
+        );
+        pool.insert(&chain, ready)
+            .expect("lock time equal to the next block is final");
+        chain
+            .template(script, 3, time, pool.candidates(&chain))
+            .expect("a final lock time can enter the template");
+    }
+
+    #[test]
+    fn duplicate_inputs_stay_out_of_the_pool() {
+        let (chain, user, script) = funded_chain(1);
+        let (prev, entry) = chain.unspent(&script)[0].clone();
+        let mut tx = Tx {
+            version: 1,
+            inputs: vec![
+                TxIn {
+                    prev: prev.clone(),
+                    sequence: 0,
+                    witness: Witness::Empty,
+                },
+                TxIn {
+                    prev,
+                    sequence: 0,
+                    witness: Witness::Empty,
+                },
+            ],
+            outputs: vec![TxOut {
+                value: entry.value - 5_000,
+                script: script.clone(),
+            }],
+            lock_time: 0,
+            extra: 0,
+        };
+        resign(&chain, &user, &mut tx, &entry);
+        let mut pool = Mempool::new();
+        assert_eq!(pool.insert(&chain, tx), Err(MempoolError::Duplicate));
+        assert!(pool.is_empty());
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        chain
+            .template(script, 2, time, pool.candidates(&chain))
+            .expect("a rejected duplicate input must not fail the template");
+    }
+
+    #[test]
+    fn an_immature_coinbase_stays_out_of_the_pool() {
+        assert_eq!(NetworkParams::testnet().coinbase_maturity, 100);
+        assert_eq!(NetworkParams::mainnet_draft().coinbase_maturity, 100);
+        let (chain, user, script) = funded_chain(200);
+        let (prev, entry) = chain
+            .unspent(&script)
+            .into_iter()
+            .find(|(_, item)| item.coinbase)
+            .unwrap();
+        let young = signed(
+            &chain,
+            &user,
+            prev.clone(),
+            &entry,
+            entry.value - 5_000,
+            script.clone(),
+        );
+        let mut pool = Mempool::new();
+        assert_eq!(pool.insert(&chain, young), Err(MempoolError::Immature));
+        assert!(pool.is_empty());
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        chain
+            .template(script.clone(), 2, time, pool.candidates(&chain))
+            .expect("a rejected immature coinbase must not fail the template");
+
+        let (mut chain, user, script) = funded_chain(2);
+        let (prev, entry) = chain
+            .unspent(&script)
+            .into_iter()
+            .find(|(_, item)| item.height == 1)
+            .unwrap();
+        let young = signed(
+            &chain,
+            &user,
+            prev.clone(),
+            &entry,
+            entry.value - 5_000,
+            script.clone(),
+        );
+        assert_eq!(pool.insert(&chain, young), Err(MempoolError::Immature));
+        mine_one(&mut chain, script.clone(), 3);
+        let mature = signed(
+            &chain,
+            &user,
+            prev,
+            &entry,
+            entry.value - 5_000,
+            script.clone(),
+        );
+        pool.insert(&chain, mature)
+            .expect("a coinbase is spendable once the next block reaches maturity");
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        chain
+            .template(script, 4, time, pool.candidates(&chain))
+            .expect("a mature coinbase spend can enter the template");
+    }
+
+    #[test]
+    fn empty_zero_and_note_outputs_stay_out_of_the_pool() {
+        let (chain, user, script) = funded_chain(1);
+        let (prev, entry) = chain.unspent(&script)[0].clone();
+        let mut pool = Mempool::new();
+
+        let mut empty_out = signed(
+            &chain,
+            &user,
+            prev.clone(),
+            &entry,
+            entry.value - 5_000,
+            script.clone(),
+        );
+        empty_out.outputs.clear();
+        resign(&chain, &user, &mut empty_out, &entry);
+        assert_eq!(pool.insert(&chain, empty_out), Err(MempoolError::Consensus));
+
+        let mut empty_in = signed(
+            &chain,
+            &user,
+            prev.clone(),
+            &entry,
+            entry.value - 5_000,
+            script.clone(),
+        );
+        empty_in.inputs.clear();
+        assert_eq!(pool.insert(&chain, empty_in), Err(MempoolError::Consensus));
+
+        let mut zero = signed(
+            &chain,
+            &user,
+            prev.clone(),
+            &entry,
+            entry.value - 5_000,
+            script.clone(),
+        );
+        zero.outputs[0].value = 0;
+        resign(&chain, &user, &mut zero, &entry);
+        assert_eq!(pool.insert(&chain, zero), Err(MempoolError::Consensus));
+
+        let mut note = signed(
+            &chain,
+            &user,
+            prev,
+            &entry,
+            entry.value - 5_000,
+            Script::Note(b"memo".to_vec()),
+        );
+        resign(&chain, &user, &mut note, &entry);
+        assert_eq!(pool.insert(&chain, note), Err(MempoolError::Consensus));
+        assert!(pool.is_empty());
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        chain
+            .template(script, 2, time, pool.candidates(&chain))
+            .expect("rejected output shapes must not fail the template");
+    }
+
+    #[test]
+    fn an_injected_unusable_entry_is_left_out_of_the_template() {
+        let (chain, user, script) = funded_chain(1);
+        let (prev, entry) = chain.unspent(&script)[0].clone();
+        let mut bad = signed(
+            &chain,
+            &user,
+            prev,
+            &entry,
+            entry.value - 5_000,
+            script.clone(),
+        );
+        bad.outputs[0].value = 0;
+        resign(&chain, &user, &mut bad, &entry);
+        let mut pool = Mempool::new();
+        pool.insert_unchecked(bad);
+        assert_eq!(pool.len(), 1);
+        assert!(pool.candidates(&chain).is_empty());
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        chain
+            .template(script, 2, time, pool.candidates(&chain))
+            .expect("an injected unusable entry must not fail the template");
+        assert_eq!(pool.drop_unusable(&chain), 1);
+        assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn an_oversize_pool_still_yields_a_template() {
+        let user = keygen(SchemeId::Falcon512, &[21u8; 32]).unwrap();
+        let script = Script::PayToKey {
+            scheme: SchemeId::Falcon512,
+            pk_hash: canary_crypto::pk_hash(SchemeId::Falcon512, &user.public),
+            backup_hash: canary_primitives::Hash::zero(),
+        };
+        let mut params = NetworkParams::devnet();
+        params.coinbase_maturity = 1;
+        params.max_block_bytes = 20_000;
+        let mut chain = Chain::open(params);
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        let block = chain.mine(script.clone(), 1, time, vec![], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        mine_one(&mut chain, script.clone(), 2);
+        let mut pool = Mempool::new();
+        let mut funded = 0usize;
+        for (prev, entry) in chain.unspent(&script) {
+            if !entry.coinbase {
+                continue;
+            }
+            let mut tx = signed(
+                &chain,
+                &user,
+                prev,
+                &entry,
+                entry.value.saturating_sub(8_000),
+                script.clone(),
+            );
+            tx.outputs[0].script = Script::PayToKey {
+                scheme: SchemeId::Falcon512,
+                pk_hash: canary_crypto::pk_hash(SchemeId::Falcon512, &user.public),
+                backup_hash: canary_primitives::Hash::zero(),
+            };
+            resign(&chain, &user, &mut tx, &entry);
+            if pool.insert(&chain, tx).is_ok() {
+                funded += 1;
+            }
+        }
+        assert!(funded >= 1, "need at least one pooled spend");
+        let picked = pool.candidates(&chain);
+        let packed: usize = picked.iter().map(|tx| tx.encode().len()).sum();
+        assert!(packed + TEMPLATE_OVERHEAD <= chain.params().max_block_bytes as usize);
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        chain
+            .template(script, 3, time, picked)
+            .expect("an oversized pool must still produce a template");
+    }
+
+    #[test]
+    fn packing_leaves_out_transactions_past_the_sigop_limit() {
+        let (chain, _user, script) = funded_chain(1);
+        let heavy = Tx {
+            version: 1,
+            inputs: (0..(MAX_SIGOPS + 1))
+                .map(|n| TxIn {
+                    prev: OutPoint {
+                        txid: canary_primitives::Hash([(n % 251) as u8; 32]),
+                        vout: n as u32,
+                    },
+                    sequence: 0,
+                    witness: Witness::Standard {
+                        scheme: SchemeId::Falcon512,
+                        public: vec![1; 8],
+                        signature: vec![2; 8],
+                    },
+                })
+                .collect(),
+            outputs: vec![TxOut {
+                value: 1,
+                script: script.clone(),
+            }],
+            lock_time: 0,
+            extra: 0,
+        };
+        assert!(sigop_count(std::slice::from_ref(&heavy)) > MAX_SIGOPS);
+        let packed = pack_for_block(&chain, vec![heavy]);
+        assert!(packed.is_empty());
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        chain
+            .template(script, 2, time, packed)
+            .expect("a pool past the sigop limit must still produce a template");
     }
 }

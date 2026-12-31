@@ -315,11 +315,7 @@ fn asert_stays_on_schedule_and_ignores_one_fast_block() {
     let spacing = params.target_spacing_ms;
     let anchor_target = params.initial_target;
     let anchor_time = 1_000_000u64;
-    let child = required_work(
-        &params,
-        &[header_at(0, params.genesis_time)],
-    )
-    .unwrap();
+    let child = required_work(&params, &[header_at(0, params.genesis_time)]).unwrap();
     assert_eq!(child.lottery_target, anchor_target);
     assert_eq!(child.dimension, params.initial_dimension);
     assert_eq!(child.f_millis, params.initial_f_millis);
@@ -419,7 +415,11 @@ fn asert_simulation_reports_block_times() {
         jump_head.mean, jump_head.stdev, jump_head.p10, jump_head.p50, jump_head.p90,
         jump_tail.mean, jump_tail.stdev, jump_tail.p10, jump_tail.p50, jump_tail.p90
     );
-    assert!(jump_head.mean < spacing / 4, "first intervals after 10x: {}", jump_head.mean);
+    assert!(
+        jump_head.mean < spacing / 4,
+        "first intervals after 10x: {}",
+        jump_head.mean
+    );
     assert!(jump_tail.mean > spacing * 8 / 10 && jump_tail.mean < spacing * 12 / 10);
 
     let mut drop = simulate(&params, &anchor, spacing, &[(100, 1, 1), (800, 1, 10)], 0);
@@ -430,10 +430,25 @@ fn asert_simulation_reports_block_times() {
         drop_head.mean, drop_head.stdev, drop_head.p10, drop_head.p50, drop_head.p90,
         drop_tail.mean, drop_tail.stdev, drop_tail.p10, drop_tail.p50, drop_tail.p90
     );
-    assert!(drop_head.mean > spacing * 5, "first intervals after 10x drop: {}", drop_head.mean);
-    assert!(drop_tail.mean < spacing * 3, "tail after 10x drop: {}", drop_tail.mean);
+    assert!(
+        drop_head.mean > spacing * 5,
+        "first intervals after 10x drop: {}",
+        drop_head.mean
+    );
+    assert!(
+        drop_tail.mean < spacing * 3,
+        "tail after 10x drop: {}",
+        drop_tail.mean
+    );
 
-    let switched = simulate_on_off(&params, &anchor, spacing, 40, 10 * 60 * 1000, 10 * 60 * 1000);
+    let switched = simulate_on_off(
+        &params,
+        &anchor,
+        spacing,
+        40,
+        10 * 60 * 1000,
+        10 * 60 * 1000,
+    );
     let switched_stats = sample_stats(&switched);
     eprintln!(
         "asert onoff n={} mean_ms={} stdev_ms={} p10={} p50={} p90={} max_ms={}",
@@ -871,8 +886,8 @@ fn a_timestamp_past_the_future_limit_is_rejected() {
 fn honeypot_spend_turns_falcon_red_and_opens_the_backup() {
     let wallet = Wallet::new(6);
     let params = NetworkParams::devnet();
-    let honeypot = canary_crypto::honeypot_test_keypair(params.network_id, SchemeId::Falcon512)
-        .unwrap();
+    let honeypot =
+        canary_crypto::honeypot_test_keypair(params.network_id, SchemeId::Falcon512).unwrap();
     assert_eq!(
         honeypot.public,
         params.honeypot_key(SchemeId::Falcon512),
@@ -1041,7 +1056,10 @@ fn an_old_coinbase_is_not_kept_as_a_side_block() {
         .expect_err("old extra must fail before it is stored");
     assert_eq!(err, Error::Coinbase);
     assert!(live.block(&hash).is_none());
-    assert!(live.resting_blocks().iter().all(|block| block.hash() != hash));
+    assert!(live
+        .resting_blocks()
+        .iter()
+        .all(|block| block.hash() != hash));
     assert_eq!(live.height(), 2);
 }
 
@@ -1805,7 +1823,10 @@ fn asert_retune_is_set_for_mainnet_and_testnet_only() {
     // 27 hours after the difficulty upgrade.
     assert_eq!(ASERT_RETUNE_MTP_MS, 20_812 * 86_400_000 + 12 * 3_600_000);
     assert_eq!(ASERT_RETUNE_MTP_MS, 1_798_200_000_000);
-    assert_eq!(ASERT_RETUNE_MTP_MS - DIFFICULTY_UPGRADE_MTP_MS, 27 * 3_600_000);
+    assert_eq!(
+        ASERT_RETUNE_MTP_MS - DIFFICULTY_UPGRADE_MTP_MS,
+        27 * 3_600_000
+    );
     assert!(ASERT_RETUNE_MTP_MS > DIFFICULTY_UPGRADE_MTP_MS);
     assert_eq!(retune.activation_mtp_ms, ASERT_RETUNE_MTP_MS);
     assert_eq!(retune.half_life_ms, 2 * 60 * 60 * 1000);
@@ -2067,4 +2088,122 @@ fn asert_retune_on_a_mined_chain_with_a_side_branch() {
         branch_anchor > 30 && branch_anchor != 45,
         "branch anchor {branch_anchor}"
     );
+}
+
+#[test]
+fn mainnet_checkpoints_match_the_fetched_hashes() {
+    let params = NetworkParams::mainnet_draft();
+    assert_eq!(params.checkpoints.len(), 4);
+    assert_eq!(params.checkpoints[0].0, 1);
+    assert_eq!(
+        params.checkpoints[0].1,
+        hash_hex("000ea1071bfeedacf50430b84b5eaa0709a5973d55157f1a1986c0312c6a4858")
+    );
+    assert_eq!(params.checkpoints[1].0, 10_000);
+    assert_eq!(
+        params.checkpoints[1].1,
+        hash_hex("0000033fd74538abcd70f6c10d99bb17f918251bc03b95a25d35c02ca47b7d0e")
+    );
+    assert_eq!(params.checkpoints[2].0, 20_000);
+    assert_eq!(
+        params.checkpoints[2].1,
+        hash_hex("00000a00cb0d2cd7d5f4394ada3182c00e07ab02e39faa9256098ffab77fadce")
+    );
+    assert_eq!(params.checkpoints[3].0, 29_000);
+    assert_eq!(
+        params.checkpoints[3].1,
+        hash_hex("00000892d0ca4ca10bcdffcb881eda4fce07d767faa0b68f5614e89f7d924523")
+    );
+    assert_ne!(params.checkpoints[0].1, Hash::zero());
+}
+
+fn hash_hex(text: &str) -> Hash {
+    let mut out = [0u8; 32];
+    for (i, chunk) in text.as_bytes().chunks(2).enumerate() {
+        let hex = |b: u8| match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            _ => 0,
+        };
+        out[i] = (hex(chunk[0]) << 4) | hex(chunk[1]);
+    }
+    Hash(out)
+}
+
+#[test]
+fn an_over_depth_reorg_leaves_the_tip_untouched() {
+    let wallet = Wallet::new(21);
+    let payout = wallet.script();
+    let mut chain = Chain::open(NetworkParams::devnet());
+    for extra in 1..4 {
+        let block = mine_to(&chain, payout.clone(), extra, vec![]);
+        apply(&mut chain, block);
+    }
+    let tip = chain.tip();
+    let height = chain.height();
+    let work = chain.tip_work();
+    chain.set_reorg_limit(1);
+    let mut side = Chain::open(NetworkParams::devnet());
+    let height_one = chain.block(&chain.canon_hashes()[1]).unwrap().clone();
+    side.consider(height_one.clone(), height_one.header.time)
+        .unwrap();
+    let mut mined = Vec::new();
+    for extra in 20..24 {
+        let time = side.tip_time() + side.params().target_spacing_ms;
+        let block = side.mine(payout.clone(), extra, time, vec![], 64).unwrap();
+        side.consider(block.clone(), block.header.time).unwrap();
+        mined.push(block);
+    }
+    let mut saw_depth = false;
+    for block in mined {
+        match chain.consider(block.clone(), block.header.time) {
+            Err(Error::Depth) => saw_depth = true,
+            Ok(_) => {}
+            Err(err) => panic!("unexpected {err:?}"),
+        }
+        assert_eq!(chain.tip(), tip);
+        assert_eq!(chain.height(), height);
+        assert_eq!(chain.tip_work(), work);
+    }
+    assert!(saw_depth, "a longer side branch must hit the reorg limit");
+}
+
+#[test]
+fn a_failed_reorg_rolls_back_when_old_blocks_are_newer_than_now() {
+    let wallet = Wallet::new(22);
+    let payout = wallet.script();
+    let mut params = NetworkParams::devnet();
+    params.max_future_ms = 1;
+    let mut chain = Chain::open(params);
+    for extra in 1..4 {
+        let block = mine_to(&chain, payout.clone(), extra, vec![]);
+        apply(&mut chain, block);
+    }
+    let tip = chain.tip();
+    let height = chain.height();
+    let mut side = Chain::open(chain.params().clone());
+    let mut trigger = None;
+    for extra in 30..36 {
+        let time = side.tip_time() + 1;
+        let block = side.mine(payout.clone(), extra, time, vec![], 64).unwrap();
+        side.consider(block.clone(), block.header.time).unwrap();
+        let parent_work = chain.work_of(&block.header.prev).unwrap();
+        let new_work = parent_work + block_work(&block.header);
+        let beats = new_work > chain.tip_work()
+            || (new_work == chain.tip_work() && block.hash() < chain.tip());
+        if beats {
+            trigger = Some(block);
+            break;
+        }
+        chain.consider(block.clone(), block.header.time).unwrap();
+        assert_eq!(chain.tip(), tip);
+    }
+    let mut bad = trigger.expect("the side branch should eventually lead");
+    bad.header.utxo_root = Hash([9u8; 32]);
+    assert!(bad.header.try_seal(256), "reseal the edited header");
+    let now = bad.header.time;
+    assert!(chain.tip_time() > now.saturating_add(chain.params().max_future_ms));
+    assert!(chain.consider(bad, now).is_err());
+    assert_eq!(chain.tip(), tip);
+    assert_eq!(chain.height(), height);
 }

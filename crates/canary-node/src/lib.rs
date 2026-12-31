@@ -102,6 +102,8 @@ struct Shared {
     scan_running: AtomicBool,
     /// Highest height reported by a connected peer. Zero until Status arrives.
     best_peer_height: Arc<AtomicU64>,
+    /// True when a connected peer advertised more cumulative work than this tip.
+    best_peer_ahead: Arc<AtomicBool>,
     /// When true, hashing pauses at 0 peers and resumes when a peer connects.
     pause_without_peers: AtomicBool,
     /// User asked to mine. Distinct from hashing, which may be paused.
@@ -227,6 +229,7 @@ impl Node {
             rescan_due_ms: AtomicU64::new(0),
             scan_running: AtomicBool::new(false),
             best_peer_height: Arc::new(AtomicU64::new(0)),
+            best_peer_ahead: Arc::new(AtomicBool::new(false)),
             pause_without_peers: AtomicBool::new(false),
             mine_requested: AtomicBool::new(false),
         });
@@ -247,6 +250,7 @@ impl Node {
             &identity,
             public_addr.clone(),
             shared.best_peer_height.clone(),
+            shared.best_peer_ahead.clone(),
             limits,
         ) {
             Ok(net) => net,
@@ -260,6 +264,7 @@ impl Node {
                 &identity,
                 public_addr,
                 shared.best_peer_height.clone(),
+                shared.best_peer_ahead.clone(),
                 limits,
             )
             .map_err(|fallback| format!("{err}; {fallback}"))?,
@@ -420,9 +425,10 @@ fn hooks(shared: Arc<Shared>) -> Hooks {
             }
         }),
         on_tx: Arc::new(move |body| {
-            if let Ok(tx) = Tx::decode(&body) {
-                let _ = txs.accept_tx(tx, false);
-            }
+            let Ok(tx) = Tx::decode(&body) else {
+                return false;
+            };
+            txs.accept_relayed_tx(tx)
         }),
         tip: Arc::new(move || {
             let chain = tip.chain.lock().unwrap();
@@ -431,6 +437,7 @@ fn hooks(shared: Arc<Shared>) -> Hooks {
                 genesis: chain.genesis().0,
                 hash: chain.tip().0,
                 height: chain.height(),
+                work: chain.tip_work().to_str_radix(16),
             }
         }),
         block_at: Arc::new(move |height| {
@@ -493,9 +500,57 @@ fn located_height(chain: &Chain, hash: canary_primitives::Hash) -> Option<u64> {
     None
 }
 
+/// Build the next block from the pool. Unusable entries are dropped, and a
+/// template error skips the offending transaction instead of retrying the
+/// same set. An empty pool still yields a coinbase-only block.
+fn template_from_pool(
+    chain: &Chain,
+    mempool: &Mutex<Mempool>,
+    payout: Script,
+    extra: u64,
+    time: u64,
+) -> Result<Block, canary_consensus::Error> {
+    {
+        let mut pool = mempool.lock().unwrap();
+        pool.drop_unusable(chain);
+    }
+    for _ in 0..32 {
+        let txs = mempool.lock().unwrap().candidates(chain);
+        match chain.template(payout.clone(), extra, time, txs.clone()) {
+            Ok(block) => return Ok(block),
+            Err(err) => {
+                if txs.is_empty() {
+                    return Err(err);
+                }
+                let mut dropped = false;
+                for tx in &txs {
+                    if chain
+                        .template(payout.clone(), extra, time, vec![tx.clone()])
+                        .is_err()
+                    {
+                        mempool.lock().unwrap().remove_txid(&tx.txid());
+                        dropped = true;
+                        break;
+                    }
+                }
+                if !dropped {
+                    // The set failed as a group. Drop the last entry and retry.
+                    if let Some(last) = txs.last() {
+                        mempool.lock().unwrap().remove_txid(&last.txid());
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+    }
+    chain.template(payout, extra, time, Vec::new())
+}
+
 /// A linked header chain is kept even when it forks off the tip. The next
 /// download is the first header we do not already have. Broken bytes, a
-/// broken link inside the batch, or a checkpoint miss are rejected.
+/// broken link inside the batch, a checkpoint miss, a failed cheap proof,
+/// or work parameters the parent does not allow are rejected.
 fn plan_header_chain(chain: &Chain, items: &[Vec<u8>]) -> HeaderPlan {
     if items.is_empty() {
         return HeaderPlan::Fetch(chain.height().saturating_add(1));
@@ -503,12 +558,15 @@ fn plan_header_chain(chain: &Chain, items: &[Vec<u8>]) -> HeaderPlan {
     if items.len() > 32 {
         return HeaderPlan::Reject;
     }
-    let mut headers = Vec::with_capacity(items.len());
+    let mut headers = Vec::new();
     for raw in items {
         let Ok(header) = Block::decode_header(raw) else {
             return HeaderPlan::Reject;
         };
         if header.network_id != chain.params().network_id {
+            return HeaderPlan::Reject;
+        }
+        if chain.cheap_header(&header).is_err() {
             return HeaderPlan::Reject;
         }
         headers.push(header);
@@ -582,10 +640,9 @@ fn miner_loop(shared: Arc<Shared>) {
         let started = Instant::now();
         let template = {
             let chain = shared.chain.lock().unwrap();
-            let txs = shared.mempool.lock().unwrap().candidates(&chain);
             let extra = shared.extra.fetch_add(1, Ordering::Relaxed);
             let time = canary_miner::stamp(&chain);
-            chain.template(payout, extra, time, txs)
+            template_from_pool(&chain, &shared.mempool, payout, extra, time)
         };
         let template = match template {
             Ok(block) => block,
@@ -702,6 +759,26 @@ impl Shared {
         Ok(id)
     }
 
+    /// Relay path. `false` means the body is not a transaction this chain
+    /// could ever include, so the sender is dropped. Fee, conflict, and
+    /// missing-parent misses stay local and do not punish the peer.
+    fn accept_relayed_tx(&self, tx: Tx) -> bool {
+        let chain = self.chain.lock().unwrap();
+        let mut mem = self.mempool.lock().unwrap();
+        match mem.insert(&chain, tx) {
+            Ok(_) => true,
+            Err(
+                canary_mempool::MempoolError::Consensus
+                | canary_mempool::MempoolError::Coinbase
+                | canary_mempool::MempoolError::TooLarge
+                | canary_mempool::MempoolError::Duplicate
+                | canary_mempool::MempoolError::LockTime
+                | canary_mempool::MempoolError::Immature,
+            ) => false,
+            Err(_) => true,
+        }
+    }
+
     /// Next block for an outside miner or pool, with the proof left empty.
     /// `payout` is a receive address on this network; empty uses the node's
     /// mining payout. Each call takes a fresh coinbase extra, so two
@@ -728,18 +805,15 @@ impl Shared {
         }
         let chain = self.chain.lock().unwrap();
         let peer_height = self.best_peer_height.load(Ordering::Relaxed);
-        if peer_height > chain.height() {
+        if self.best_peer_ahead.load(Ordering::Relaxed) {
             return Err(format!(
                 "node is syncing: local height {}, peer height {peer_height}",
                 chain.height()
             ));
         }
-        let txs = self.mempool.lock().unwrap().candidates(&chain);
         let extra = self.extra.fetch_add(1, Ordering::Relaxed);
         let time = canary_miner::stamp(&chain);
-        chain
-            .template(script, extra, time, txs)
-            .map_err(|e| e.to_string())
+        template_from_pool(&chain, &self.mempool, script, extra, time).map_err(|e| e.to_string())
     }
 
     fn touch(&self) {
@@ -3024,6 +3098,12 @@ mod tests {
         assert_eq!(
             super::plan_header_chain(&chain, &[child.encode_header()]),
             HeaderPlan::Earlier
+        );
+        let mut bad_pow = rival.clone();
+        bad_pow.header.vector.clear();
+        assert_eq!(
+            super::plan_header_chain(&chain, &[bad_pow.encode_header()]),
+            HeaderPlan::Reject
         );
     }
 

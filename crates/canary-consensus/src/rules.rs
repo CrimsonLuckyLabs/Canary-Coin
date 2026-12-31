@@ -376,6 +376,26 @@ impl NetworkParams {
         p.asert_retune = Some(AsertRetune::launch());
         p.launchable =
             !MAINNET_HEADLINE.contains("PLACEHOLDER") && p.honeypot_keys_configured();
+        // Settled mainnet hashes fetched from the public explorer on
+        // 2026-12-31. Height 29,000 had 495 confirmations on the second fetch.
+        p.checkpoints = vec![
+            (
+                1,
+                hash_hex("000ea1071bfeedacf50430b84b5eaa0709a5973d55157f1a1986c0312c6a4858"),
+            ),
+            (
+                10_000,
+                hash_hex("0000033fd74538abcd70f6c10d99bb17f918251bc03b95a25d35c02ca47b7d0e"),
+            ),
+            (
+                20_000,
+                hash_hex("00000a00cb0d2cd7d5f4394ada3182c00e07ab02e39faa9256098ffab77fadce"),
+            ),
+            (
+                29_000,
+                hash_hex("00000892d0ca4ca10bcdffcb881eda4fce07d767faa0b68f5614e89f7d924523"),
+            ),
+        ];
         p
     }
 
@@ -878,4 +898,24 @@ pub fn block_work(header: &Header) -> BigUint {
     let target = hash_int(&header.lottery_target);
     let two = BigUint::from(1u8) << 256;
     BigUint::from(dim * dim * dim * fine) * two / target
+}
+
+fn hash_hex(text: &str) -> Hash {
+    let mut out = [0u8; 32];
+    let bytes = text.as_bytes();
+    if bytes.len() != 64 {
+        return Hash::zero();
+    }
+    for (i, chunk) in bytes.chunks(2).enumerate() {
+        let hex = |b: u8| -> u8 {
+            match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                _ => 0,
+            }
+        };
+        out[i] = (hex(chunk[0]) << 4) | hex(chunk[1]);
+    }
+    Hash(out)
 }
