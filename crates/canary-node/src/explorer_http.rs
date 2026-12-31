@@ -12,7 +12,7 @@ use canary_primitives::{format_canary, format_feathers, Hash};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,12 +20,18 @@ pub fn serve(shared: Arc<Shared>, addr: SocketAddr) -> Result<SocketAddr, String
     let listener = TcpListener::bind(addr).map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let bound = listener.local_addr().map_err(|e| e.to_string())?;
+    let active = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
         while !shared.stop.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    let Some(guard) = crate::http_limit::try_acquire(&active) else {
+                        drop(stream);
+                        continue;
+                    };
                     let shared = shared.clone();
                     std::thread::spawn(move || {
+                        let _guard = guard;
                         let _ = handle(shared, stream);
                     });
                 }
@@ -87,7 +93,7 @@ fn handle(shared: Arc<Shared>, mut stream: TcpStream) -> Result<(), String> {
 }
 
 fn explorer_json(shared: &Shared) -> String {
-    let chain = shared.chain.lock().unwrap();
+    let chain = shared.chain.lock().unwrap().clone();
     let view = chain.explorer();
     let mut value = view_json(&view);
     value["tokens_active"] = json!(chain.tokens_active());
@@ -103,7 +109,9 @@ fn address_json(shared: &Shared, query: &str) -> (u16, String) {
         return (400, json!({"error": "Missing address."}).to_string());
     };
     let offset = query_offset(query);
-    let chain = shared.chain.lock().unwrap();
+    // Copy the chain, then drop the lock so a long address walk does not
+    // stall block connection.
+    let chain = shared.chain.lock().unwrap().clone();
     if offset > ACTIVITY_PAGE_MAX_OFFSET {
         let balance = match chain.lookup_address(&raw) {
             Ok(balance) => balance,

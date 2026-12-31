@@ -160,13 +160,10 @@ fn session(state: &Arc<State>, pool: &str, password: &str) -> Result<(), String>
     let mut last_message = Instant::now();
     while !state.stop.load(Ordering::Relaxed) {
         line.clear();
-        match reader.read_line(&mut line) {
+        match read_line_capped(&mut reader, &mut line, 2 * 1024 * 1024) {
             Ok(0) => return Err("pool closed the connection".into()),
             Ok(_) => {
                 last_message = Instant::now();
-                if line.len() > 2 * 1024 * 1024 {
-                    return Err("message too large".into());
-                }
                 let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
                     continue;
                 };
@@ -184,6 +181,44 @@ fn session(state: &Arc<State>, pool: &str, password: &str) -> Result<(), String>
         }
     }
     Ok(())
+}
+
+/// Read one line, stopping once `max` bytes have arrived without a newline.
+fn read_line_capped(
+    reader: &mut impl BufRead,
+    line: &mut String,
+    max: usize,
+) -> std::io::Result<usize> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        if let Some(at) = available.iter().position(|b| *b == b'\n') {
+            if buf.len() + at + 1 > max {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "message too large",
+                ));
+            }
+            buf.extend_from_slice(&available[..=at]);
+            reader.consume(at + 1);
+            break;
+        }
+        if buf.len() + available.len() > max {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "message too large",
+            ));
+        }
+        let n = available.len();
+        buf.extend_from_slice(available);
+        reader.consume(n);
+    }
+    let n = buf.len();
+    *line = String::from_utf8_lossy(&buf).into_owned();
+    Ok(n)
 }
 
 fn handle(state: &Arc<State>, message: &Value) -> Result<(), String> {
@@ -469,5 +504,18 @@ mod tests {
         assert_eq!(pool.join().unwrap(), 3);
         stop.store(true, Ordering::Relaxed);
         miner.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn capped_line_rejects_a_line_past_the_limit() {
+        let data = vec![b'a'; 64];
+        let mut reader = BufReader::new(&data[..]);
+        let mut line = String::new();
+        let err = read_line_capped(&mut reader, &mut line, 16).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let mut reader = BufReader::new(&b"{\"ok\":true}\n"[..]);
+        let n = read_line_capped(&mut reader, &mut line, 16).unwrap();
+        assert_eq!(n, 12);
+        assert_eq!(line, "{\"ok\":true}\n");
     }
 }

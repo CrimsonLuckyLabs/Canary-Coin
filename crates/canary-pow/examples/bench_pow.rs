@@ -1,4 +1,5 @@
-//! Compare the original search with the miner search.
+//! Time the current integer search. Verification uses the same search.
+//! The previous search is compared in the crate tests.
 //!
 //! ```text
 //! cargo run --release -p canary-pow --example bench_pow -- 16 24
@@ -71,7 +72,7 @@ fn main() {
     let mine_s = mine.as_secs_f64().max(1e-9);
     let mine_mt_s = mine_mt.as_secs_f64().max(1e-9);
     println!(
-        "dim {dim} f {f_millis} nonces {count}\n  original 1 thread: {original_hits} tickets in {original_s:.3}s ({:.2} tickets/s)\n  miner 1 thread:    {mine_hits} tickets in {mine_s:.3}s ({:.2} tickets/s)\n  miner {threads} threads: {mine_hits_mt} tickets in {mine_mt_s:.3}s ({:.2} tickets/s)\n  speedup 1 thread:  {:.2}x",
+        "dim {dim} f {f_millis} nonces {count}\n  find_vector 1 thread: {original_hits} tickets in {original_s:.3}s ({:.2} tickets/s)\n  miner 1 thread:       {mine_hits} tickets in {mine_s:.3}s ({:.2} tickets/s)\n  miner {threads} threads: {mine_hits_mt} tickets in {mine_mt_s:.3}s ({:.2} tickets/s)\n  ratio 1 thread:       {:.2}x",
         original_hits as f64 / original_s,
         mine_hits as f64 / mine_s,
         mine_hits_mt as f64 / mine_mt_s,

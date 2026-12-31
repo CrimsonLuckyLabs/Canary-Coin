@@ -5,6 +5,7 @@
 //! app and can be added later with `addnode`.
 
 mod explorer_http;
+mod http_limit;
 mod rpc;
 mod rpc_btc;
 mod rpc_spend;
@@ -709,10 +710,10 @@ impl Shared {
         let raw = block.encode();
         let mut chain = self.chain.lock().unwrap();
         let apply = chain.consider(block, now).map_err(|e| e.to_string())?;
-        if matches!(
-            apply.result,
-            ApplyResult::Extended | ApplyResult::Reorg | ApplyResult::Side
-        ) {
+        let tip_changed = matches!(apply.result, ApplyResult::Extended | ApplyResult::Reorg);
+        let persist = tip_changed || matches!(apply.result, ApplyResult::Side);
+        let mut save_failed = None;
+        if persist {
             let mut saved = self.store.write_canon(&chain);
             if saved.is_err() {
                 saved = self.store.write_canon(&chain);
@@ -722,14 +723,15 @@ impl Shared {
                 Err(err) => {
                     let msg = format!("chain save failed: {err}");
                     eprintln!("{msg}");
-                    *self.save_error.lock().unwrap() = Some(msg);
+                    *self.save_error.lock().unwrap() = Some(msg.clone());
+                    save_failed = Some(msg);
                 }
             }
             let _ = self
                 .store
                 .prune_witnesses(&chain, chain.params().prune_witness_depth);
         }
-        if matches!(apply.result, ApplyResult::Extended | ApplyResult::Reorg) {
+        if tip_changed {
             let included = chain
                 .block(&hash)
                 .map(|b| b.txs.clone())
@@ -742,17 +744,16 @@ impl Shared {
             mem.drop_inactive(&chain);
             drop(mem);
             self.mempool_dirty.store(true, Ordering::Relaxed);
-        }
-        let grew = matches!(apply.result, ApplyResult::Extended | ApplyResult::Reorg);
-        if matches!(
-            apply.result,
-            ApplyResult::Extended | ApplyResult::Reorg | ApplyResult::Side
-        ) {
             drop(chain);
-            if grew {
-                self.note_chain_grew();
+            self.note_chain_grew();
+            // A block that is not on disk is not announced. Side blocks stay
+            // local: they are stored, and a later tip save writes them again.
+            if save_failed.is_none() {
+                self.announce(Cmd::AnnounceBlock(raw));
             }
-            self.announce(Cmd::AnnounceBlock(raw));
+        }
+        if let Some(msg) = save_failed {
+            return Err(msg);
         }
         Ok(apply.result)
     }
@@ -1727,6 +1728,10 @@ impl Shared {
     }
 
     fn set_payout_address(&self, address: &str) -> Result<(), String> {
+        let hrp = canary_crypto::address_hrp(address).map_err(|e| e.to_string())?;
+        if hrp != self.params.hrp {
+            return Err("that address is for a different Canary network".into());
+        }
         let script = canary_wallet::script_from_address(address).map_err(|e| e.to_string())?;
         *self.payout.lock().unwrap() = Some(script);
         if let Some(wallet) = self.wallet.lock().unwrap().as_mut() {
@@ -2079,6 +2084,9 @@ pub fn append_seed_line(path: &Path, seed: &str) -> Result<bool, String> {
     let seed = seed.trim();
     if seed.is_empty() || seed.starts_with('#') {
         return Err("empty seed".into());
+    }
+    if seed.contains('\n') || seed.contains('\r') {
+        return Err("seed must be one line".into());
     }
     let key = seed.strip_prefix("dns:").unwrap_or(seed);
     if read_seed_file(path)?.iter().any(|line| line == key) {
@@ -5149,5 +5157,49 @@ mod tests {
         drop(a);
         drop(b);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seed_lines_reject_embedded_newlines() {
+        let dir = std::env::temp_dir().join(format!("canary-seed-nl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("seeds.txt");
+        let err = append_seed_line(&path, "127.0.0.1:1\n8.8.8.8:1").unwrap_err();
+        assert!(err.contains("one line"), "{err}");
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn payout_address_must_match_the_network() {
+        let dir = std::env::temp_dir().join(format!("canary-payout-hrp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let node = Node::start(NodeConfig {
+            datadir: dir.clone(),
+            rpc_port: 0,
+            params: NetworkParams::devnet(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        })
+        .unwrap();
+        node.create_wallet("pw").unwrap();
+        let receive = node.new_address().unwrap();
+        node.set_payout_address(&receive).unwrap();
+        let other = receive.replacen("dcanary", "tcanary", 1);
+        let err = node.set_payout_address(&other).unwrap_err();
+        assert!(
+            err.contains("different Canary network") || err.contains("address"),
+            "{err}"
+        );
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -26,7 +26,10 @@ pub use honeypot::{
     honeypot_test_keypair, honeypot_test_public, honeypot_test_subseed, open_honeypot_keys,
     seal_honeypot_keys, HONEYPOT_TEST_DOMAIN,
 };
-pub use seal::{decrypt_blob, encrypt_blob, EncryptedBlob, KdfParams};
+pub use seal::{
+    decrypt_blob, decrypt_blob_with_aad, encrypt_blob, encrypt_blob_with_aad, EncryptedBlob,
+    KdfParams,
+};
 
 pub const SIGN_CONTEXT: &[u8] = b"canary";
 

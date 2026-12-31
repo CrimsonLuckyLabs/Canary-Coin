@@ -3,7 +3,7 @@
 //! Tests use a tiny KDF so the suite stays fast; production callers must use
 //! [`KdfParams::recommended`].
 use crate::Error;
-use aead::{Aead, KeyInit};
+use aead::{Aead, KeyInit, Payload};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use getrandom::getrandom;
@@ -57,6 +57,15 @@ pub fn encrypt_blob(
     plaintext: &[u8],
     kdf: KdfParams,
 ) -> Result<EncryptedBlob, Error> {
+    encrypt_blob_with_aad(password, plaintext, kdf, &[])
+}
+
+pub fn encrypt_blob_with_aad(
+    password: &[u8],
+    plaintext: &[u8],
+    kdf: KdfParams,
+    aad: &[u8],
+) -> Result<EncryptedBlob, Error> {
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 24];
     getrandom(&mut salt).map_err(|_| Error::SeedUnavailable)?;
@@ -64,7 +73,13 @@ pub fn encrypt_blob(
     let key = derive(password, &salt, &kdf)?;
     let cipher = XChaCha20Poly1305::new_from_slice(key.as_ref()).map_err(|_| Error::Cipher)?;
     let ciphertext = cipher
-        .encrypt(XNonce::from_slice(&nonce), plaintext)
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
         .map_err(|_| Error::Cipher)?;
     Ok(EncryptedBlob {
         kdf,
@@ -75,10 +90,24 @@ pub fn encrypt_blob(
 }
 
 pub fn decrypt_blob(password: &[u8], blob: &EncryptedBlob) -> Result<Zeroizing<Vec<u8>>, Error> {
+    decrypt_blob_with_aad(password, blob, &[])
+}
+
+pub fn decrypt_blob_with_aad(
+    password: &[u8],
+    blob: &EncryptedBlob,
+    aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, Error> {
     let key = derive(password, &blob.salt, &blob.kdf)?;
     let cipher = XChaCha20Poly1305::new_from_slice(key.as_ref()).map_err(|_| Error::Cipher)?;
     let plain = cipher
-        .decrypt(XNonce::from_slice(&blob.nonce), blob.ciphertext.as_slice())
+        .decrypt(
+            XNonce::from_slice(&blob.nonce),
+            Payload {
+                msg: blob.ciphertext.as_slice(),
+                aad,
+            },
+        )
         .map_err(|_| Error::Cipher)?;
     Ok(Zeroizing::new(plain))
 }

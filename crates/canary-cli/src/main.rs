@@ -52,8 +52,12 @@ enum Command {
         #[arg(long)]
         rpc_port: Option<u16>,
         /// Optional RPC password for user `canary`. A cookie is always written.
+        /// Prefer `--rpc-password-file` or `CANARY_RPC_PASSWORD`.
         #[arg(long)]
         rpc_password: Option<String>,
+        /// File containing the RPC password for user `canary`.
+        #[arg(long)]
+        rpc_password_file: Option<PathBuf>,
         /// Multiaddr, host:port, or DNS name. Repeat for several seeds.
         #[arg(long = "seed")]
         seeds: Vec<String>,
@@ -108,6 +112,8 @@ enum Command {
         rpc_port: Option<u16>,
         #[arg(long)]
         rpc_password: Option<String>,
+        #[arg(long)]
+        rpc_password_file: Option<PathBuf>,
         #[arg(long = "seed")]
         seeds: Vec<String>,
         #[arg(long)]
@@ -211,6 +217,8 @@ enum Command {
         rpc_port: Option<u16>,
         #[arg(long)]
         rpc_password: Option<String>,
+        #[arg(long)]
+        rpc_password_file: Option<PathBuf>,
     },
     /// Generate honeypot keypairs. Prints public keys. Writes secrets only to an encrypted file.
     Honeypot {
@@ -231,8 +239,10 @@ enum WalletCommand {
         password: Option<String>,
         #[arg(long)]
         password_file: Option<PathBuf>,
-        #[arg(long, default_value = "")]
-        passphrase: String,
+        #[arg(long)]
+        passphrase: Option<String>,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
     },
     /// Restore from 24 words.
     Restore {
@@ -248,8 +258,10 @@ enum WalletCommand {
         password: Option<String>,
         #[arg(long)]
         password_file: Option<PathBuf>,
-        #[arg(long, default_value = "")]
-        passphrase: String,
+        #[arg(long)]
+        passphrase: Option<String>,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
     },
     /// Unlock the wallet on a running node.
     Unlock {
@@ -263,8 +275,10 @@ enum WalletCommand {
         password: Option<String>,
         #[arg(long)]
         password_file: Option<PathBuf>,
-        #[arg(long, default_value = "")]
-        passphrase: String,
+        #[arg(long)]
+        passphrase: Option<String>,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
     },
     /// Print the current receive address.
     Address {
@@ -480,8 +494,10 @@ enum WalletCommand {
         password: Option<String>,
         #[arg(long)]
         password_file: Option<PathBuf>,
-        #[arg(long, default_value = "")]
-        passphrase: String,
+        #[arg(long)]
+        passphrase: Option<String>,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -549,8 +565,10 @@ enum OfflineCommand {
         password: Option<String>,
         #[arg(long)]
         password_file: Option<PathBuf>,
-        #[arg(long, default_value = "")]
-        passphrase: String,
+        #[arg(long)]
+        passphrase: Option<String>,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -636,6 +654,7 @@ fn run(cli: Cli) -> Result<(), String> {
             datadir,
             rpc_port,
             rpc_password,
+            rpc_password_file,
             seeds,
             seed_file,
             listen_public,
@@ -652,7 +671,7 @@ fn run(cli: Cli) -> Result<(), String> {
             &network,
             datadir,
             rpc_port,
-            rpc_password,
+            resolve_rpc_password(rpc_password, rpc_password_file)?,
             seeds,
             seed_file,
             listen_public,
@@ -671,6 +690,7 @@ fn run(cli: Cli) -> Result<(), String> {
             datadir,
             rpc_port,
             rpc_password,
+            rpc_password_file,
             seeds,
             seed_file,
             listen_public,
@@ -686,7 +706,7 @@ fn run(cli: Cli) -> Result<(), String> {
             &network,
             datadir,
             rpc_port,
-            rpc_password,
+            resolve_rpc_password(rpc_password, rpc_password_file)?,
             seeds,
             seed_file,
             listen_public,
@@ -760,9 +780,11 @@ fn run(cli: Cli) -> Result<(), String> {
             network,
             rpc_port,
             rpc_password,
+            rpc_password_file,
         } => {
             let parsed: Vec<Value> = params.iter().map(|item| parse_rpc_param(item)).collect();
-            let result = if let Some(password) = rpc_password {
+            let password = resolve_rpc_password(rpc_password, rpc_password_file)?;
+            let result = if let Some(password) = password {
                 let params = params_for(&network)?;
                 let port = rpc_port.unwrap_or(params.rpc_port);
                 let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -942,8 +964,10 @@ fn run_wallet(command: WalletCommand) -> Result<(), String> {
             password,
             password_file,
             passphrase,
+            passphrase_file,
         } => {
             let password = wallet_password(password, password_file)?;
+            let passphrase = wallet_passphrase(passphrase, passphrase_file)?;
             if node_up(&datadir, &network, None) {
                 let result = rpc_wallet(
                     &datadir,
@@ -966,9 +990,11 @@ fn run_wallet(command: WalletCommand) -> Result<(), String> {
             password,
             password_file,
             passphrase,
+            passphrase_file,
         } => {
             let password = wallet_password(password, password_file)?;
             let phrase = wallet_phrase(phrase, phrase_file)?;
+            let passphrase = wallet_passphrase(passphrase, passphrase_file)?;
             if node_up(&datadir, &network, None) {
                 rpc_wallet(
                     &datadir,
@@ -989,8 +1015,10 @@ fn run_wallet(command: WalletCommand) -> Result<(), String> {
             password,
             password_file,
             passphrase,
+            passphrase_file,
         } => {
             let password = wallet_password(password, password_file)?;
+            let passphrase = wallet_passphrase(passphrase, passphrase_file)?;
             rpc_wallet(
                 &datadir,
                 &network,
@@ -1376,9 +1404,11 @@ fn run_wallet(command: WalletCommand) -> Result<(), String> {
             password,
             password_file,
             passphrase,
+            passphrase_file,
             out,
         } => {
             let password = wallet_password(password, password_file)?;
+            let passphrase = wallet_passphrase(passphrase, passphrase_file)?;
             let params = params_for(&network)?;
             let path = datadir.join("wallet.json");
             let mut wallet = Wallet::load(&path).map_err(|e| e.to_string())?;
@@ -1495,9 +1525,11 @@ fn run_offline(command: OfflineCommand) -> Result<(), String> {
             password,
             password_file,
             passphrase,
+            passphrase_file,
             out,
         } => {
             let password = wallet_password(password, password_file)?;
+            let passphrase = wallet_passphrase(passphrase, passphrase_file)?;
             let params = params_for(&network)?;
             let genesis = canary_consensus::Chain::open(params.clone()).genesis();
             let path = datadir.join("wallet.json");
@@ -1581,6 +1613,56 @@ fn restore_wallet_file(
     Ok(())
 }
 
+fn warn_cli_secret(flag: &str) {
+    eprintln!("warning: {flag} is visible in the process list; prefer a file, an environment variable, or the hidden prompt");
+}
+
+fn env_secret(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+fn read_hidden(prompt: &str) -> Result<String, String> {
+    eprint!("{prompt}");
+    let _ = io::stderr().flush();
+    #[cfg(unix)]
+    {
+        let fd = libc::STDIN_FILENO;
+        let mut term = std::mem::MaybeUninit::<libc::termios>::uninit();
+        let is_tty = unsafe { libc::isatty(fd) } == 1;
+        let mut original = None;
+        if is_tty {
+            if unsafe { libc::tcgetattr(fd, term.as_mut_ptr()) } != 0 {
+                return Err("could not read terminal settings".into());
+            }
+            let original_term = unsafe { term.assume_init() };
+            let mut hidden = original_term;
+            hidden.c_lflag &= !libc::ECHO;
+            if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &hidden) } != 0 {
+                return Err("could not hide terminal input".into());
+            }
+            original = Some(original_term);
+        }
+        let mut line = String::new();
+        let read = io::stdin().read_line(&mut line);
+        if let Some(original_term) = original {
+            unsafe {
+                libc::tcsetattr(fd, libc::TCSAFLUSH, &original_term);
+            }
+            eprintln!();
+        }
+        read.map_err(|e| e.to_string())?;
+        return Ok(line.trim_end_matches(['\n', '\r']).to_string());
+    }
+    #[cfg(not(unix))]
+    {
+        let mut line = String::new();
+        io::stdin()
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?;
+        Ok(line.trim_end_matches(['\n', '\r']).to_string())
+    }
+}
+
 fn wallet_password(
     password: Option<String>,
     password_file: Option<PathBuf>,
@@ -1589,16 +1671,14 @@ fn wallet_password(
         let bytes = read_password(&path)?;
         return String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string());
     }
-    if let Some(password) = password {
+    if let Some(password) = env_secret("CANARY_WALLET_PASSWORD") {
         return Ok(password);
     }
-    eprint!("Wallet password: ");
-    let _ = io::stderr().flush();
-    let mut line = String::new();
-    io::stdin()
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
-    Ok(line.trim_end_matches(['\n', '\r']).to_string())
+    if let Some(password) = password {
+        warn_cli_secret("--password");
+        return Ok(password);
+    }
+    read_hidden("Wallet password: ")
 }
 
 fn wallet_phrase(phrase: Option<String>, phrase_file: Option<PathBuf>) -> Result<String, String> {
@@ -1607,7 +1687,57 @@ fn wallet_phrase(phrase: Option<String>, phrase_file: Option<PathBuf>) -> Result
             .map(|text| text.trim().to_string())
             .map_err(|e| e.to_string());
     }
-    phrase.ok_or_else(|| "pass --phrase or --phrase-file".into())
+    if let Some(phrase) = env_secret("CANARY_WALLET_PHRASE") {
+        return Ok(phrase);
+    }
+    if let Some(phrase) = phrase {
+        warn_cli_secret("--phrase");
+        return Ok(phrase);
+    }
+    let typed = read_hidden("Recovery phrase: ")?;
+    if typed.is_empty() {
+        return Err("pass --phrase-file, CANARY_WALLET_PHRASE, or type the phrase".into());
+    }
+    Ok(typed)
+}
+
+fn wallet_passphrase(
+    passphrase: Option<String>,
+    passphrase_file: Option<PathBuf>,
+) -> Result<String, String> {
+    if let Some(path) = passphrase_file {
+        return std::fs::read_to_string(path)
+            .map(|text| text.trim_end_matches(['\n', '\r']).to_string())
+            .map_err(|e| e.to_string());
+    }
+    if let Some(passphrase) = env_secret("CANARY_WALLET_PASSPHRASE") {
+        return Ok(passphrase);
+    }
+    if let Some(passphrase) = passphrase {
+        warn_cli_secret("--passphrase");
+        return Ok(passphrase);
+    }
+    Ok(String::new())
+}
+
+fn resolve_rpc_password(
+    password: Option<String>,
+    password_file: Option<PathBuf>,
+) -> Result<Option<String>, String> {
+    if let Some(path) = password_file {
+        let bytes = read_password(&path)?;
+        return String::from_utf8(bytes.to_vec())
+            .map(Some)
+            .map_err(|e| e.to_string());
+    }
+    if let Some(password) = env_secret("CANARY_RPC_PASSWORD") {
+        return Ok(Some(password));
+    }
+    if let Some(password) = password {
+        warn_cli_secret("--rpc-password");
+        return Ok(Some(password));
+    }
+    Ok(None)
 }
 
 fn node_up(datadir: &Path, network: &str, rpc_port: Option<u16>) -> bool {

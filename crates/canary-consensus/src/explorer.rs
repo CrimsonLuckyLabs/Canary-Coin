@@ -384,13 +384,12 @@ impl Chain {
             burned: 0,
         };
         let mut by_address: Vec<(String, u64, u64, u32)> = Vec::new();
-        let mut grouped: Vec<(String, u64, u64, u32)> = Vec::new();
+        let mut grouped: HashMap<String, (u64, u64, u32)> = HashMap::new();
         for (_, entry) in self.utxos() {
             classify(self, entry, next, maturity, &mut supply, &mut grouped);
         }
-        grouped.sort_by(|a, b| a.0.cmp(&b.0));
-        for row in grouped {
-            by_address.push(row);
+        for (address, (feathers, spendable, outputs)) in grouped {
+            by_address.push((address, feathers, spendable, outputs));
         }
         by_address.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         by_address.truncate(8);
@@ -985,7 +984,7 @@ fn classify(
     next: u64,
     maturity: u64,
     supply: &mut Supply,
-    grouped: &mut Vec<(String, u64, u64, u32)>,
+    grouped: &mut HashMap<String, (u64, u64, u32)>,
 ) {
     match &entry.script {
         Script::Null | Script::Note(_) => {
@@ -1008,19 +1007,11 @@ fn classify(
         Script::PayToKey { .. } | Script::Vault { .. } => {
             add_spendable(supply, entry, next, maturity);
             if let Some(address) = script_address(chain.params().hrp, &entry.script) {
-                if let Some(row) = grouped.iter_mut().find(|row| row.0 == address) {
+                let row = grouped.entry(address).or_insert((0, 0, 0));
+                row.0 = row.0.saturating_add(entry.value);
+                row.2 = row.2.saturating_add(1);
+                if output_spendable(entry, next, maturity) {
                     row.1 = row.1.saturating_add(entry.value);
-                    row.3 = row.3.saturating_add(1);
-                    if output_spendable(entry, next, maturity) {
-                        row.2 = row.2.saturating_add(entry.value);
-                    }
-                } else {
-                    let spendable = if output_spendable(entry, next, maturity) {
-                        entry.value
-                    } else {
-                        0
-                    };
-                    grouped.push((address, entry.value, spendable, 1));
                 }
             }
         }

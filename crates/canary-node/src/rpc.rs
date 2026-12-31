@@ -9,7 +9,7 @@ use canary_primitives::{format_canary, format_feathers, SchemeId, TICKER};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,12 +17,18 @@ pub fn serve(shared: Arc<Shared>, port: u16) -> Result<SocketAddr, String> {
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let active = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
         while !shared.stop.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    let Some(guard) = crate::http_limit::try_acquire(&active) else {
+                        drop(stream);
+                        continue;
+                    };
                     let shared = shared.clone();
                     std::thread::spawn(move || {
+                        let _guard = guard;
                         let _ = handle_conn(shared, stream);
                     });
                 }
@@ -121,7 +127,7 @@ fn handle_conn(shared: Arc<Shared>, mut stream: TcpStream) -> Result<(), String>
     let (head, body) = read_request(&shared, &mut stream)?;
     let (head, body) = (head.as_str(), body.as_str());
     if head.starts_with("OPTIONS") {
-        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: content-type, authorization\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Headers: content-type, authorization\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         stream.write_all(resp.as_bytes()).ok();
         return Ok(());
     }
@@ -130,7 +136,7 @@ fn handle_conn(shared: Arc<Shared>, mut stream: TcpStream) -> Result<(), String>
             json!({"jsonrpc":"2.0","id":null,"error":{"code":401,"message":"unauthorized"}})
                 .to_string();
         let resp = format!(
-            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nWWW-Authenticate: Basic realm=\"canary\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nWWW-Authenticate: Basic realm=\"canary\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             payload.len(),
             payload
         );
@@ -150,7 +156,7 @@ fn handle_conn(shared: Arc<Shared>, mut stream: TcpStream) -> Result<(), String>
     };
     let payload = value.to_string();
     let resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         payload.len(),
         payload
     );
@@ -409,7 +415,10 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError
         }
         "gettxout" => {
             let txid = parse_hash(p(0).as_str().unwrap_or(""))?;
-            let vout = p(1).as_u64().ok_or("vout")? as u32;
+            let vout = p(1)
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or("vout")?;
             let chain = shared.chain.lock().unwrap();
             let op = canary_consensus::OutPoint { txid, vout };
             match chain.utxo(&op) {
@@ -775,6 +784,9 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError
             let seed = seed.trim();
             if seed.is_empty() || seed.starts_with('#') {
                 return Err("empty seed".into());
+            }
+            if seed.contains('\n') || seed.contains('\r') {
+                return Err("seed must be one line".into());
             }
             let resolved = crate::resolve_seed(seed, shared.params.p2p_port)
                 .ok_or_else(|| format!("seed not resolved: {seed}"))?;
@@ -1326,11 +1338,24 @@ fn authorized(shared: &Shared, head: &str) -> bool {
     let Some((user, pass)) = text.split_once(':') else {
         return false;
     };
-    (user == "__cookie__" && pass == shared.rpc_cookie)
-        || shared
-            .rpc_password
-            .as_deref()
-            .is_some_and(|secret| user == "canary" && pass == secret)
+    (user == "__cookie__" && secret_eq(pass, &shared.rpc_cookie))
+        || shared.rpc_password.as_deref().is_some_and(|secret| {
+            user == "canary" && secret_eq(pass, secret)
+        })
+}
+
+/// Compare secrets without returning early on the first differing byte.
+fn secret_eq(left: &str, right: &str) -> bool {
+    let a = left.as_bytes();
+    let b = right.as_bytes();
+    let mut diff = a.len() ^ b.len();
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= (x ^ y) as usize;
+    }
+    diff == 0
 }
 
 pub(crate) fn base64_encode(bytes: &[u8]) -> String {

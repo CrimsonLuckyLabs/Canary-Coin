@@ -17,7 +17,8 @@ use zeroize::Zeroizing;
 /// this seed is public.
 pub const HONEYPOT_TEST_DOMAIN: &[u8] = b"canary-honeypot-TEST-ONLY-v1";
 
-const FILE_MAGIC: &[u8; 8] = b"CNYHPOT1";
+const FILE_MAGIC_V1: &[u8; 8] = b"CNYHPOT1";
+const FILE_MAGIC_V2: &[u8; 8] = b"CNYHPOT2";
 const SECRET_MAGIC: &[u8; 8] = b"CNHPSEC1";
 
 pub fn honeypot_test_subseed(network_id: u32, scheme: SchemeId) -> [u8; 32] {
@@ -72,14 +73,18 @@ pub fn seal_honeypot_keys(
         put_bytes(&mut plain, kp.secret.as_ref());
         pairs.push((scheme, kp.public));
     }
-    let blob = crate::encrypt_blob(password, plain.as_slice(), kdf)?;
-    let mut file = Vec::new();
-    file.extend_from_slice(FILE_MAGIC);
-    put_u8(&mut file, network.len() as u8);
-    file.extend_from_slice(network.as_bytes());
-    put_u32(&mut file, blob.kdf.m_kib);
-    put_u32(&mut file, blob.kdf.t);
-    put_u32(&mut file, blob.kdf.p);
+    // Associated data is the header prefix that does not depend on the salt
+    // or nonce. Salt and nonce already feed key derivation and the AEAD, so
+    // changing them fails decryption on their own.
+    let mut aad = Vec::new();
+    aad.extend_from_slice(FILE_MAGIC_V2);
+    put_u8(&mut aad, network.len() as u8);
+    aad.extend_from_slice(network.as_bytes());
+    put_u32(&mut aad, kdf.m_kib);
+    put_u32(&mut aad, kdf.t);
+    put_u32(&mut aad, kdf.p);
+    let blob = crate::encrypt_blob_with_aad(password, plain.as_slice(), kdf, &aad)?;
+    let mut file = aad;
     file.extend_from_slice(&blob.salt);
     file.extend_from_slice(&blob.nonce);
     put_u32(&mut file, blob.ciphertext.len() as u32);
@@ -93,7 +98,9 @@ pub fn open_honeypot_keys(
     password: &[u8],
 ) -> Result<(String, Vec<Keypair>), Error> {
     let mut input = file;
-    if take_exact(&mut input, 8)? != FILE_MAGIC.as_slice() {
+    let magic = take_exact(&mut input, 8)?;
+    let version_v2 = magic == FILE_MAGIC_V2.as_slice();
+    if magic != FILE_MAGIC_V1.as_slice() && !version_v2 {
         return Err(Error::Cipher);
     }
     let n = take_u8(&mut input)? as usize;
@@ -107,6 +114,7 @@ pub fn open_honeypot_keys(
     let m_kib = take_u32(&mut input)?;
     let t = take_u32(&mut input)?;
     let p = take_u32(&mut input)?;
+    let aad_len = file.len() - input.len();
     let mut salt = [0u8; 16];
     salt.copy_from_slice(take_exact(&mut input, 16)?);
     let mut nonce = [0u8; 24];
@@ -121,7 +129,11 @@ pub fn open_honeypot_keys(
         nonce,
         ciphertext: input.to_vec(),
     };
-    let plain = crate::decrypt_blob(password, &blob)?;
+    let plain = if version_v2 {
+        crate::decrypt_blob_with_aad(password, &blob, &file[..aad_len])?
+    } else {
+        crate::decrypt_blob(password, &blob)?
+    };
     let mut body = plain.as_slice();
     if take_exact(&mut body, 8)? != SECRET_MAGIC.as_slice() {
         return Err(Error::Cipher);
@@ -204,6 +216,10 @@ mod tests {
         let (network, keys) = open_honeypot_keys(&file, b"offline-password").unwrap();
         assert_eq!(network, "mainnet");
         assert!(open_honeypot_keys(&file, b"wrong").is_err());
+        assert_eq!(&file[..8], FILE_MAGIC_V2);
+        let mut renamed = file.clone();
+        renamed[9] = b'x';
+        assert!(open_honeypot_keys(&renamed, b"offline-password").is_err());
         for ((scheme, public), key) in pubs.iter().zip(keys.iter()) {
             assert_eq!(*scheme, key.scheme);
             assert_eq!(public, &key.public);
@@ -215,6 +231,50 @@ mod tests {
         let msg = b"canary-honeypot-file";
         let sig = sign(keys[0].scheme, keys[0].secret.as_ref(), msg).unwrap();
         verify(keys[0].scheme, &keys[0].public, msg, &sig).unwrap();
+    }
+
+    #[test]
+    fn version_one_files_still_open() {
+        let (pubs, file) = seal_honeypot_keys(
+            "testnet",
+            b"offline-password",
+            KdfParams::fast_for_tests(),
+        )
+        .unwrap();
+        // Rebuild the previous layout: same ciphertext, magic CNYHPOT1, no
+        // associated data. Existing backups stay readable.
+        let mut input = file.as_slice();
+        input = &input[8..];
+        let n = input[0] as usize;
+        let header_end = 8 + 1 + n + 12;
+        let salt = &file[header_end..header_end + 16];
+        let nonce = &file[header_end + 16..header_end + 40];
+        let ct_len = u32::from_le_bytes(file[header_end + 40..header_end + 44].try_into().unwrap())
+            as usize;
+        let ciphertext = &file[header_end + 44..];
+        assert_eq!(ciphertext.len(), ct_len);
+        let blob = crate::EncryptedBlob {
+            kdf: KdfParams::fast_for_tests(),
+            salt: salt.try_into().unwrap(),
+            nonce: nonce.try_into().unwrap(),
+            ciphertext: ciphertext.to_vec(),
+        };
+        let plain = crate::decrypt_blob_with_aad(b"offline-password", &blob, &file[..header_end])
+            .unwrap();
+        let legacy_blob =
+            crate::encrypt_blob(b"offline-password", plain.as_slice(), KdfParams::fast_for_tests())
+                .unwrap();
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(FILE_MAGIC_V1);
+        v1.extend_from_slice(&file[8..header_end]);
+        v1.extend_from_slice(&legacy_blob.salt);
+        v1.extend_from_slice(&legacy_blob.nonce);
+        put_u32(&mut v1, legacy_blob.ciphertext.len() as u32);
+        v1.extend_from_slice(&legacy_blob.ciphertext);
+        let (network, keys) = open_honeypot_keys(&v1, b"offline-password").unwrap();
+        assert_eq!(network, "testnet");
+        assert_eq!(keys.len(), pubs.len());
+        assert_eq!(keys[0].public, pubs[0].1);
     }
 
     #[test]

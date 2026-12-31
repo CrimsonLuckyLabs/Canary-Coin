@@ -22,6 +22,7 @@ use canary_crypto::{
 use canary_primitives::{fee_feathers, parse_coin, Hash, SchemeId, FEATHERS_PER_CANARY};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::Path;
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -258,7 +259,7 @@ impl Wallet {
         };
         let text =
             serde_json::to_string_pretty(&body).map_err(|e| WalletError::Message(e.to_string()))?;
-        std::fs::write(path, text).map_err(|e| WalletError::Message(e.to_string()))
+        write_wallet_file(path, text.as_bytes())
     }
 
     pub fn load(path: &Path) -> Result<Self, WalletError> {
@@ -815,16 +816,15 @@ impl Wallet {
                 self.warm_scan_keys(schemes, None, index, 20)?;
                 warmed_until = index.saturating_add(20);
             }
-            let mut hit = None;
+            let mut hits = Vec::new();
             for scheme in schemes {
                 let known = self.known_legacy(*scheme, index)?;
                 if seen.contains(&script_of(&known)) {
-                    hit = Some(known);
-                    break;
+                    hits.push(known);
                 }
             }
-            if let Some(known) = hit {
-                found.push(known);
+            if !hits.is_empty() {
+                found.extend(hits);
                 last_used = index + 1;
                 gap = 0;
             } else {
@@ -856,16 +856,15 @@ impl Wallet {
                 self.warm_scan_keys(schemes, Some(chain), index, 20)?;
                 warmed_until = index.saturating_add(20);
             }
-            let mut hit = None;
+            let mut hits = Vec::new();
             for scheme in schemes {
                 let known = self.known_hd(*scheme, chain, index, kind)?;
                 if seen.contains(&script_of(&known)) {
-                    hit = Some(known);
-                    break;
+                    hits.push(known);
                 }
             }
-            if let Some(known) = hit {
-                found.push(known);
+            if !hits.is_empty() {
+                found.extend(hits);
                 last_used = index + 1;
                 gap = 0;
             } else {
@@ -2881,6 +2880,49 @@ fn script_of(known: &Known) -> Script {
     }
 }
 
+/// Write `bytes` to `path` by creating a sibling temp file, syncing it, and
+/// renaming it over the destination. On Unix the file mode is 0600.
+fn write_wallet_file(path: &Path, bytes: &[u8]) -> Result<(), WalletError> {
+    let tmp = path.with_extension("json.tmp");
+    let write = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&tmp)
+            .map_err(|e| WalletError::Message(e.to_string()))?;
+        file.write_all(bytes)
+            .map_err(|e| WalletError::Message(e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| WalletError::Message(e.to_string()))?;
+        Ok(())
+    })();
+    if let Err(err) = write {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        WalletError::Message(e.to_string())
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| WalletError::Message(e.to_string()))?;
+        if let Some(parent) = path.parent() {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn script_from_address(address: &str) -> Result<Script, WalletError> {
     let decoded = decode_address(address).map_err(|e| WalletError::Message(e.to_string()))?;
     Ok(match decoded.kind {
@@ -4618,5 +4660,51 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn save_replaces_the_wallet_file_and_keeps_owner_only_mode() {
+        let dir = std::env::temp_dir().join(format!("canary-wallet-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wallet.json");
+        let (wallet, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        wallet.save(&path).unwrap();
+        let first = std::fs::read(&path).unwrap();
+        wallet.save(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+        assert!(!dir.join("wallet.json.tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let mut loaded = Wallet::load(&path).unwrap();
+        loaded.unlock("pw").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_keeps_every_scheme_found_at_the_same_index() {
+        let (mut wallet, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        let falcon = wallet
+            .known_hd(SchemeId::Falcon512, HD_RECEIVE, 0, "receive")
+            .unwrap();
+        let mldsa = wallet
+            .known_hd(SchemeId::MlDsa65, HD_RECEIVE, 0, "receive")
+            .unwrap();
+        let mut seen = HashSet::new();
+        seen.insert(script_of(&falcon));
+        seen.insert(script_of(&mldsa));
+        wallet.set_hrp("dcanary");
+        wallet.rescan_scripts(&seen).unwrap();
+        let addresses: Vec<String> = wallet
+            .address_records()
+            .into_iter()
+            .map(|row| row.address)
+            .collect();
+        assert!(addresses.contains(&falcon.address), "{addresses:?}");
+        assert!(addresses.contains(&mldsa.address), "{addresses:?}");
     }
 }
