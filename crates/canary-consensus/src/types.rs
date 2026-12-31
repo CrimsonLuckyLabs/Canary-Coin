@@ -10,6 +10,11 @@
 //! built: the solved dimension is public in the header immediately.
 
 use crate::error::Error;
+use crate::contracts::{
+    contract_sigops, decode_contract, decode_contract_witness, encode_contract_tail,
+    encode_contract_witness, Party, PartyAuth,
+};
+use crate::tokens::{decode_token_trailer, encode_token_trailer, token_shape_ok, TokenHold, TokenOp};
 use canary_pow::find_vector;
 use canary_primitives::{
     put_bytes, put_hash, put_i64, put_u16, put_u32, put_u64, put_u8, take_bytes, take_hash,
@@ -19,7 +24,7 @@ use canary_primitives::{
 const MAX_INPUTS: usize = 4_096;
 const MAX_OUTPUTS: usize = 4_096;
 const MAX_TXS: usize = 50_000;
-const MAX_WITNESS: usize = 16_384;
+pub(crate) const MAX_WITNESS: usize = 16_384;
 const MAX_VECTOR: usize = 128;
 /// One signature check per non-empty witness.
 pub const MAX_SIGOPS: usize = 4_096;
@@ -65,6 +70,33 @@ pub enum Script {
     Honeypot {
         scheme: SchemeId,
     },
+    /// Buyer and seller lock funds. The arbiter can release or refund.
+    /// After `timeout_height` the buyer can refund. After `claim_height` the
+    /// seller can claim. Both heights are absolute block heights.
+    Escrow {
+        buyer: Party,
+        seller: Party,
+        arbiter: Party,
+        timeout_height: u32,
+        claim_height: u32,
+    },
+    /// `threshold` distinct parties from `signers` must authorize a spend.
+    /// Signers are stored in canonical encoded order, with no duplicates.
+    Multi {
+        threshold: u8,
+        signers: Vec<Party>,
+    },
+    /// Maker locks `offer_amount` of `offer_id` (zero id means CANARY feathers).
+    /// A fill pays the maker `want_amount` of `want_id` before `expiry_height`.
+    /// The maker can cancel at any time, including after expiry.
+    Swap {
+        maker: Party,
+        offer_id: Hash,
+        offer_amount: u64,
+        want_id: Hash,
+        want_amount: u64,
+        expiry_height: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +112,12 @@ pub enum Witness {
     Emergency {
         public: Vec<u8>,
         signature: Vec<u8>,
+    },
+    /// Signatures for an escrow, multisig, or swap input. A swap fill carries
+    /// no signatures: the payment in the same transaction is the authorization.
+    Contract {
+        action: u8,
+        auths: Vec<PartyAuth>,
     },
 }
 
@@ -125,6 +163,17 @@ pub struct Tx {
     /// Coinbase-only extra. Included in the txid so a miner can grind it.
     /// Non-coinbase transactions must set this to zero.
     pub extra: u64,
+    /// Parallel to `outputs` on version 2. Empty on version 1.
+    pub output_tokens: Vec<Option<TokenHold>>,
+    /// Version 1 stores [`TokenOp::Transfer`] and carries no tokens.
+    pub token_op: TokenOp,
+}
+
+impl Tx {
+    /// Token hold on output `vout`, if this transaction placed one there.
+    pub fn output_token(&self, vout: usize) -> Option<&TokenHold> {
+        self.output_tokens.get(vout).and_then(|hold| hold.as_ref())
+    }
 }
 
 impl Tx {
@@ -357,6 +406,8 @@ pub fn witness_commitment(txs: &[Tx]) -> Hash {
 }
 
 /// Commitment to a UTXO set. Entries are sorted by txid, then vout.
+/// Used for every block until the token upgrade. Token holds are not part of
+/// this hash, so history before the upgrade keeps the same roots.
 pub fn utxo_commitment(entries: &[(Hash, u32, u64, &Script, u64, bool)]) -> Hash {
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by(|&i, &j| {
@@ -378,12 +429,46 @@ pub fn utxo_commitment(entries: &[(Hash, u32, u64, &Script, u64, bool)]) -> Hash
     Hash::sha3(b"canary-utxo-v1", &[&buf])
 }
 
+/// UTXO commitment from the token upgrade onward. Each entry also commits to
+/// its token hold, so a miner cannot change a token amount without changing
+/// the header root.
+pub fn utxo_commitment_v2(
+    entries: &[(Hash, u32, u64, &Script, u64, bool, Option<&TokenHold>)],
+) -> Hash {
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|&i, &j| {
+        entries[i]
+            .0
+            .cmp(&entries[j].0)
+            .then(entries[i].1.cmp(&entries[j].1))
+    });
+    let mut buf = Vec::new();
+    for i in order {
+        let (txid, vout, value, script, height, coinbase, token) = entries[i];
+        put_hash(&mut buf, &txid);
+        put_u32(&mut buf, vout);
+        put_u64(&mut buf, value);
+        encode_script(script, &mut buf);
+        put_u64(&mut buf, height);
+        put_u8(&mut buf, u8::from(coinbase));
+        match token {
+            None => put_u8(&mut buf, 0),
+            Some(hold) => {
+                put_u8(&mut buf, 1);
+                put_hash(&mut buf, &hold.id);
+                put_u64(&mut buf, hold.amount);
+            }
+        }
+    }
+    Hash::sha3(b"canary-utxo-v2", &[&buf])
+}
+
 /// Non-empty witnesses. Consensus rejects a block with more than [`MAX_SIGOPS`].
 pub fn sigop_count(txs: &[Tx]) -> usize {
     txs.iter()
         .flat_map(|tx| tx.inputs.iter())
-        .filter(|input| !matches!(input.witness, Witness::Empty))
-        .count()
+        .map(|input| contract_sigops(&input.witness))
+        .sum()
 }
 
 impl Script {
@@ -392,6 +477,16 @@ impl Script {
         let mut out = Vec::new();
         encode_script(self, &mut out);
         out
+    }
+
+    /// Decode one script and reject leftover bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let mut input = bytes;
+        let script = decode_script(&mut input)?;
+        if !input.is_empty() {
+            return Err(Error::Codec);
+        }
+        Ok(script)
     }
 }
 
@@ -424,6 +519,9 @@ fn encode_script(script: &Script, out: &mut Vec<u8>) {
         Script::Honeypot { scheme } => {
             put_u8(out, 5);
             put_u8(out, *scheme as u8);
+        }
+        other => {
+            let _ = encode_contract_tail(other, out);
         }
     }
 }
@@ -464,6 +562,7 @@ fn decode_script(input: &mut &[u8]) -> Result<Script, Error> {
                 SchemeId::from_u8(take_u8(input).map_err(|_| Error::Codec)?).ok_or(Error::Codec)?;
             Ok(Script::Honeypot { scheme })
         }
+        tag @ 6..=8 => decode_contract(tag, input),
         _ => Err(Error::Codec),
     }
 }
@@ -486,6 +585,7 @@ fn encode_witness(w: &Witness, out: &mut Vec<u8>) {
             put_bytes(out, public);
             put_bytes(out, signature);
         }
+        Witness::Contract { action, auths } => encode_contract_witness(*action, auths, out),
     }
 }
 
@@ -505,6 +605,7 @@ fn decode_witness(input: &mut &[u8]) -> Result<Witness, Error> {
             public: take_bytes(input, MAX_WITNESS).map_err(|_| Error::Codec)?,
             signature: take_bytes(input, MAX_WITNESS).map_err(|_| Error::Codec)?,
         }),
+        3 => decode_contract_witness(input),
         _ => Err(Error::Codec),
     }
 }
@@ -527,6 +628,9 @@ fn encode_tx(tx: &Tx, witness: bool, out: &mut Vec<u8>) {
     }
     put_u32(out, tx.lock_time);
     put_u64(out, tx.extra);
+    if tx.version == 2 {
+        encode_token_trailer(tx, out);
+    }
 }
 
 fn decode_tx(input: &mut &[u8]) -> Result<Tx, Error> {
@@ -563,16 +667,29 @@ fn decode_tx(input: &mut &[u8]) -> Result<Tx, Error> {
     }
     let lock_time = take_u32(input).map_err(|_| Error::Codec)?;
     let extra = take_u64(input).map_err(|_| Error::Codec)?;
+    let (output_tokens, token_op) = if version == 1 {
+        (Vec::new(), TokenOp::Transfer)
+    } else if version == 2 {
+        decode_token_trailer(input, outputs.len())?
+    } else {
+        return Err(Error::Codec);
+    };
     if start - input.len() > MAX_TX_BYTES {
         return Err(Error::Codec);
     }
-    Ok(Tx {
+    let tx = Tx {
         version,
         inputs,
         outputs,
         lock_time,
         extra,
-    })
+        output_tokens,
+        token_op,
+    };
+    if !token_shape_ok(&tx) {
+        return Err(Error::Codec);
+    }
+    Ok(tx)
 }
 
 fn encode_header(h: &Header, with_vector: bool, out: &mut Vec<u8>) {

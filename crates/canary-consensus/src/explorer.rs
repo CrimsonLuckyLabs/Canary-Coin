@@ -463,7 +463,8 @@ impl Chain {
         for (_, entry) in self.unspent(&script) {
             feathers = feathers.saturating_add(entry.value);
             outputs = outputs.saturating_add(1);
-            if output_spendable(&entry, next, maturity) {
+            // Carrier CANARY on a token output can move only with those tokens.
+            if output_spendable(&entry, next, maturity) && entry.token.is_none() {
                 spendable = spendable.saturating_add(entry.value);
             }
         }
@@ -473,6 +474,26 @@ impl Chain {
             spendable,
             outputs,
         })
+    }
+
+    /// Token balances for one address script. Capped so a lookup stays bounded.
+    pub fn address_tokens(&self, script: &Script) -> Vec<(crate::tokens::TokenRecord, u64)> {
+        let mut totals: HashMap<Hash, u64> = HashMap::new();
+        for (_, entry) in self.unspent(script) {
+            if let Some(hold) = entry.token {
+                let slot = totals.entry(hold.id).or_insert(0);
+                *slot = slot.checked_add(hold.amount).unwrap_or(u64::MAX);
+            }
+        }
+        let mut out = Vec::new();
+        for (id, amount) in totals {
+            if let Some(record) = self.token(&id) {
+                out.push((record.clone(), amount));
+            }
+        }
+        out.sort_by(|a, b| a.0.ticker.cmp(&b.0.ticker).then(a.0.id.cmp(&b.0.id)));
+        out.truncate(64);
+        out
     }
 
     /// Confirmed sends, receives, and coinbase payouts for `raw`.
@@ -981,6 +1002,9 @@ fn classify(
             supply.burned = supply.burned.saturating_add(entry.value);
         }
         Script::Honeypot { .. } => add_spendable(supply, entry, next, maturity),
+        Script::Escrow { .. } | Script::Multi { .. } | Script::Swap { .. } => {
+            add_spendable(supply, entry, next, maturity);
+        }
         Script::PayToKey { .. } | Script::Vault { .. } => {
             add_spendable(supply, entry, next, maturity);
             if let Some(address) = script_address(chain.params().hrp, &entry.script) {
