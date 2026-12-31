@@ -14,7 +14,7 @@ Median time past is the median timestamp of the parent and up to ten ancestors. 
 
 A reorg can replace the tip with another branch. If that branch's median time past is still below the scheduled time, the new rules are off again on that tip. After a restart, a node replays the stored chain and derives the same result from the median time past. It does not store a separate activation flag.
 
-`getblockchaininfo` reports `mediantime`, `tokens_active`, `tokens_activation_mtp_ms`, `contracts_active`, and `contracts_activation_mtp_ms`.
+`getblockchaininfo` reports `mediantime`, `tokens_active`, `tokens_activation_mtp_ms`, `contracts_active`, `contracts_activation_mtp_ms`, `ladder_active`, and `ladder_activation_mtp_ms`.
 
 ## What changes at the switch
 
@@ -23,12 +23,13 @@ A reorg can replace the tip with another branch. If that branch's median time pa
 - The header UTXO root switches from `canary-utxo-v1` to `canary-utxo-v2`, even in a block that contains no token transaction. An old node rejects that block.
 - Existing CANARY outputs, version 1 payments, and the CANARY supply stay valid. A version 1 payment still cannot spend an output that holds tokens.
 - Before the switch, an upgraded node rejects version 2 transactions and contract scripts. An old node cannot decode those encodings at all.
+- Ladder: a tripped scheme can be spent with the backup key even when that scheme is not the active one. The coinbase stops paying the honeypot bounty to a tripped scheme and pays the next untripped scheme, or the bounty treasury if none remain. When the migration window ends, the ladder skips a rung that is already tripped. Before the switch, those three rules stay as they were.
 
 CHIRPS20 rules are in [TOKENS.md](TOKENS.md). Contract rules are in [CONTRACTS.md](CONTRACTS.md).
 
 ## Node operators
 
-1. Install a build that contains this upgrade before 14 January 2027. Confirm `getblockchaininfo` shows `tokens_activation_mtp_ms` and `contracts_activation_mtp_ms` equal to `1799928000000`.
+1. Install a build that contains this upgrade before 14 January 2027. Confirm `getblockchaininfo` shows `tokens_activation_mtp_ms`, `contracts_activation_mtp_ms`, and `ladder_activation_mtp_ms` equal to `1799928000000`.
 2. Keep the node running across the switch. No manual flag turns the rules on.
 3. Watch `mediantime`. The new rules apply to the next block only after that median reaches the scheduled time.
 4. An old node will fall off the chain at the first block whose parent median time past is at least the scheduled time, because that block's UTXO root uses the new commitment.
