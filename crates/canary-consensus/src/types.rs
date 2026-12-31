@@ -286,7 +286,9 @@ impl Block {
         if n > MAX_TXS || n as u32 != header.tx_count {
             return Err(Error::Codec);
         }
-        let mut txs = Vec::with_capacity(n);
+        // Do not reserve `n` slots up front. `n` is untrusted and can be
+        // 50,000 while the remaining bytes are only a few dozen.
+        let mut txs = Vec::new();
         for _ in 0..n {
             txs.push(decode_tx(&mut input)?);
         }
@@ -534,7 +536,7 @@ fn decode_tx(input: &mut &[u8]) -> Result<Tx, Error> {
     if n_in > MAX_INPUTS {
         return Err(Error::Codec);
     }
-    let mut inputs = Vec::with_capacity(n_in);
+    let mut inputs = Vec::new();
     for _ in 0..n_in {
         let prev = OutPoint {
             txid: take_hash(input).map_err(|_| Error::Codec)?,
@@ -552,7 +554,7 @@ fn decode_tx(input: &mut &[u8]) -> Result<Tx, Error> {
     if n_out > MAX_OUTPUTS {
         return Err(Error::Codec);
     }
-    let mut outputs = Vec::with_capacity(n_out);
+    let mut outputs = Vec::new();
     for _ in 0..n_out {
         outputs.push(TxOut {
             value: take_u64(input).map_err(|_| Error::Codec)?,
@@ -649,5 +651,19 @@ mod fuzz {
             let _ = Block::decode(&bytes);
             let _ = Block::decode_header(&bytes);
         }
+    }
+
+    #[test]
+    fn a_huge_tx_count_does_not_decode_as_a_block() {
+        let mut bytes = vec![0u8; 200];
+        // version, network, prev, merkle, tx_count = 50_000, then a short tail.
+        bytes[0..4].copy_from_slice(&1u32.to_le_bytes());
+        let count_at = 4 + 4 + 32 + 32;
+        bytes[count_at..count_at + 4].copy_from_slice(&50_000u32.to_le_bytes());
+        assert!(Block::decode(&bytes).is_err());
+        let mut huge_inputs = Vec::new();
+        huge_inputs.extend_from_slice(&1u32.to_le_bytes());
+        huge_inputs.extend_from_slice(&4_096u32.to_le_bytes());
+        assert!(Tx::decode(&huge_inputs).is_err());
     }
 }

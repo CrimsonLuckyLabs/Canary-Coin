@@ -2068,3 +2068,134 @@ fn asert_retune_on_a_mined_chain_with_a_side_branch() {
         "branch anchor {branch_anchor}"
     );
 }
+
+#[test]
+fn mainnet_pins_settled_checkpoints() {
+    let params = NetworkParams::mainnet_draft();
+    let heights: Vec<u64> = params
+        .checkpoints
+        .iter()
+        .map(|(height, _)| *height)
+        .collect();
+    assert_eq!(heights, vec![1, 10_000, 20_000, 29_000]);
+    for (_, hash) in &params.checkpoints {
+        assert!(!hash.is_zero());
+    }
+    assert!(NetworkParams::devnet().checkpoints.is_empty());
+    assert!(NetworkParams::testnet().checkpoints.is_empty());
+}
+
+#[test]
+fn an_over_depth_reorg_leaves_the_tip_untouched() {
+    let payout = Script::PayToKey {
+        scheme: SchemeId::Falcon512,
+        pk_hash: Hash::zero(),
+        backup_hash: Hash::zero(),
+    };
+    let mut chain = Chain::open(NetworkParams::devnet());
+    for extra in 1..=3 {
+        let block = mine_to(&chain, payout.clone(), extra, vec![]);
+        apply(&mut chain, block);
+    }
+    let tip = chain.tip();
+    let height = chain.height();
+    let work = chain.tip_work();
+    chain.set_reorg_limit(1);
+
+    let mut rival = Chain::open(NetworkParams::devnet());
+    for extra in 10..14 {
+        let block = mine_to(&rival, payout.clone(), extra, vec![]);
+        apply(&mut rival, block);
+    }
+    for hash in rival.canon_hashes().iter().skip(1) {
+        let block = rival.block(hash).unwrap().clone();
+        let _ = chain.consider(block, rival.tip_time());
+    }
+    assert_eq!(chain.tip(), tip);
+    assert_eq!(chain.height(), height);
+    assert_eq!(chain.tip_work(), work);
+}
+
+#[test]
+fn a_failed_reorg_rolls_back_when_old_blocks_are_newer_than_now() {
+    let payout = Script::PayToKey {
+        scheme: SchemeId::Falcon512,
+        pk_hash: Hash::zero(),
+        backup_hash: Hash::zero(),
+    };
+    let mut chain = Chain::open(NetworkParams::devnet());
+    for extra in 1..=3 {
+        let block = mine_to(&chain, payout.clone(), extra, vec![]);
+        apply(&mut chain, block);
+    }
+    let tip = chain.tip();
+    let height = chain.height();
+    let balance = chain.balance(&payout);
+
+    let mut rival = Chain::open(NetworkParams::devnet());
+    for extra in 20..24 {
+        let block = mine_to(&rival, payout.clone(), extra, vec![]);
+        apply(&mut rival, block);
+    }
+    for hash in rival.canon_hashes().iter().skip(1).take(3) {
+        let block = rival.block(hash).unwrap().clone();
+        chain.consider(block, chain.tip_time()).unwrap();
+    }
+    let mut bad = rival.block(&rival.tip()).unwrap().clone();
+    bad.txs[0].outputs[0].value = 1;
+    let txids: Vec<Hash> = bad.txs.iter().map(Tx::txid).collect();
+    bad.header.merkle = merkle_root(&txids);
+    bad.header.witness_root = witness_commitment(&bad.txs);
+    bad.header.vector.clear();
+    assert!(bad.header.try_seal(10_000), "re-seal the edited rival tip");
+    chain.remember_side_for_test(bad.clone());
+
+    // `now` is earlier than every honest tip block. Rollback must still
+    // reconnect those blocks.
+    let stale_now = 1;
+    let err = chain.reorg_to_for_test(bad.hash(), stale_now).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Time
+                | Error::Coinbase
+                | Error::Tx
+                | Error::Message(_)
+                | Error::Witness
+                | Error::Pow
+        ),
+        "unexpected reorg error: {err:?}"
+    );
+    assert_eq!(chain.tip(), tip);
+    assert_eq!(chain.height(), height);
+    assert_eq!(chain.balance(&payout), balance);
+}
+
+#[test]
+fn orphan_overflow_drops_only_the_oldest_entry() {
+    let payout = Script::PayToKey {
+        scheme: SchemeId::Falcon512,
+        pk_hash: Hash::zero(),
+        backup_hash: Hash::zero(),
+    };
+    let mut chain = Chain::open(NetworkParams::devnet());
+    let mut first = None;
+    for n in 0..33u64 {
+        let mut orphan_chain = Chain::open(NetworkParams::devnet());
+        let mined = mine_to(&orphan_chain, payout.clone(), 100 + n, vec![]);
+        apply(&mut orphan_chain, mined);
+        // Point the block at a parent this chain has never seen.
+        let mut block = orphan_chain.block(&orphan_chain.tip()).unwrap().clone();
+        block.header.prev = Hash([n as u8 + 1; 32]);
+        block.header.vector.clear();
+        assert!(block.header.try_seal(10_000));
+        let hash = block.hash();
+        if first.is_none() {
+            first = Some(hash);
+        }
+        let applied = chain.consider(block, chain.tip_time().saturating_add(1_000));
+        assert_eq!(applied.unwrap().result, ApplyResult::Orphan);
+    }
+    assert_eq!(chain.orphan_len(), 32);
+    assert!(!chain.has_orphan(&first.unwrap()));
+}

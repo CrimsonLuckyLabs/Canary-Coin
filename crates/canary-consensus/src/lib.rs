@@ -11,7 +11,7 @@ mod explorer;
 mod rules;
 mod types;
 
-pub use chain::{Apply, ApplyResult, Chain, UtxoEntry};
+pub use chain::{Apply, ApplyResult, Chain, UtxoEntry, MAX_REORG_DEPTH};
 pub use error::Error;
 pub use explorer::{
     activity_of, coinbase_is_mature, estimate_hashrate, expected_hashes, lottery_odds,
