@@ -20,7 +20,7 @@ Mainnet genesis is fixed in the source. The headline is `2026-12-05 UK backs 11 
 
 A node refuses to start a network whose `launchable` flag is false. It also refuses mainnet when any honeypot public key is missing or the wrong length, and it refuses any network that has a test-only honeypot override set.
 
-Genesis time on every network is `1_735_689_600_000` milliseconds (2025-01-01 00:00:00 UTC). Genesis is assembled by the node. It is not mined: the genesis header carries an empty vector, nonce 0, and `aux` of zero. `checkpoints` is empty on every network.
+Genesis time on every network is `1_735_689_600_000` milliseconds (2025-01-01 00:00:00 UTC). Genesis is assembled by the node. It is not mined: the genesis header carries an empty vector, nonce 0, and `aux` of zero. Mainnet pins settled header hashes at heights 1, 10000, 20000, and 29000. Devnet and testnet leave `checkpoints` empty.
 
 The software is experimental.
 
@@ -103,6 +103,10 @@ Consensus accepts a zero fee. A transaction fee is input sum minus output sum, i
 Coinbase maturity is 1 block on devnet and 100 on testnet and mainnet. A transaction cannot spend an output created by that same transaction. A later transaction in the same block may spend an output created earlier in that block. Absolute `lock_time` is a block height; zero means unlocked. Relative locktime is not implemented.
 
 The mempool accepts a transaction whose inputs are already in a block or already in the pool. Ancestor chains are capped at 25 transactions. The pool is limited to 4,096 transactions or 8 MB. Two pool transactions cannot spend the same output; the first accepted transaction is kept. Encoded size above `MAX_TX_BYTES` (100_000) is refused.
+
+CHIRPS20 is the native fungible token standard. It is a hard fork specified in [TOKENS.md](TOKENS.md). Mainnet and testnet set `tokens_activation_mtp_ms` to `1_799_928_000_000` (2027-01-14 12:00:00 UTC). A block may carry version 2 transactions when its parent's median time past is at least that value. After that switch the UTXO commitment is `canary-utxo-v2`. Devnet leaves the activation unset. Tests may set the activation to `Some(0)`. Token identity is a hash, supply is fixed at issue, and a version 1 transaction cannot spend an output that holds tokens.
+
+Built-in contracts are the same hard fork, specified in [CONTRACTS.md](CONTRACTS.md). Mainnet and testnet set `contracts_activation_mtp_ms` to the same median time past. Devnet leaves it unset. The contracts are escrow, M-of-N payments, and atomic swaps. They are fixed scripts, not a virtual machine. The switch, and the steps for operators, are in [UPGRADE.md](UPGRADE.md).
 
 ## Honeypot and canary trigger
 

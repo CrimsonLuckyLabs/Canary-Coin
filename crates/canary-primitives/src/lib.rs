@@ -108,6 +108,22 @@ impl Hash {
         self.0 == [0u8; 32]
     }
 
+    /// Parse 64 lowercase or uppercase hex digits. Any other length or
+    /// character is rejected.
+    pub fn from_hex(text: &str) -> Option<Self> {
+        if text.len() != 64 {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        let bytes = text.as_bytes();
+        for i in 0..32 {
+            let hi = hex_nibble(bytes[i * 2])?;
+            let lo = hex_nibble(bytes[i * 2 + 1])?;
+            out[i] = (hi << 4) | lo;
+        }
+        Some(Self(out))
+    }
+
     /// Strict big-endian comparison. Array order matches integer order.
     pub fn below_target(self, target: &Hash) -> bool {
         self.0 < target.0
@@ -138,6 +154,15 @@ impl fmt::Debug for Hash {
 impl fmt::Display for Hash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self, f)
+    }
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -298,5 +323,14 @@ mod tests {
         assert!(low.below_target(&high));
         assert!(!high.below_target(&low));
         assert!(!high.below_target(&high));
+    }
+
+    #[test]
+    fn hash_from_hex_roundtrip() {
+        let text = "000ea1071bfeedacf50430b84b5eaa0709a5973d55157f1a1986c0312c6a4858";
+        let hash = Hash::from_hex(text).unwrap();
+        assert_eq!(hash.to_string(), text);
+        assert!(Hash::from_hex("00").is_none());
+        assert!(Hash::from_hex(&"g".repeat(64)).is_none());
     }
 }

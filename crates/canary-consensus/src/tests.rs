@@ -83,6 +83,8 @@ fn pay(
         outputs,
         lock_time: 0,
         extra: 0,
+        output_tokens: Vec::new(),
+        token_op: TokenOp::Transfer,
     };
     let msg = sighash(&chain.genesis(), &tx, 0, entry.value, &entry.script);
     if emergency {
@@ -607,6 +609,8 @@ fn txid_ignores_the_witness() {
         }],
         lock_time: 0,
         extra: 0,
+        output_tokens: Vec::new(),
+        token_op: TokenOp::Transfer,
     };
     let id = tx.txid();
     tx.inputs[0].witness = Witness::Empty;
@@ -843,6 +847,8 @@ fn null_genesis_output_cannot_be_spent() {
         }],
         lock_time: 0,
         extra: 0,
+        output_tokens: Vec::new(),
+        token_op: TokenOp::Transfer,
     };
     let _ = tx.txid();
     let block = {
@@ -2067,4 +2073,316 @@ fn asert_retune_on_a_mined_chain_with_a_side_branch() {
         branch_anchor > 30 && branch_anchor != 45,
         "branch anchor {branch_anchor}"
     );
+}
+
+#[test]
+fn mainnet_pins_settled_checkpoints() {
+    let params = NetworkParams::mainnet_draft();
+    let heights: Vec<u64> = params
+        .checkpoints
+        .iter()
+        .map(|(height, _)| *height)
+        .collect();
+    assert_eq!(heights, vec![1, 10_000, 20_000, 29_000]);
+    for (_, hash) in &params.checkpoints {
+        assert!(!hash.is_zero());
+    }
+    assert!(NetworkParams::devnet().checkpoints.is_empty());
+    assert!(NetworkParams::testnet().checkpoints.is_empty());
+}
+
+#[test]
+fn an_over_depth_reorg_leaves_the_tip_untouched() {
+    let payout = Script::PayToKey {
+        scheme: SchemeId::Falcon512,
+        pk_hash: Hash::zero(),
+        backup_hash: Hash::zero(),
+    };
+    let mut chain = Chain::open(NetworkParams::devnet());
+    for extra in 1..=3 {
+        let block = mine_to(&chain, payout.clone(), extra, vec![]);
+        apply(&mut chain, block);
+    }
+    let tip = chain.tip();
+    let height = chain.height();
+    let work = chain.tip_work();
+    chain.set_reorg_limit(1);
+
+    let mut rival = Chain::open(NetworkParams::devnet());
+    for extra in 10..14 {
+        let block = mine_to(&rival, payout.clone(), extra, vec![]);
+        apply(&mut rival, block);
+    }
+    for hash in rival.canon_hashes().iter().skip(1) {
+        let block = rival.block(hash).unwrap().clone();
+        let _ = chain.consider(block, rival.tip_time());
+    }
+    assert_eq!(chain.tip(), tip);
+    assert_eq!(chain.height(), height);
+    assert_eq!(chain.tip_work(), work);
+}
+
+#[test]
+fn a_failed_reorg_rolls_back_when_old_blocks_are_newer_than_now() {
+    let payout = Script::PayToKey {
+        scheme: SchemeId::Falcon512,
+        pk_hash: Hash::zero(),
+        backup_hash: Hash::zero(),
+    };
+    let mut chain = Chain::open(NetworkParams::devnet());
+    for extra in 1..=3 {
+        let block = mine_to(&chain, payout.clone(), extra, vec![]);
+        apply(&mut chain, block);
+    }
+    let tip = chain.tip();
+    let height = chain.height();
+    let balance = chain.balance(&payout);
+
+    let mut rival = Chain::open(NetworkParams::devnet());
+    for extra in 20..24 {
+        let block = mine_to(&rival, payout.clone(), extra, vec![]);
+        apply(&mut rival, block);
+    }
+    for hash in rival.canon_hashes().iter().skip(1).take(3) {
+        let block = rival.block(hash).unwrap().clone();
+        chain.consider(block, chain.tip_time()).unwrap();
+    }
+    let mut bad = rival.block(&rival.tip()).unwrap().clone();
+    bad.txs[0].outputs[0].value = 1;
+    let txids: Vec<Hash> = bad.txs.iter().map(Tx::txid).collect();
+    bad.header.merkle = merkle_root(&txids);
+    bad.header.witness_root = witness_commitment(&bad.txs);
+    bad.header.vector.clear();
+    assert!(bad.header.try_seal(10_000), "re-seal the edited rival tip");
+    chain.remember_side_for_test(bad.clone());
+
+    // `now` is earlier than every honest tip block. Rollback must still
+    // reconnect those blocks.
+    let stale_now = 1;
+    let err = chain.reorg_to_for_test(bad.hash(), stale_now).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Time
+                | Error::Coinbase
+                | Error::Tx
+                | Error::Message(_)
+                | Error::Witness
+                | Error::Pow
+        ),
+        "unexpected reorg error: {err:?}"
+    );
+    assert_eq!(chain.tip(), tip);
+    assert_eq!(chain.height(), height);
+    assert_eq!(chain.balance(&payout), balance);
+}
+
+#[test]
+fn orphan_overflow_drops_only_the_oldest_entry() {
+    let payout = Script::PayToKey {
+        scheme: SchemeId::Falcon512,
+        pk_hash: Hash::zero(),
+        backup_hash: Hash::zero(),
+    };
+    let mut chain = Chain::open(NetworkParams::devnet());
+    let mut first = None;
+    for n in 0..33u64 {
+        let mut orphan_chain = Chain::open(NetworkParams::devnet());
+        let mined = mine_to(&orphan_chain, payout.clone(), 100 + n, vec![]);
+        apply(&mut orphan_chain, mined);
+        // Point the block at a parent this chain has never seen.
+        let mut block = orphan_chain.block(&orphan_chain.tip()).unwrap().clone();
+        block.header.prev = Hash([n as u8 + 1; 32]);
+        block.header.vector.clear();
+        assert!(block.header.try_seal(10_000));
+        let hash = block.hash();
+        if first.is_none() {
+            first = Some(hash);
+        }
+        let applied = chain.consider(block, chain.tip_time().saturating_add(1_000));
+        assert_eq!(applied.unwrap().result, ApplyResult::Orphan);
+    }
+    assert_eq!(chain.orphan_len(), 32);
+    assert!(!chain.has_orphan(&first.unwrap()));
+}
+
+fn apply_mined(chain: &mut Chain, payout: Script, extra: u64, txs: Vec<Tx>) {
+    let block = mine_to(chain, payout, extra, txs);
+    apply(chain, block);
+}
+
+fn mature_falcon(chain: &Chain, wallet: &Wallet) -> (OutPoint, UtxoEntry) {
+    chain
+        .unspent(&wallet.script())
+        .into_iter()
+        .find(|(_, entry)| {
+            !entry.coinbase
+                || chain.height().saturating_sub(entry.height) >= chain.params().coinbase_maturity
+        })
+        .expect("mature falcon output")
+}
+
+fn fund_honeypot(chain: &mut Chain, wallet: &Wallet, scheme: SchemeId, extra: u64) {
+    let (prev, entry) = mature_falcon(chain, wallet);
+    let fund = pay(
+        chain,
+        &wallet.falcon,
+        prev,
+        &entry,
+        vec![TxOut {
+            value: entry.value,
+            script: Script::Honeypot { scheme },
+        }],
+        false,
+    );
+    apply_mined(chain, wallet.script(), extra, vec![fund]);
+}
+
+fn trip_scheme(chain: &mut Chain, scheme: SchemeId, payout: Script, extra: u64) {
+    let honeypot = canary_crypto::honeypot_test_keypair(chain.params().network_id, scheme).unwrap();
+    let pot_script = Script::Honeypot { scheme };
+    let (pot_prev, pot_entry) = chain.unspent(&pot_script)[0].clone();
+    let spend = pay(
+        chain,
+        &honeypot,
+        pot_prev,
+        &pot_entry,
+        vec![TxOut {
+            value: pot_entry.value,
+            script: payout.clone(),
+        }],
+        false,
+    );
+    apply_mined(chain, payout, extra, vec![spend]);
+}
+
+fn trip_later_scheme(chain: &mut Chain, wallet: &Wallet, scheme: SchemeId, extra: u64) {
+    fund_honeypot(chain, wallet, scheme, extra);
+    trip_scheme(chain, scheme, wallet.script(), extra + 1);
+}
+
+#[test]
+fn ladder_rules_stay_off_until_the_scheduled_median_time() {
+    assert_eq!(
+        NetworkParams::mainnet_draft().ladder_activation_mtp_ms,
+        Some(TOKEN_CONTRACT_ACTIVATION_MTP_MS)
+    );
+    assert_eq!(
+        NetworkParams::testnet().ladder_activation_mtp_ms,
+        Some(TOKEN_CONTRACT_ACTIVATION_MTP_MS)
+    );
+    assert!(NetworkParams::devnet().ladder_activation_mtp_ms.is_none());
+
+    let wallet = Wallet::new(21);
+    let mut chain = Chain::open(NetworkParams::devnet());
+    apply_mined(&mut chain, wallet.script(), 0, vec![]);
+    apply_mined(&mut chain, wallet.mldsa_script(), 1, vec![]);
+    trip_later_scheme(&mut chain, &wallet, SchemeId::MlDsa65, 2);
+    assert!(chain.canary().tripped[SchemeId::MlDsa65 as u8 as usize]);
+    assert_eq!(chain.canary().active, SchemeId::Falcon512);
+    let (prev, entry) = chain
+        .unspent(&wallet.mldsa_script())
+        .into_iter()
+        .find(|(_, item)| item.height == 2)
+        .unwrap();
+    let emergency = pay(
+        &chain,
+        &wallet.backup,
+        prev,
+        &entry,
+        vec![TxOut {
+            value: entry.value,
+            script: wallet.script(),
+        }],
+        true,
+    );
+    assert_eq!(
+        chain.mine(wallet.script(), 4, stamp(&chain), vec![emergency], 8),
+        Err(Error::Witness)
+    );
+
+    let falcon = Wallet::new(22);
+    let mut tripped = Chain::open(NetworkParams::devnet());
+    apply_mined(&mut tripped, falcon.script(), 0, vec![]);
+    trip_scheme(&mut tripped, SchemeId::Falcon512, falcon.script(), 1);
+    let next = mine_to(&tripped, falcon.script(), 2, vec![]);
+    assert_eq!(
+        next.txs[0].outputs[1].script,
+        Script::Honeypot {
+            scheme: SchemeId::Falcon512,
+        }
+    );
+}
+
+#[test]
+fn ladder_allows_a_backup_spend_of_a_tripped_scheme_that_is_not_active() {
+    let wallet = Wallet::new(23);
+    let mut params = NetworkParams::devnet();
+    params.ladder_activation_mtp_ms = Some(0);
+    let mut chain = Chain::open(params);
+    apply_mined(&mut chain, wallet.script(), 0, vec![]);
+    apply_mined(&mut chain, wallet.mldsa_script(), 1, vec![]);
+    trip_later_scheme(&mut chain, &wallet, SchemeId::MlDsa65, 2);
+    assert!(chain.ladder_active());
+    assert_eq!(chain.canary().active, SchemeId::Falcon512);
+    let (prev, entry) = chain
+        .unspent(&wallet.mldsa_script())
+        .into_iter()
+        .find(|(_, item)| item.height == 2)
+        .unwrap();
+    let primary = pay(
+        &chain,
+        &wallet.mldsa,
+        prev.clone(),
+        &entry,
+        vec![TxOut {
+            value: entry.value,
+            script: wallet.script(),
+        }],
+        false,
+    );
+    assert_eq!(
+        chain.mine(wallet.script(), 4, stamp(&chain), vec![primary], 8),
+        Err(Error::Witness)
+    );
+    let emergency = pay(
+        &chain,
+        &wallet.backup,
+        prev,
+        &entry,
+        vec![TxOut {
+            value: entry.value,
+            script: wallet.script(),
+        }],
+        true,
+    );
+    apply_mined(&mut chain, wallet.script(), 5, vec![emergency]);
+}
+
+#[test]
+fn ladder_moves_the_bounty_off_a_tripped_scheme_and_skips_that_rung() {
+    let wallet = Wallet::new(24);
+    let mut params = NetworkParams::devnet();
+    params.ladder_activation_mtp_ms = Some(0);
+    params.migration_window = 2;
+    let mut chain = Chain::open(params);
+    apply_mined(&mut chain, wallet.script(), 0, vec![]);
+    apply_mined(&mut chain, wallet.script(), 1, vec![]);
+    trip_later_scheme(&mut chain, &wallet, SchemeId::MlDsa65, 2);
+    trip_scheme(&mut chain, SchemeId::Falcon512, wallet.script(), 4);
+    let bounty = mine_to(&chain, wallet.script(), 5, vec![]);
+    assert_eq!(
+        bounty.txs[0].outputs[1].script,
+        Script::Honeypot {
+            scheme: SchemeId::Falcon1024,
+        }
+    );
+    apply(&mut chain, bounty);
+    let deadline = chain.canary().migration_deadline.unwrap();
+    while chain.height() < deadline {
+        let extra = 10 + chain.height();
+        apply_mined(&mut chain, wallet.script(), extra, vec![]);
+    }
+    assert!(chain.canary().disabled[SchemeId::Falcon512 as u8 as usize]);
+    assert_eq!(chain.canary().active, SchemeId::Falcon1024);
 }

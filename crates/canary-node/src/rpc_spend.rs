@@ -416,6 +416,8 @@ fn create_raw(
             .collect(),
         lock_time: lock_time as u32,
         extra: 0,
+        output_tokens: Vec::new(),
+        token_op: canary_consensus::TokenOp::Transfer,
     };
     Ok(json!(hex::encode(tx.encode())))
 }

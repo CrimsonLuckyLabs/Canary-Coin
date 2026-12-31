@@ -8,6 +8,8 @@ Signatures start on Falcon-512. If that scheme ever weakens, the network can mov
 
 This software is experimental. Read [docs/SECURITY.md](docs/SECURITY.md) and [docs/WHITEPAPER.md](docs/WHITEPAPER.md) before relying on it.
 
+CHIRPS20, the native fungible token standard, is specified in [docs/TOKENS.md](docs/TOKENS.md). Built-in escrow, multisig, and swaps are specified in [docs/CONTRACTS.md](docs/CONTRACTS.md). Mainnet and testnet activate both when a block's parent median time past reaches 12:00 UTC on 14 January 2027. See [docs/UPGRADE.md](docs/UPGRADE.md). An ordinary CANARY payment cannot spend a token output. No commercial hardware wallet signs Canary. Air-gapped signing is specified in [docs/OFFLINE.md](docs/OFFLINE.md).
+
 ## Desktop app
 
 Prebuilt installers, when published, are on the GitHub Releases page:
@@ -61,6 +63,10 @@ canary wallet addresses --datadir .canary
 canary wallet balance --datadir .canary
 canary wallet send <address> 1.25 --scheme falcon-512 --datadir .canary
 canary wallet migrate --datadir .canary
+canary wallet tokens --datadir .canary
+canary wallet issue-token "Blue Jay" JAY 1000 --datadir .canary
+canary wallet send-token <token-id> <address> 10 --datadir .canary
+canary wallet burn-token <token-id> 1 --datadir .canary
 ```
 
 `--scheme` is required when the wallet holds coins on more than one ladder scheme. One transaction cannot mix schemes.
@@ -84,12 +90,12 @@ RPC stays on `127.0.0.1`. The node writes `datadir/rpc.cookie`. CLI commands rea
 A desktop or home node keeps at most 16 peers, and at most 8 inbound connections from one remote IP. Raise those caps on a public seed:
 
 ```bash
-canary node --network mainnet --datadir .canary --listen-public --max-peers 256 --max-peers-per-ip 256
+canary node --network mainnet --datadir .canary --listen-public --max-peers 256 --max-peers-per-ip 32
 ```
 
-`--max-peers-per-ip` defaults to 8. The seed image in `deploy/seed-entrypoint.sh` passes `--max-peers 256` and `--max-peers-per-ip 256` when the binary supports those flags. Railway's TCP proxy does not preserve client source IPs, so every inbound peer on a seed can appear from one proxy address; matching the per-IP cap to `--max-peers` keeps that proxy from exhausting the default 8-per-IP limit. `CANARY_MAX_PEERS` and `CANARY_MAX_PEERS_PER_IP` override the seed defaults. An older binary without those flags still starts.
+`--max-peers-per-ip` defaults to 8. The seed image in `deploy/seed-entrypoint.sh` passes `--max-peers 256` and `--max-peers-per-ip 32` when the binary supports those flags. A proxy that hides client source IPs can make every inbound peer appear from one address; raise `CANARY_MAX_PEERS_PER_IP` in that case. `CANARY_MAX_PEERS` and `CANARY_MAX_PEERS_PER_IP` override the seed defaults. An older binary without those flags still starts. A node keeps some outbound slots free so inbound peers cannot fill every connection.
 
-While the node is synced, it asks peers for Status every 5 seconds. Catch-up, and a new block announcement, keep the faster 400 ms loop so sync still starts promptly.
+While the node is synced, it asks peers for Status every 5 seconds. Catch-up, and a new block announcement, keep the faster 400 ms loop so sync still starts promptly. Status replies may include cumulative work. A peer that omits work is still asked for headers when its tip differs, including when that peer is shorter. After the bodies arrive, fork choice uses cumulative work. Mainnet pins settled header hashes at heights 1, 10000, 20000, and 29000.
 
 With no `--seed` and no seed file, a mainnet node dials:
 
