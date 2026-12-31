@@ -563,8 +563,17 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError
             Ok(json!(true))
         }
         "migrate" => {
-            let (txid, address, txids) = shared.migrate()?;
-            Ok(json!({"txid": txid, "address": address, "txids": txids}))
+            let report = shared.migrate()?;
+            Ok(json!({
+                "txid": report.txid,
+                "address": report.address,
+                "txids": report.txids,
+                "moved_feathers": report.moved_feathers,
+                "left_feathers": report.left_feathers,
+                "left": report.left,
+                "complete": report.complete,
+                "note": report.note,
+            }))
         }
         "getreceivingaddress" => {
             let scheme = shared.chain.lock().unwrap().healthy_scheme();

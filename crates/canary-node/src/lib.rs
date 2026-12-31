@@ -29,6 +29,20 @@ use zeroize::Zeroizing;
 /// Wallet secrets are dropped after this much time with no wallet RPC.
 pub const AUTOLOCK: Duration = Duration::from_secs(10 * 60);
 
+/// Result of one migrate call. `complete` is false when coins remain on a
+/// tripped or disabled scheme.
+#[derive(Clone, Debug)]
+pub struct MigrateReport {
+    pub txid: String,
+    pub address: String,
+    pub txids: Vec<String>,
+    pub moved_feathers: u64,
+    pub left_feathers: u64,
+    pub left: Vec<serde_json::Value>,
+    pub complete: bool,
+    pub note: String,
+}
+
 pub struct NodeConfig {
     pub datadir: PathBuf,
     /// Bind port. Zero picks a free port. The address is always 127.0.0.1.
@@ -1003,48 +1017,109 @@ impl Shared {
         (seen, height)
     }
 
-    fn migrate(&self) -> Result<(String, String, Vec<String>), String> {
+    fn migrate(&self) -> Result<MigrateReport, String> {
         self.touch();
         let mut txids = Vec::new();
+        let mut address = String::new();
+        let mut moved_feathers = 0u64;
+        let mut stopped = None;
         // One migrate transaction is capped by `MAX_TX_BYTES`. Keep building
         // batches until every sweepable output has been broadcast.
-        for _ in 0..256 {
+        for step in 0..256 {
             let skip = self.reserved();
             let built = {
                 let mut slot = self.wallet.lock().unwrap();
                 let wallet = slot.as_mut().ok_or("no wallet")?;
                 let chain = self.chain.lock().unwrap();
-                let tx = wallet.migrate(&chain, false, &skip);
+                let built = wallet.migrate(&chain, false, &skip);
                 drop(chain);
-                match tx {
-                    Ok(tx) => {
+                match built {
+                    Ok((tx, dest)) => {
                         Self::save_wallet(wallet, &self.wallet_path)?;
-                        Ok(tx)
+                        Ok((tx, dest))
                     }
                     Err(err) => Err(err.to_string()),
                 }
             };
             match built {
-                Ok(tx) => {
+                Ok((tx, dest)) => {
+                    let dest_script = canary_wallet::script_from_address(&dest).ok();
+                    if let Some(script) = dest_script {
+                        moved_feathers = moved_feathers.saturating_add(
+                            tx.outputs
+                                .iter()
+                                .filter(|output| output.script == script)
+                                .map(|output| output.value)
+                                .sum::<u64>(),
+                        );
+                    }
                     let id = self.accept_tx(tx, true)?;
                     txids.push(hex::encode(id.0));
+                    address = dest;
                 }
-                Err(err) if !txids.is_empty() && err.contains("not enough feathers") => break,
+                Err(err) if err.contains("not enough feathers") => {
+                    stopped = Some(if txids.is_empty() {
+                        "nothing moved".to_string()
+                    } else {
+                        "fee".to_string()
+                    });
+                    break;
+                }
                 Err(err) => return Err(err),
             }
+            if step == 255 {
+                stopped = Some("batch limit".to_string());
+            }
         }
-        let txid = txids
-            .last()
-            .cloned()
-            .ok_or_else(|| "not enough feathers".to_string())?;
-        let address = self
-            .wallet
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|wallet| wallet.receive_address())
-            .unwrap_or_default();
-        Ok((txid, address, txids))
+        let skip = self.reserved();
+        let left = {
+            let slot = self.wallet.lock().unwrap();
+            let wallet = slot.as_ref().ok_or("no wallet")?;
+            let chain = self.chain.lock().unwrap();
+            wallet.migrate_left(&chain, &skip)
+        };
+        if txids.is_empty() && left.is_empty() {
+            return Err("not enough feathers".to_string());
+        }
+        let mut left_rows = Vec::new();
+        let mut left_feathers = 0u64;
+        for row in left {
+            let reason = if stopped.as_deref() == Some("batch limit") && row.reason == "fee" {
+                "batch limit"
+            } else {
+                row.reason
+            };
+            left_feathers = left_feathers.saturating_add(row.feathers);
+            left_rows.push(serde_json::json!({
+                "scheme": row.scheme.to_string(),
+                "feathers": row.feathers,
+                "reason": reason,
+            }));
+        }
+        let complete = left_rows.is_empty();
+        let note = if complete {
+            format!("moved {moved_feathers} feathers")
+        } else {
+            let reasons = left_rows
+                .iter()
+                .filter_map(|row| row["reason"].as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "moved {moved_feathers} feathers; {left_feathers} feathers left behind ({reasons})"
+            )
+        };
+        let txid = txids.last().cloned().unwrap_or_default();
+        Ok(MigrateReport {
+            txid,
+            address,
+            txids,
+            moved_feathers,
+            left_feathers,
+            left: left_rows,
+            complete,
+            note,
+        })
     }
 
     fn kdf(&self) -> KdfParams {
@@ -5377,7 +5452,9 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let mut params = NetworkParams::devnet();
-        params.ladder_activation_mtp_ms = Some(params.genesis_time + params.target_spacing_ms * 24);
+        // Setup mining can add several blocks per call. Keep activation far
+        // enough out that the pre-activation spend check still runs first.
+        params.ladder_activation_mtp_ms = Some(params.genesis_time + params.target_spacing_ms * 80);
         let node = Node::start(NodeConfig {
             datadir: dir.clone(),
             rpc_port: 0,
@@ -5427,8 +5504,26 @@ mod tests {
         while !node.shared.chain.lock().unwrap().ladder_active() {
             mine_blocks(&node, 1);
         }
+        let falcon_before = ok_rpc(&node, "getbalance", json!([]))["schemes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["scheme"] == "falcon-512")
+            .and_then(|row| row["feathers"].as_u64())
+            .unwrap_or(0);
         let after = ok_rpc(&node, "migrate", json!([]));
         assert!(after["txids"].as_array().unwrap().len() >= 1, "{after}");
+        assert!(after["moved_feathers"].as_u64().unwrap_or(0) > 0, "{after}");
+        let dest = after["address"].as_str().unwrap().to_string();
+        let listed = ok_rpc(&node, "listaddresses", json!([]));
+        assert!(
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["address"] == dest),
+            "migrate destination must be saved: {after} {listed}"
+        );
         mine_blocks(&node, 1);
         let schemes = ok_rpc(&node, "getbalance", json!([]));
         let mldsa_left = schemes["schemes"]
@@ -5438,7 +5533,23 @@ mod tests {
             .find(|row| row["scheme"] == "ml-dsa-65")
             .and_then(|row| row["feathers"].as_u64())
             .unwrap_or(0);
+        let falcon_after = schemes["schemes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["scheme"] == "falcon-512")
+            .and_then(|row| row["feathers"].as_u64())
+            .unwrap_or(0);
         assert_eq!(mldsa_left, 0, "{schemes}");
+        assert!(
+            falcon_after > 0 && falcon_before > 0,
+            "healthy Falcon coins stay on the active scheme: before {falcon_before} after {schemes}"
+        );
+        let again = node.rpc("migrate", json!([])).unwrap();
+        assert!(
+            again.get("result").is_none(),
+            "a second migrate must not move healthy Falcon coins: {again}"
+        );
         drop(node);
         let _ = std::fs::remove_dir_all(&dir);
     }

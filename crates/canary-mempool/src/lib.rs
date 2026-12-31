@@ -193,16 +193,28 @@ impl Mempool {
     }
 
     pub fn remove_conflicts_and_included(&mut self, included: &[Tx]) {
-        let mut drop_ids = HashSet::new();
+        let mut confirmed = HashSet::new();
+        let mut conflicts = HashSet::new();
         for tx in included {
-            drop_ids.insert(tx.txid());
+            let id = tx.txid();
+            confirmed.insert(id);
             for input in &tx.inputs {
-                if let Some(id) = self.spent.get(&input.prev) {
-                    drop_ids.insert(*id);
+                if let Some(spender) = self.spent.get(&input.prev) {
+                    // A confirmed transaction leaves the pool on its own. A
+                    // different pool transaction that spent the same input is
+                    // a conflict, and its descendants cannot confirm.
+                    if *spender != id {
+                        conflicts.insert(*spender);
+                    }
                 }
             }
         }
-        self.drop_with_descendants(drop_ids);
+        for id in confirmed {
+            self.remove_one(&id);
+        }
+        if !conflicts.is_empty() {
+            self.drop_with_descendants(conflicts);
+        }
     }
 
     /// Drop one transaction, its descendants, and free the inputs they reserved.
@@ -2336,8 +2348,63 @@ mod tests {
         pool.remove_conflicts_and_included(&[parent]);
         assert!(pool.get(&parent_id).is_none());
         assert!(
+            pool.get(&child_id).is_some(),
+            "a child stays when its parent confirms and the child does not"
+        );
+        assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn a_confirmed_conflict_drops_the_pool_spend_and_its_children() {
+        let (mut chain, user, script) = funded_chain(1);
+        mine_one(&mut chain, script.clone(), 2);
+        let mut coins = chain.unspent(&script);
+        coins.sort_by_key(|(_, item)| item.height);
+        let (prev_a, entry_a) = coins[0].clone();
+        let parent = signed(
+            &chain,
+            &user,
+            prev_a.clone(),
+            &entry_a,
+            entry_a.value - 5_000,
+            script.clone(),
+        );
+        let parent_id = parent.txid();
+        let child_entry = UtxoEntry {
+            value: parent.outputs[0].value,
+            script: script.clone(),
+            height: u64::MAX,
+            coinbase: false,
+            token: None,
+        };
+        let child = signed(
+            &chain,
+            &user,
+            OutPoint {
+                txid: parent_id,
+                vout: 0,
+            },
+            &child_entry,
+            child_entry.value - 5_000,
+            script.clone(),
+        );
+        let child_id = child.txid();
+        let rival = signed(
+            &chain,
+            &user,
+            prev_a,
+            &entry_a,
+            entry_a.value - 6_000,
+            script,
+        );
+        let mut pool = Mempool::new();
+        pool.insert(&chain, parent).unwrap();
+        pool.insert(&chain, child).unwrap();
+        pool.remove_conflicts_and_included(&[rival]);
+        assert!(pool.get(&parent_id).is_none());
+        assert!(
             pool.get(&child_id).is_none(),
-            "a child of an included parent must leave the pool"
+            "a child of a conflicted spend must leave the pool"
         );
         assert!(pool.is_empty());
     }

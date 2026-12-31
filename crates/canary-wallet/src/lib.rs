@@ -1007,29 +1007,25 @@ impl Wallet {
 
     /// Move unlocked outputs to a fresh address on a healthy scheme.
     ///
-    /// Coins still sitting on a tripped or disabled scheme are swept first,
-    /// including a scheme that is no longer the active one, once a backup
-    /// spend of that scheme is allowed. Otherwise this takes the active
-    /// scheme. Uses the backup key when the source scheme is tripped or
-    /// disabled, or when the caller sets `emergency`. Inputs are limited so
-    /// the signed transaction fits in `MAX_TX_BYTES`. Call again to sweep
-    /// the next batch.
+    /// Sweep coins off a tripped or disabled scheme, including a scheme that
+    /// is no longer the active one, once a backup spend of that scheme is
+    /// allowed. The active scheme moves only when it is itself tripped or
+    /// disabled. Healthy coins on the active scheme stay where they are.
+    /// Inputs are limited so the signed transaction fits in `MAX_TX_BYTES`.
+    /// Call again to sweep the next batch. The returned address is the
+    /// destination of this batch. No address is created when nothing moves.
     pub fn migrate(
         &mut self,
         chain: &Chain,
         emergency: bool,
         skip: &HashSet<OutPoint>,
-    ) -> Result<Tx, WalletError> {
+    ) -> Result<(Tx, String), WalletError> {
         let source = self.migrate_source(chain, skip)?;
-        let source_stuck = scheme_needs_backup(chain, source);
-        let dest_scheme = migrate_dest(chain, source)?;
-        let dest_addr = self.new_address(dest_scheme)?;
-        let dest = script_from_address(&dest_addr)?;
         let mut inputs = self.collect(chain, Some(source), u64::MAX, skip)?;
         if inputs.is_empty() {
             return Err(WalletError::Funds);
         }
-        let force = emergency || source_stuck;
+        let force = emergency || scheme_needs_backup(chain, source);
         let sign_scheme = if force {
             SchemeId::SlhDsaShake128s
         } else {
@@ -1039,7 +1035,87 @@ impl Wallet {
         {
             inputs.pop();
         }
-        self.finish(chain, inputs, dest, None, force)
+        let sum: u64 = inputs.iter().map(|(_, entry, _)| entry.value).sum();
+        let rate = chain.params().relay_fee_feathers_per_byte;
+        let fee = fee_feathers(estimated_size(inputs.len(), 2, sign_scheme), rate)
+            .ok_or_else(|| WalletError::Message("fee".into()))?;
+        if sum <= fee {
+            return Err(WalletError::Funds);
+        }
+        let dest_scheme = migrate_dest(chain, source)?;
+        let dest_addr = self.new_address(dest_scheme)?;
+        let dest = script_from_address(&dest_addr)?;
+        let tx = self.finish(chain, inputs, dest, None, force)?;
+        Ok((tx, dest_addr))
+    }
+
+    /// Coins migrate cannot move yet, grouped by scheme and reason.
+    pub fn migrate_left(&self, chain: &Chain, skip: &HashSet<OutPoint>) -> Vec<MigrateLeft> {
+        let mut rows = Vec::new();
+        for scheme in self.migrate_schemes(chain) {
+            let mut immature = 0u64;
+            let mut token = 0u64;
+            let mut spendable = 0u64;
+            for known in &self.meta.known {
+                if known.scheme != scheme as u8 {
+                    continue;
+                }
+                for (op, entry) in chain.unspent(&script_of(known)) {
+                    if skip.contains(&op) {
+                        continue;
+                    }
+                    if entry.token.is_some() {
+                        token = token.saturating_add(entry.value);
+                        continue;
+                    }
+                    if entry.coinbase
+                        && chain.height() - entry.height < chain.params().coinbase_maturity
+                    {
+                        immature = immature.saturating_add(entry.value);
+                        continue;
+                    }
+                    spendable = spendable.saturating_add(entry.value);
+                }
+            }
+            if immature > 0 {
+                rows.push(MigrateLeft {
+                    scheme,
+                    feathers: immature,
+                    reason: "immature coinbase",
+                });
+            }
+            if token > 0 {
+                rows.push(MigrateLeft {
+                    scheme,
+                    feathers: token,
+                    reason: "token output",
+                });
+            }
+            if spendable > 0 {
+                let sign_scheme = SchemeId::SlhDsaShake128s;
+                let fee = fee_feathers(
+                    estimated_size(1, 2, sign_scheme),
+                    chain.params().relay_fee_feathers_per_byte,
+                )
+                .unwrap_or(u64::MAX);
+                rows.push(MigrateLeft {
+                    scheme,
+                    feathers: spendable,
+                    reason: if spendable <= fee { "dust" } else { "fee" },
+                });
+            }
+        }
+        rows
+    }
+
+    fn migrate_schemes(&self, chain: &Chain) -> Vec<SchemeId> {
+        let mut schemes = Vec::new();
+        for scheme in SchemeId::all() {
+            if scheme_needs_backup(chain, scheme) && backup_allowed(chain, scheme) {
+                schemes.push(scheme);
+            }
+        }
+        schemes
     }
 
     fn migrate_source(
@@ -1047,18 +1123,12 @@ impl Wallet {
         chain: &Chain,
         skip: &HashSet<OutPoint>,
     ) -> Result<SchemeId, WalletError> {
-        for scheme in SchemeId::all() {
-            if !scheme_needs_backup(chain, scheme) {
-                continue;
-            }
-            if !backup_allowed(chain, scheme) {
-                continue;
-            }
+        for scheme in self.migrate_schemes(chain) {
             if !self.collect_preview(chain, scheme, skip)?.is_empty() {
                 return Ok(scheme);
             }
         }
-        Ok(chain.canary().active)
+        Err(WalletError::Funds)
     }
 
     fn collect_preview(
@@ -2905,25 +2975,25 @@ fn scheme_needs_backup(chain: &Chain, scheme: SchemeId) -> bool {
     chain.canary().disabled[scheme as u8 as usize] || chain.canary().tripped[scheme as u8 as usize]
 }
 
-/// Destination scheme for a migrate. A stuck source goes to the healthy
-/// scheme. A voluntary migrate goes to the next scheme that is not tripped
-/// or disabled, so coins are not parked on a later scheme that already failed.
+/// Coins a migrate sweep left on a tripped or disabled scheme.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MigrateLeft {
+    pub scheme: SchemeId,
+    pub feathers: u64,
+    pub reason: &'static str,
+}
+
+/// Destination scheme for a migrate. The source is tripped or disabled, so
+/// the coins go to the healthy scheme, or to the next scheme when the healthy
+/// scheme is the source itself.
 fn migrate_dest(chain: &Chain, source: SchemeId) -> Result<SchemeId, WalletError> {
     let healthy = chain.healthy_scheme();
-    if scheme_needs_backup(chain, source) && healthy != source {
+    if healthy != source {
         return Ok(healthy);
     }
-    let mut candidate = source.next();
-    while let Some(scheme) = candidate {
-        if !scheme_needs_backup(chain, scheme) {
-            return Ok(scheme);
-        }
-        candidate = scheme.next();
-    }
-    if healthy != source && !scheme_needs_backup(chain, healthy) {
-        return Ok(healthy);
-    }
-    Err(WalletError::Message("no further scheme".into()))
+    source
+        .next()
+        .ok_or_else(|| WalletError::Message("no further scheme".into()))
 }
 
 fn backup_allowed(chain: &Chain, scheme: SchemeId) -> bool {
@@ -4679,7 +4749,7 @@ mod tests {
             if left == 0 {
                 break;
             }
-            let moved = wallet
+            let (moved, _) = wallet
                 .migrate(&chain, false, &HashSet::new())
                 .expect("migrate uses the backup key during a trip");
             assert!(moved.encode().len() <= canary_consensus::MAX_TX_BYTES);
@@ -4823,9 +4893,10 @@ mod tests {
             leftover > 0,
             "need ML-DSA coins still on the tripped scheme"
         );
-        let moved = wallet
+        let (moved, dest) = wallet
             .migrate(&chain, false, &HashSet::new())
             .expect("migrate sweeps the earlier tripped scheme");
+        assert!(wallet.meta.known.iter().any(|known| known.address == dest));
         assert!(moved
             .inputs
             .iter()
@@ -4842,6 +4913,21 @@ mod tests {
             .filter(|(_, item)| item.token.is_none())
             .count();
         assert_eq!(left, 0);
+        let falcon_left = wallet
+            .meta
+            .known
+            .iter()
+            .filter(|known| known.scheme == SchemeId::Falcon512 as u8)
+            .flat_map(|known| chain.unspent(&script_of(known)))
+            .filter(|(_, item)| item.token.is_none())
+            .count();
+        assert!(falcon_left > 0);
+        let known_before = wallet.meta.known.len();
+        let err = wallet
+            .migrate(&chain, false, &HashSet::new())
+            .expect_err("healthy Falcon coins stay on the active scheme");
+        assert!(matches!(err, WalletError::Funds));
+        assert_eq!(wallet.meta.known.len(), known_before);
     }
 
     #[test]
@@ -4858,5 +4944,184 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn migrate_leaves_healthy_active_coins_and_creates_no_address_when_empty() {
+        use canary_consensus::{Chain, NetworkParams};
+
+        let mut params = NetworkParams::devnet();
+        params.ladder_activation_mtp_ms = Some(0);
+        let mut chain = Chain::open(params.clone());
+        let (mut wallet, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        wallet.set_hrp(params.hrp);
+        let falcon = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let falcon_script = script_from_address(&falcon).unwrap();
+        mine_to(&mut chain, falcon_script.clone(), 1);
+        let before = wallet.meta.known.len();
+        let falcon_before = plain_balance(&wallet, &chain);
+        assert!(falcon_before > 0);
+        let err = wallet
+            .migrate(&chain, false, &HashSet::new())
+            .expect_err("healthy active coins stay put");
+        assert!(matches!(err, WalletError::Funds));
+        assert_eq!(wallet.meta.known.len(), before);
+        assert_eq!(plain_balance(&wallet, &chain), falcon_before);
+    }
+
+    #[test]
+    fn migrate_reports_dust_left_on_a_tripped_scheme() {
+        use canary_consensus::{Chain, NetworkParams, TxOut};
+
+        let mut params = NetworkParams::devnet();
+        params.ladder_activation_mtp_ms = Some(0);
+        let mut chain = Chain::open(params.clone());
+        let (mut wallet, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        wallet.set_hrp(params.hrp);
+        let falcon = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let mldsa = wallet.new_address(SchemeId::MlDsa65).unwrap();
+        let falcon_script = script_from_address(&falcon).unwrap();
+        let mldsa_script = script_from_address(&mldsa).unwrap();
+        mine_to(&mut chain, falcon_script.clone(), 1);
+        let (prev, entry) = chain.unspent(&falcon_script)[0].clone();
+        let dust = 1_000u64;
+        let pay = canary_consensus::Tx {
+            version: 1,
+            inputs: vec![canary_consensus::TxIn {
+                prev,
+                sequence: 0,
+                witness: canary_consensus::Witness::Empty,
+            }],
+            outputs: vec![
+                TxOut {
+                    value: dust,
+                    script: mldsa_script,
+                },
+                TxOut {
+                    value: entry.value - dust - 20_000,
+                    script: falcon_script.clone(),
+                },
+            ],
+            lock_time: 0,
+            extra: 0,
+            output_tokens: Vec::new(),
+            token_op: canary_consensus::TokenOp::Transfer,
+        };
+        let key = wallet
+            .keypair(
+                SchemeId::Falcon512,
+                wallet.meta.known[0].index,
+                wallet.meta.known[0].hd_chain,
+            )
+            .unwrap();
+        let msg = canary_consensus::sighash(&chain.genesis(), &pay, 0, entry.value, &entry.script);
+        let mut pay = pay;
+        pay.inputs[0].witness = canary_consensus::Witness::Standard {
+            scheme: SchemeId::Falcon512,
+            public: key.public.clone(),
+            signature: canary_crypto::sign(SchemeId::Falcon512, &key.secret, &msg.0).unwrap(),
+        };
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain
+            .mine(falcon_script.clone(), 2, time, vec![pay], 48)
+            .unwrap();
+        chain.consider(block, time).unwrap();
+        let honeypot =
+            canary_crypto::honeypot_test_keypair(params.network_id, SchemeId::MlDsa65).unwrap();
+        let pot = Script::Honeypot {
+            scheme: SchemeId::MlDsa65,
+        };
+        let (fund_prev, fund_entry) = chain
+            .unspent(&falcon_script)
+            .into_iter()
+            .max_by_key(|(_, item)| item.value)
+            .unwrap();
+        let mut fund = canary_consensus::Tx {
+            version: 1,
+            inputs: vec![canary_consensus::TxIn {
+                prev: fund_prev,
+                sequence: 0,
+                witness: canary_consensus::Witness::Empty,
+            }],
+            outputs: vec![TxOut {
+                value: fund_entry.value - 20_000,
+                script: pot.clone(),
+            }],
+            lock_time: 0,
+            extra: 0,
+            output_tokens: Vec::new(),
+            token_op: canary_consensus::TokenOp::Transfer,
+        };
+        let msg = canary_consensus::sighash(
+            &chain.genesis(),
+            &fund,
+            0,
+            fund_entry.value,
+            &fund_entry.script,
+        );
+        fund.inputs[0].witness = canary_consensus::Witness::Standard {
+            scheme: SchemeId::Falcon512,
+            public: key.public.clone(),
+            signature: canary_crypto::sign(SchemeId::Falcon512, &key.secret, &msg.0).unwrap(),
+        };
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain
+            .mine(falcon_script.clone(), 3, time, vec![fund], 48)
+            .unwrap();
+        chain.consider(block, time).unwrap();
+        let (trip_prev, trip_entry) = chain.unspent(&pot)[0].clone();
+        let mut trip = canary_consensus::Tx {
+            version: 1,
+            inputs: vec![canary_consensus::TxIn {
+                prev: trip_prev,
+                sequence: 0,
+                witness: canary_consensus::Witness::Empty,
+            }],
+            outputs: vec![TxOut {
+                value: trip_entry.value,
+                script: falcon_script,
+            }],
+            lock_time: 0,
+            extra: 0,
+            output_tokens: Vec::new(),
+            token_op: canary_consensus::TokenOp::Transfer,
+        };
+        let msg = canary_consensus::sighash(
+            &chain.genesis(),
+            &trip,
+            0,
+            trip_entry.value,
+            &trip_entry.script,
+        );
+        trip.inputs[0].witness = canary_consensus::Witness::Standard {
+            scheme: honeypot.scheme,
+            public: honeypot.public.clone(),
+            signature: canary_crypto::sign(honeypot.scheme, &honeypot.secret, &msg.0).unwrap(),
+        };
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain
+            .mine(
+                script_from_address(&falcon).unwrap(),
+                4,
+                time,
+                vec![trip],
+                48,
+            )
+            .unwrap();
+        chain.consider(block, time).unwrap();
+        assert!(chain.canary().tripped[SchemeId::MlDsa65 as u8 as usize]);
+        let known_before = wallet.meta.known.len();
+        let err = wallet
+            .migrate(&chain, false, &HashSet::new())
+            .expect_err("dust cannot pay the backup-spend fee");
+        assert!(matches!(err, WalletError::Funds));
+        assert_eq!(wallet.meta.known.len(), known_before);
+        let left = wallet.migrate_left(&chain, &HashSet::new());
+        assert!(
+            left.iter().any(|row| row.scheme == SchemeId::MlDsa65
+                && row.reason == "dust"
+                && row.feathers == dust),
+            "{left:?}"
+        );
     }
 }

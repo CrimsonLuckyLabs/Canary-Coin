@@ -1463,8 +1463,10 @@ fn run_wallet(command: WalletCommand) -> Result<(), String> {
         } => {
             let mut address = String::new();
             let mut moved_any = false;
+            let mut note = String::new();
             // A node that still returns one batch per call needs another
-            // request until the wallet has nothing left to sweep.
+            // request until the wallet has nothing left to sweep. A node that
+            // already sweeps every batch reports `complete`.
             for _ in 0..256 {
                 match rpc_wallet(&datadir, &network, rpc_port, "migrate", json!([])) {
                     Ok(moved) => {
@@ -1477,12 +1479,23 @@ fn run_wallet(command: WalletCommand) -> Result<(), String> {
                             println!("{}", moved["txid"].as_str().unwrap_or(""));
                         }
                         address = moved["address"].as_str().unwrap_or("").to_string();
+                        if let Some(text) = moved["note"].as_str() {
+                            note = text.to_string();
+                        }
+                        if moved.get("complete").is_some() {
+                            break;
+                        }
                     }
                     Err(err) if moved_any && err.contains("not enough feathers") => break,
                     Err(err) => return Err(err),
                 }
             }
-            println!("{address}");
+            if !address.is_empty() {
+                println!("{address}");
+            }
+            if !note.is_empty() {
+                println!("{note}");
+            }
             Ok(())
         }
     }

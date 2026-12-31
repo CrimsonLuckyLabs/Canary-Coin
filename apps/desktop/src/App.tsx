@@ -740,12 +740,31 @@ export default function App() {
     setBusy(true);
     setError("");
     try {
-      let moved: { txid: string; address: string; txids?: string[] } | null = null;
+      let moved: {
+        txid: string;
+        address: string;
+        txids?: string[];
+        complete?: boolean;
+        note?: string;
+        moved_feathers?: number;
+        left_feathers?: number;
+      } | null = null;
       let batches = 0;
       for (let step = 0; step < 256; step += 1) {
         try {
-          moved = await rpc<{ txid: string; address: string; txids?: string[] }>("migrate");
+          moved = await rpc<{
+            txid: string;
+            address: string;
+            txids?: string[];
+            complete?: boolean;
+            note?: string;
+            moved_feathers?: number;
+            left_feathers?: number;
+          }>("migrate");
           batches += moved.txids?.length ?? 1;
+          if (moved.complete !== undefined) {
+            break;
+          }
         } catch (err) {
           const message = err instanceof Error ? err.message : "migration failed";
           if (moved && message.includes("not enough feathers")) {
@@ -757,12 +776,20 @@ export default function App() {
       if (!moved) {
         throw new Error("migration failed");
       }
-      addressRef.current = moved.address;
-      setAddress(moved.address);
+      if (moved.address) {
+        addressRef.current = moved.address;
+        setAddress(moved.address);
+      }
+      const movedAmount = moved.moved_feathers ?? 0;
+      const leftAmount = moved.left_feathers ?? 0;
       setNotice(
-        batches > 1
-          ? `Migration broadcast. ${batches} transactions.`
-          : `Migration broadcast. ${moved.txid.slice(0, 18)}…`,
+        moved.note
+          ? moved.note
+          : leftAmount > 0
+            ? `Moved ${movedAmount} feathers. ${leftAmount} feathers left behind.`
+            : batches > 1
+              ? `Migration broadcast. ${batches} transactions.`
+              : `Migration broadcast. ${moved.txid.slice(0, 18)}…`,
       );
       setMigrateStep(0);
       go("activity");

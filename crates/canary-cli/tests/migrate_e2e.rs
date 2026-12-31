@@ -199,7 +199,9 @@ fn cli_migrate_sweeps_after_ladder_activation() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let mut params = NetworkParams::devnet();
-    params.ladder_activation_mtp_ms = Some(params.genesis_time + params.target_spacing_ms * 24);
+    // Setup mining can add several blocks per call. Keep activation far
+    // enough out that the pre-activation spend check still runs first.
+    params.ladder_activation_mtp_ms = Some(params.genesis_time + params.target_spacing_ms * 80);
     let node = Node::start(NodeConfig {
         datadir: dir.clone(),
         rpc_port: 0,
@@ -224,6 +226,12 @@ fn cli_migrate_sweeps_after_ladder_activation() {
     ok_rpc(&node, "sendtoaddress", json!([mldsa, "1"]));
     mine_blocks(&node, 1);
     fund_and_trip_mldsa(&node);
+    assert!(
+        !ok_rpc(&node, "getblockchaininfo", json!([]))["ladder_active"]
+            .as_bool()
+            .unwrap(),
+        "setup must finish before the test activation time"
+    );
     let before = node
         .rpc("sendtoaddress", json!([mldsa, "0.1", "ml-dsa-65"]))
         .unwrap();
@@ -261,6 +269,10 @@ fn cli_migrate_sweeps_after_ladder_activation() {
         stdout.lines().any(|line| line.len() == 64),
         "cli migrate printed no txid: {stdout}"
     );
+    assert!(
+        stdout.contains("moved "),
+        "cli migrate printed no moved amount: {stdout}"
+    );
     mine_blocks(&node, 1);
     let schemes = ok_rpc(&node, "getbalance", json!([]));
     let mldsa_left = schemes["schemes"]
@@ -270,7 +282,15 @@ fn cli_migrate_sweeps_after_ladder_activation() {
         .find(|row| row["scheme"] == "ml-dsa-65")
         .and_then(|row| row["feathers"].as_u64())
         .unwrap_or(0);
+    let falcon_left = schemes["schemes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["scheme"] == "falcon-512")
+        .and_then(|row| row["feathers"].as_u64())
+        .unwrap_or(0);
     assert_eq!(mldsa_left, 0, "{schemes}");
+    assert!(falcon_left > 0, "healthy Falcon coins stay put: {schemes}");
     drop(node);
     let _ = std::fs::remove_dir_all(&dir);
 }
