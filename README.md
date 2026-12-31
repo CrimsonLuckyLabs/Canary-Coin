@@ -63,6 +63,7 @@ canary wallet addresses --datadir .canary
 canary wallet balance --datadir .canary
 canary wallet send <address> 1.25 --scheme falcon-512 --datadir .canary
 canary wallet migrate --datadir .canary
+canary wallet migrate --early --datadir .canary
 canary wallet tokens --datadir .canary
 canary wallet issue-token "Blue Jay" JAY 1000 --datadir .canary
 canary wallet send-token <token-id> <address> 10 --datadir .canary
@@ -93,7 +94,7 @@ A desktop or home node keeps at most 16 peers, and at most 8 inbound connections
 canary node --network mainnet --datadir .canary --listen-public --max-peers 256 --max-peers-per-ip 32
 ```
 
-`--max-peers-per-ip` defaults to 8. The seed image in `deploy/seed-entrypoint.sh` passes `--max-peers 256` and `--max-peers-per-ip 32` when the binary supports those flags. A proxy that hides client source IPs can make every inbound peer appear from one address; raise `CANARY_MAX_PEERS_PER_IP` in that case. `CANARY_MAX_PEERS` and `CANARY_MAX_PEERS_PER_IP` override the seed defaults. An older binary without those flags still starts. A node keeps some outbound slots free so inbound peers cannot fill every connection.
+`--max-peers-per-ip` defaults to 8. The seed image in `deploy/seed-entrypoint.sh` passes `--max-peers 256` and `--max-peers-per-ip 32` when the binary supports those flags. A seed behind a TCP proxy, including Railway's public proxy, sees every inbound peer as one address. Those seeds must set `CANARY_MAX_PEERS_PER_IP=256` so the per-IP cap matches the peer cap. `CANARY_MAX_PEERS` and `CANARY_MAX_PEERS_PER_IP` override the seed defaults. An older binary without those flags still starts. A node keeps some outbound slots free so inbound peers cannot fill every connection.
 
 While the node is synced, it asks peers for Status every 5 seconds. Catch-up, and a new block announcement, keep the faster 400 ms loop so sync still starts promptly. Status replies may include cumulative work. A peer that omits work is still asked for headers when its tip differs, including when that peer is shorter. After the bodies arrive, fork choice uses cumulative work. Mainnet pins settled header hashes at heights 1, 10000, 20000, and 29000.
 

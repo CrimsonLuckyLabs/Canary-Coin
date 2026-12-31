@@ -579,10 +579,11 @@ async fn run(
         banned_count,
     };
     let (dns_tx, dns_rx) = std::sync::mpsc::channel::<String>();
-    let (resolved_tx, mut resolved_rx) = mpsc::unbounded_channel::<Vec<String>>();
+    let (resolved_tx, mut resolved_rx) = mpsc::unbounded_channel::<(String, Vec<String>)>();
     std::thread::spawn(move || {
         while let Ok(text) = dns_rx.recv() {
-            let _ = resolved_tx.send(expand_for_dial(&text));
+            let expanded = expand_for_dial(&text);
+            let _ = resolved_tx.send((text, expanded));
         }
     });
     let mut announced = false;
@@ -813,7 +814,19 @@ async fn run(
                 }
             }
             resolved = resolved_rx.recv() => {
-                if let Some(addrs) = resolved {
+                if let Some((original, addrs)) = resolved {
+                    if let Some(hint) = hints.iter_mut().find(|hint| hint.original == original) {
+                        hint.expanded = addrs.clone();
+                    }
+                    for link in links.values_mut() {
+                        if link.dialed.is_none()
+                            && addrs.iter().any(|addr| {
+                                socket_of(addr).is_some() && socket_of(addr) == socket_of(&link.remote)
+                            })
+                        {
+                            link.dialed = Some(original.clone());
+                        }
+                    }
                     for addr in addrs {
                         if let Ok(multi) = addr.parse::<Multiaddr>() {
                             let _ = swarm.dial(multi);
@@ -950,9 +963,11 @@ fn note_dial(hints: &mut Vec<DialHint>, text: &str) {
     if hints.iter().any(|hint| hint.original == text) {
         return;
     }
+    // DNS is resolved on the lookup thread. Filling `expanded` here would
+    // block the swarm.
     hints.push(DialHint {
         original: text.to_string(),
-        expanded: expand_for_dial(text),
+        expanded: Vec::new(),
     });
     if hints.len() > 32 {
         let drop_n = hints.len() - 32;
@@ -2104,6 +2119,14 @@ mod tests {
         .is_none());
         assert!(
             super::external_from_observation("/ip4/8.8.8.8/tcp/18621", false, 18620, &id).is_none()
+        );
+
+        let mut noted = Vec::new();
+        super::note_dial(&mut noted, "/dns4/iriguchi.proxy.rlwy.net/tcp/29867");
+        assert_eq!(noted.len(), 1);
+        assert!(
+            noted[0].expanded.is_empty(),
+            "DNS for a dial hint is filled in after the lookup thread returns"
         );
 
         let hints = vec![super::DialHint {
