@@ -6,12 +6,18 @@
 
 use crate::error::Error;
 use crate::rules::{
-    advance_canary, block_work, coinbase_extra_ok, median_time_past, required_work_for,
-    split_subsidy, tag_coinbase_extra, CanaryState, CanaryStatus, NetworkParams,
+    advance_canary, block_work, bounty_script, coinbase_extra_ok, emergency_spend_allowed,
+    median_time_past, required_work_for, split_subsidy, tag_coinbase_extra, CanaryState,
+    CanaryStatus, NetworkParams,
+};
+use crate::tokens::{
+    token_id, token_script_ok, token_shape_ok, TokenHold, TokenOp, TokenRecord,
+    MAX_TOKEN_IDS_PER_TX, TOKEN_CARRIER_FEATHERS,
 };
 use crate::types::{
-    is_coinbase, merkle_root, sighash, sigop_count, utxo_commitment, witness_commitment, Block,
-    Header, OutPoint, Script, TreasuryKind, Tx, TxIn, TxOut, Witness, MAX_SIGOPS,
+    is_coinbase, merkle_root, sighash, sigop_count, utxo_commitment, utxo_commitment_v2,
+    witness_commitment, Block, Header, OutPoint, Script, TreasuryKind, Tx, TxIn, TxOut, Witness,
+    MAX_SIGOPS,
 };
 use canary_pow::{verify, verify_stored};
 use canary_primitives::{Hash, SchemeId};
@@ -24,6 +30,9 @@ pub struct UtxoEntry {
     pub script: Script,
     pub height: u64,
     pub coinbase: bool,
+    /// Tokens locked on this output. `None` for every output created before
+    /// the token upgrade, and for plain CANARY outputs after it.
+    pub token: Option<TokenHold>,
 }
 
 struct Undo {
@@ -34,6 +43,9 @@ struct Undo {
     /// or a reorg seals a root that replay will reject.
     replaced: Vec<(OutPoint, UtxoEntry)>,
     canary_before: CanaryState,
+    /// Token records this block changed, with the value from before the block.
+    /// `None` means the block created the record.
+    tokens_touched: Vec<(Hash, Option<TokenRecord>)>,
 }
 
 struct Delta {
@@ -84,6 +96,7 @@ pub struct Chain {
     undo: HashMap<Hash, Undo>,
     tx_loc: HashMap<Hash, Hash>,
     canary: CanaryState,
+    tokens: HashMap<Hash, TokenRecord>,
     orphans: HashMap<Hash, Block>,
 }
 
@@ -106,6 +119,7 @@ impl Chain {
             undo: HashMap::new(),
             tx_loc: HashMap::new(),
             canary: CanaryState::launch(),
+            tokens: HashMap::new(),
             orphans: HashMap::new(),
         };
         chain.blocks.insert(hash, block);
@@ -123,9 +137,156 @@ impl Chain {
                 script: Script::Null,
                 height: 0,
                 coinbase: true,
+                token: None,
             },
         );
         chain
+    }
+
+    /// Issued tokens on the active chain.
+    pub fn tokens(&self) -> &HashMap<Hash, TokenRecord> {
+        &self.tokens
+    }
+
+    pub fn token(&self, id: &Hash) -> Option<&TokenRecord> {
+        self.tokens.get(id)
+    }
+
+    /// True when the next block on the tip may carry token transactions.
+    pub fn tokens_active(&self) -> bool {
+        self.params
+            .tokens_active_after_mtp(self.tip_median_time_past())
+    }
+
+    /// True when the next block on the tip may carry contract outputs.
+    pub fn contracts_active(&self) -> bool {
+        self.params
+            .contracts_active_after_mtp(self.tip_median_time_past())
+    }
+
+    /// True when the next block on the tip uses the ladder spend and bounty rules.
+    pub fn ladder_active(&self) -> bool {
+        self.params
+            .ladder_active_after_mtp(self.tip_median_time_past())
+    }
+
+    /// Active scheme that is not tripped or disabled, or the last scheme.
+    pub fn healthy_scheme(&self) -> canary_primitives::SchemeId {
+        crate::rules::healthy_scheme(&self.canary)
+    }
+
+    /// Check one input's witness, including contract covenants.
+    pub fn check_input(
+        &self,
+        tx: &Tx,
+        entry: &UtxoEntry,
+        witness: &Witness,
+        sighash: &Hash,
+        height: u64,
+        index: usize,
+    ) -> Result<(), Error> {
+        if crate::contracts::contract_script_ok(&entry.script) {
+            if !self.contracts_active() {
+                return Err(Error::Tx);
+            }
+            return crate::contracts::check_contract_input(
+                tx,
+                index,
+                &entry.script,
+                entry.value,
+                &entry.token,
+                witness,
+                sighash,
+                height,
+                &self.canary,
+                &self.params,
+                self.ladder_active(),
+            );
+        }
+        check_witness(
+            &entry.script,
+            witness,
+            sighash,
+            &self.canary,
+            &self.params,
+            self.ladder_active(),
+        )
+    }
+
+    /// Token rules for one transaction whose inputs are already resolved.
+    /// The mempool uses this with chain outputs and earlier mempool outputs.
+    /// `issued_here` holds tokens issued by those earlier mempool transactions.
+    pub fn check_tx_tokens(
+        &self,
+        tx: &Tx,
+        inputs: &[UtxoEntry],
+        issued_here: &HashMap<Hash, TokenRecord>,
+    ) -> Result<(), Error> {
+        if tx.version == 2 && !self.tokens_active() {
+            return Err(Error::Tx);
+        }
+        if !token_shape_ok(tx) {
+            return Err(Error::Tx);
+        }
+        let resolved: Vec<(OutPoint, UtxoEntry)> = tx
+            .inputs
+            .iter()
+            .zip(inputs.iter())
+            .map(|(input, entry)| (input.prev.clone(), entry.clone()))
+            .collect();
+        if resolved.len() != tx.inputs.len() {
+            return Err(Error::Tx);
+        }
+        self.check_tokens(tx, &resolved, issued_here, self.height().saturating_add(1))
+    }
+
+    /// Creation checks for contract outputs. Spends are checked with [`Self::check_input`].
+    pub fn check_tx_contracts(&self, tx: &Tx, height: u64) -> Result<(), Error> {
+        let contracts_on = self.contracts_active();
+        for (vout, out) in tx.outputs.iter().enumerate() {
+            if !crate::contracts::contract_script_ok(&out.script) {
+                continue;
+            }
+            if !contracts_on || !crate::contracts::contract_create_ok(&out.script, height) {
+                return Err(Error::Tx);
+            }
+            if let Script::Swap {
+                offer_id,
+                offer_amount,
+                ..
+            } = &out.script
+            {
+                let hold = tx.output_token(vout);
+                let offered = if offer_id.is_zero() {
+                    hold.is_none() && out.value == *offer_amount
+                } else {
+                    hold.is_some_and(|hold| hold.id == *offer_id && hold.amount == *offer_amount)
+                };
+                if !offered {
+                    return Err(Error::Tx);
+                }
+            }
+        }
+        if !contracts_on
+            && tx.inputs.iter().any(|input| {
+                self.utxo
+                    .get(&input.prev)
+                    .is_some_and(|entry| crate::contracts::contract_script_ok(&entry.script))
+            })
+        {
+            return Err(Error::Tx);
+        }
+        Ok(())
+    }
+
+    /// Sum of `id` held by `script` in the confirmed UTXO set.
+    pub fn token_balance(&self, script: &Script, id: &Hash) -> u64 {
+        self.unspent(script)
+            .into_iter()
+            .filter_map(|(_, entry)| entry.token)
+            .filter(|hold| hold.id == *id)
+            .try_fold(0u64, |acc, hold| acc.checked_add(hold.amount))
+            .unwrap_or(u64::MAX)
     }
 
     pub fn params(&self) -> &NetworkParams {
@@ -190,6 +351,13 @@ impl Chain {
 
     pub fn canary(&self) -> &CanaryState {
         &self.canary
+    }
+
+    /// Test-only: disable a primary scheme so backup spends can be checked
+    /// without mining a honeypot trip.
+    #[cfg(test)]
+    pub fn disable_scheme_for_tests(&mut self, scheme: SchemeId) {
+        self.canary.disabled[scheme as u8 as usize] = true;
     }
 
     pub fn block(&self, hash: &Hash) -> Option<&Block> {
@@ -323,7 +491,15 @@ impl Chain {
                 "fork templates that include transactions are not built yet",
             ));
         } else {
-            self.simulate(&txs, height, true)?
+            self.simulate(
+                &txs,
+                height,
+                true,
+                self.params
+                    .tokens_active_after_mtp(median_time_past(&view.recent)),
+                self.params
+                    .contracts_active_after_mtp(median_time_past(&view.recent)),
+            )?
         };
         let fee = delta.fee;
         let (winner, bounty, ladder) = split_subsidy(self.params.subsidy(height));
@@ -338,9 +514,7 @@ impl Chain {
                 },
                 TxOut {
                     value: bounty,
-                    script: Script::Honeypot {
-                        scheme: self.canary.active,
-                    },
+                    script: bounty_script(&self.canary, self.ladder_active()),
                 },
                 TxOut {
                     value: ladder,
@@ -351,6 +525,8 @@ impl Chain {
             ],
             lock_time: 0,
             extra,
+            output_tokens: Vec::new(),
+            token_op: TokenOp::Transfer,
         };
         let txid = coinbase.txid();
         let mut all = Vec::with_capacity(1 + txs.len());
@@ -367,11 +543,15 @@ impl Chain {
                     script: out.script.clone(),
                     height,
                     coinbase: true,
+                    token: None,
                 },
             ));
         }
         let base = self.utxo_at(parent)?;
-        let root = Self::commitment_of(&base, &delta);
+        let tokens_on = self
+            .params
+            .tokens_active_after_mtp(median_time_past(&view.recent));
+        let root = Self::commitment_of(&base, &delta, tokens_on);
         let txids: Vec<Hash> = all.iter().map(Tx::txid).collect();
         let header = Header {
             version: 1,
@@ -567,7 +747,8 @@ impl Chain {
         self.precheck(&block, now, check_sigs, search_pow)?;
         let height = self.height + 1;
         let delta = self.assess(&block, height, check_sigs)?;
-        if block.header.utxo_root != Self::commitment_of(&self.utxo, &delta) {
+        let tokens_on = self.tokens_active();
+        if block.header.utxo_root != Self::commitment_of(&self.utxo, &delta, tokens_on) {
             return Err(Error::Message("utxo commitment"));
         }
         self.commit(block, height, delta);
@@ -594,6 +775,16 @@ impl Chain {
             self.tx_loc.remove(&tx.txid());
         }
         self.canary = undo.canary_before;
+        for (id, before) in undo.tokens_touched.into_iter().rev() {
+            match before {
+                Some(record) => {
+                    self.tokens.insert(id, record);
+                }
+                None => {
+                    self.tokens.remove(&id);
+                }
+            }
+        }
         self.canon.pop();
         self.height_of.remove(&hash);
         self.height -= 1;
@@ -609,12 +800,15 @@ impl Chain {
             .cloned()
             .unwrap_or(BigUint::from(0u32));
         let canary_before = self.canary.clone();
+        let tokens_touched = self.apply_token_records(&block, height);
+        let ladder_on = self.ladder_active();
         self.canary = advance_canary(
             &canary_before,
             height,
             block.header.dimension,
             &self.params,
             delta.tripped,
+            ladder_on,
         );
         let spent_set: HashSet<OutPoint> = delta.spent.iter().map(|(op, _)| op.clone()).collect();
         let mut replaced = Vec::new();
@@ -642,6 +836,7 @@ impl Chain {
                 inserted: delta.inserted.into_iter().map(|(op, _)| op).collect(),
                 replaced,
                 canary_before,
+                tokens_touched,
             },
         );
         self.work
@@ -762,7 +957,13 @@ impl Chain {
                 return Err(Error::Tx);
             }
         }
-        let mut delta = self.simulate(&block.txs[1..], height, check_sigs)?;
+        let mut delta = self.simulate(
+            &block.txs[1..],
+            height,
+            check_sigs,
+            self.tokens_active(),
+            self.contracts_active(),
+        )?;
         let (winner, bounty, ladder) = split_subsidy(self.params.subsidy(height));
         let paid = winner.checked_add(delta.fee).ok_or(Error::Coinbase)?;
         let cb = &block.txs[0];
@@ -784,10 +985,7 @@ impl Chain {
         ) {
             return Err(Error::Coinbase);
         }
-        if cb.outputs[1].script
-            != (Script::Honeypot {
-                scheme: self.canary.active,
-            })
+        if cb.outputs[1].script != bounty_script(&self.canary, self.ladder_active())
             || cb.outputs[2].script
                 != (Script::Treasury {
                     kind: TreasuryKind::Ladder,
@@ -807,20 +1005,35 @@ impl Chain {
                     script: out.script.clone(),
                     height,
                     coinbase: true,
+                    token: None,
                 },
             ));
         }
         Ok(delta)
     }
 
-    fn simulate(&self, txs: &[Tx], height: u64, check_sigs: bool) -> Result<Delta, Error> {
+    fn simulate(
+        &self,
+        txs: &[Tx],
+        height: u64,
+        check_sigs: bool,
+        tokens_on: bool,
+        contracts_on: bool,
+    ) -> Result<Delta, Error> {
         let mut spent_mark = HashSet::new();
         let mut created: HashMap<OutPoint, UtxoEntry> = HashMap::new();
         let mut spent = Vec::new();
         let mut fee: u64 = 0;
         let mut tripped = [false; 4];
+        let mut issued_here: HashMap<Hash, TokenRecord> = HashMap::new();
         for tx in txs {
-            if tx.version != 1 || is_coinbase(tx) || tx.extra != 0 {
+            if (tx.version != 1 && tx.version != 2) || is_coinbase(tx) || tx.extra != 0 {
+                return Err(Error::Tx);
+            }
+            if tx.version == 2 && !tokens_on {
+                return Err(Error::Tx);
+            }
+            if !token_shape_ok(tx) {
                 return Err(Error::Tx);
             }
             if tx.inputs.is_empty() || tx.outputs.is_empty() || tx.inputs.len() > 4_096 {
@@ -849,20 +1062,74 @@ impl Chain {
                     return Err(Error::Immature);
                 }
                 let msg = sighash(&self.genesis, tx, index, entry.value, &entry.script);
+                if crate::contracts::contract_script_ok(&entry.script) && !contracts_on {
+                    return Err(Error::Tx);
+                }
                 if check_sigs {
-                    check_witness(
-                        &entry.script,
-                        &input.witness,
-                        &msg,
-                        &self.canary,
-                        &self.params,
-                    )?;
+                    if crate::contracts::contract_script_ok(&entry.script) {
+                        crate::contracts::check_contract_input(
+                            tx,
+                            index,
+                            &entry.script,
+                            entry.value,
+                            &entry.token,
+                            &input.witness,
+                            &msg,
+                            height,
+                            &self.canary,
+                            &self.params,
+                            self.ladder_active(),
+                        )?;
+                    } else {
+                        check_witness(
+                            &entry.script,
+                            &input.witness,
+                            &msg,
+                            &self.canary,
+                            &self.params,
+                            self.ladder_active(),
+                        )?;
+                    }
                     if let Script::Honeypot { scheme } = entry.script {
                         tripped[scheme as u8 as usize] = true;
                     }
                 }
                 input_sum = input_sum.checked_add(entry.value).ok_or(Error::Tx)?;
                 resolved.push((input.prev.clone(), entry));
+            }
+            self.check_tokens(tx, &resolved, &issued_here, height)?;
+            if let TokenOp::Issue {
+                name,
+                ticker,
+                supply,
+            } = &tx.token_op
+            {
+                let creator = resolved[0].1.script.clone();
+                let id = token_id(
+                    &self.genesis,
+                    &tx.inputs[0].prev.txid,
+                    tx.inputs[0].prev.vout,
+                    name,
+                    ticker,
+                    *supply,
+                    &creator,
+                );
+                if self.tokens.contains_key(&id) || issued_here.contains_key(&id) {
+                    return Err(Error::Tx);
+                }
+                issued_here.insert(
+                    id,
+                    TokenRecord {
+                        id,
+                        name: name.clone(),
+                        ticker: ticker.clone(),
+                        supply: *supply,
+                        burned: 0,
+                        creator,
+                        issue_txid: tx.txid(),
+                        issue_height: height,
+                    },
+                );
             }
             let mut output_sum: u64 = 0;
             for out in &tx.outputs {
@@ -886,6 +1153,29 @@ impl Chain {
                 let _ = op;
             }
             for (vout, out) in tx.outputs.iter().enumerate() {
+                if crate::contracts::contract_script_ok(&out.script) {
+                    if !contracts_on || !crate::contracts::contract_create_ok(&out.script, height) {
+                        return Err(Error::Tx);
+                    }
+                    if let Script::Swap {
+                        offer_id,
+                        offer_amount,
+                        ..
+                    } = &out.script
+                    {
+                        let hold = tx.output_token(vout);
+                        let offered = if offer_id.is_zero() {
+                            hold.is_none() && out.value == *offer_amount
+                        } else {
+                            hold.is_some_and(|hold| {
+                                hold.id == *offer_id && hold.amount == *offer_amount
+                            })
+                        };
+                        if !offered {
+                            return Err(Error::Tx);
+                        }
+                    }
+                }
                 let op = OutPoint {
                     txid,
                     vout: vout as u32,
@@ -900,6 +1190,7 @@ impl Chain {
                         script: out.script.clone(),
                         height,
                         coinbase: false,
+                        token: tx.output_token(vout).cloned(),
                     },
                 );
             }
@@ -940,8 +1231,35 @@ impl Chain {
         Err(Error::Depth)
     }
 
-    fn commitment_of(base: &HashMap<OutPoint, UtxoEntry>, delta: &Delta) -> Hash {
+    fn commitment_of(base: &HashMap<OutPoint, UtxoEntry>, delta: &Delta, tokens_on: bool) -> Hash {
         let spent: HashSet<&OutPoint> = delta.spent.iter().map(|(op, _)| op).collect();
+        if !tokens_on {
+            let mut entries = Vec::new();
+            for (op, entry) in base {
+                if spent.contains(op) {
+                    continue;
+                }
+                entries.push((
+                    op.txid,
+                    op.vout,
+                    entry.value,
+                    &entry.script,
+                    entry.height,
+                    entry.coinbase,
+                ));
+            }
+            for (op, entry) in &delta.inserted {
+                entries.push((
+                    op.txid,
+                    op.vout,
+                    entry.value,
+                    &entry.script,
+                    entry.height,
+                    entry.coinbase,
+                ));
+            }
+            return utxo_commitment(&entries);
+        }
         let mut entries = Vec::new();
         for (op, entry) in base {
             if spent.contains(op) {
@@ -954,6 +1272,7 @@ impl Chain {
                 &entry.script,
                 entry.height,
                 entry.coinbase,
+                entry.token.as_ref(),
             ));
         }
         for (op, entry) in &delta.inserted {
@@ -964,9 +1283,210 @@ impl Chain {
                 &entry.script,
                 entry.height,
                 entry.coinbase,
+                entry.token.as_ref(),
             ));
         }
-        utxo_commitment(&entries)
+        utxo_commitment_v2(&entries)
+    }
+
+    fn apply_token_records(
+        &mut self,
+        block: &Block,
+        height: u64,
+    ) -> Vec<(Hash, Option<TokenRecord>)> {
+        // Spent outputs are still in the UTXO set here. An input created
+        // earlier in this same block is read from that earlier transaction.
+        let mut created: HashMap<OutPoint, Script> = HashMap::new();
+        let mut touched = Vec::new();
+        let mut seen = HashSet::new();
+        for tx in block.txs.iter().skip(1) {
+            if let TokenOp::Issue {
+                name,
+                ticker,
+                supply,
+            } = &tx.token_op
+            {
+                if let Some(first) = tx.inputs.first() {
+                    let creator = self
+                        .utxo
+                        .get(&first.prev)
+                        .map(|entry| entry.script.clone())
+                        .or_else(|| created.get(&first.prev).cloned());
+                    if let Some(creator) = creator {
+                        let id = token_id(
+                            &self.genesis,
+                            &first.prev.txid,
+                            first.prev.vout,
+                            name,
+                            ticker,
+                            *supply,
+                            &creator,
+                        );
+                        if seen.insert(id) {
+                            touched.push((id, self.tokens.get(&id).cloned()));
+                        }
+                        self.tokens.insert(
+                            id,
+                            TokenRecord {
+                                id,
+                                name: name.clone(),
+                                ticker: ticker.clone(),
+                                supply: *supply,
+                                burned: 0,
+                                creator,
+                                issue_txid: tx.txid(),
+                                issue_height: height,
+                            },
+                        );
+                    }
+                }
+            }
+            if let TokenOp::Burn { id, amount } = &tx.token_op {
+                if self.tokens.contains_key(id) {
+                    if seen.insert(*id) {
+                        touched.push((*id, self.tokens.get(id).cloned()));
+                    }
+                    if let Some(record) = self.tokens.get_mut(id) {
+                        // Simulate already rejected a burn past the fixed supply.
+                        // Checked add keeps a bug from wrapping the burned count.
+                        record.burned = record.burned.checked_add(*amount).unwrap_or(record.supply);
+                    }
+                }
+            }
+            let txid = tx.txid();
+            for (vout, out) in tx.outputs.iter().enumerate() {
+                created.insert(
+                    OutPoint {
+                        txid,
+                        vout: vout as u32,
+                    },
+                    out.script.clone(),
+                );
+            }
+        }
+        touched
+    }
+
+    /// Token conservation. Version 1 may not spend a token output: that is
+    /// what stops an ordinary CANARY payment from dropping tokens.
+    fn check_tokens(
+        &self,
+        tx: &Tx,
+        resolved: &[(OutPoint, UtxoEntry)],
+        issued_here: &HashMap<Hash, TokenRecord>,
+        height: u64,
+    ) -> Result<(), Error> {
+        let _ = height;
+        if tx.version == 1 {
+            if resolved.iter().any(|(_, entry)| entry.token.is_some()) {
+                return Err(Error::Tx);
+            }
+            return Ok(());
+        }
+        if resolved.is_empty() || !token_script_ok(&resolved[0].1.script) {
+            return Err(Error::Tx);
+        }
+        let mut incoming: HashMap<Hash, u64> = HashMap::new();
+        for (_, entry) in resolved {
+            if let Some(hold) = &entry.token {
+                let slot = incoming.entry(hold.id).or_insert(0);
+                *slot = slot.checked_add(hold.amount).ok_or(Error::Tx)?;
+            }
+        }
+        let mut outgoing: HashMap<Hash, u64> = HashMap::new();
+        for hold in tx.output_tokens.iter().flatten() {
+            let slot = outgoing.entry(hold.id).or_insert(0);
+            *slot = slot.checked_add(hold.amount).ok_or(Error::Tx)?;
+        }
+        let known = |id: &Hash| self.tokens.contains_key(id) || issued_here.contains_key(id);
+        match &tx.token_op {
+            TokenOp::Issue {
+                name,
+                ticker,
+                supply,
+            } => {
+                if resolved.iter().any(|(_, entry)| entry.token.is_some()) {
+                    return Err(Error::Tx);
+                }
+                let creator = &resolved[0].1.script;
+                if !matches!(creator, Script::PayToKey { .. } | Script::Vault { .. }) {
+                    return Err(Error::Tx);
+                }
+                let id = token_id(
+                    &self.genesis,
+                    &tx.inputs[0].prev.txid,
+                    tx.inputs[0].prev.vout,
+                    name,
+                    ticker,
+                    *supply,
+                    creator,
+                );
+                if known(&id) {
+                    return Err(Error::Tx);
+                }
+                let mut paid = 0u64;
+                for (vout, hold) in tx.output_tokens.iter().enumerate() {
+                    let Some(hold) = hold else {
+                        continue;
+                    };
+                    if hold.id != id || tx.outputs[vout].script != *creator {
+                        return Err(Error::Tx);
+                    }
+                    paid = paid.checked_add(hold.amount).ok_or(Error::Tx)?;
+                }
+                if paid != *supply {
+                    return Err(Error::Tx);
+                }
+            }
+            TokenOp::Transfer => {
+                if outgoing.keys().any(|id| !known(id)) {
+                    return Err(Error::Tx);
+                }
+                if incoming != outgoing {
+                    return Err(Error::Tx);
+                }
+            }
+            TokenOp::Burn { id, amount } => {
+                if !known(id) {
+                    return Err(Error::Tx);
+                }
+                let record = self
+                    .tokens
+                    .get(id)
+                    .or_else(|| issued_here.get(id))
+                    .ok_or(Error::Tx)?;
+                let burned = record.burned.checked_add(*amount).ok_or(Error::Tx)?;
+                if burned > record.supply {
+                    return Err(Error::Tx);
+                }
+                let inn = incoming.get(id).copied().unwrap_or(0);
+                let out = outgoing.get(id).copied().unwrap_or(0);
+                let expect = out.checked_add(*amount).ok_or(Error::Tx)?;
+                if inn != expect {
+                    return Err(Error::Tx);
+                }
+                for (other, qty) in &incoming {
+                    if other != id && outgoing.get(other).copied().unwrap_or(0) != *qty {
+                        return Err(Error::Tx);
+                    }
+                }
+                for other in outgoing.keys() {
+                    if other != id && !incoming.contains_key(other) {
+                        return Err(Error::Tx);
+                    }
+                }
+            }
+        }
+        let mut ids: HashSet<Hash> = incoming.keys().copied().collect();
+        ids.extend(outgoing.keys().copied());
+        if let TokenOp::Burn { id, .. } = tx.token_op {
+            ids.insert(id);
+        }
+        if ids.len() > MAX_TOKEN_IDS_PER_TX {
+            return Err(Error::Tx);
+        }
+        let _ = TOKEN_CARRIER_FEATHERS;
+        Ok(())
     }
 
     /// Drop `root` and every block that hangs off it. Used when a reorg fails
@@ -1145,6 +1665,7 @@ fn check_witness(
     sighash: &Hash,
     canary: &CanaryState,
     params: &NetworkParams,
+    ladder_on: bool,
 ) -> Result<(), Error> {
     let status = canary.status(params);
     match (script, witness) {
@@ -1180,7 +1701,11 @@ fn check_witness(
             },
             Witness::Emergency { public, signature },
         ) => {
-            let allowed = status == CanaryStatus::Red || canary.disabled[*scheme as u8 as usize];
+            let allowed = if ladder_on {
+                emergency_spend_allowed(canary, params, *scheme, true)
+            } else {
+                status == CanaryStatus::Red || canary.disabled[*scheme as u8 as usize]
+            };
             if !allowed
                 || canary.tripped[SchemeId::SlhDsaShake128s as u8 as usize]
                 || canary_crypto::backup_hash(public) != *backup_hash

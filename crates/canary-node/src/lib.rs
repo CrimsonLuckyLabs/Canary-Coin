@@ -170,6 +170,7 @@ impl Node {
         }
         let chain = loaded.chain;
         let wallet_path = config.datadir.join("wallet.json");
+        let watch_path = config.datadir.join("watch.json");
         let wallet = if wallet_path.exists() {
             let mut wallet = Wallet::load(&wallet_path).map_err(|e| e.to_string())?;
             wallet.set_hrp(&config.params.hrp);
@@ -179,6 +180,11 @@ impl Node {
                 wallet.set_scanned_height(chain.height());
                 let _ = wallet.save(&wallet_path);
             }
+            Some(wallet)
+        } else if watch_path.exists() {
+            let text = std::fs::read_to_string(&watch_path).map_err(|e| e.to_string())?;
+            let mut wallet = Wallet::from_watch(&text).map_err(|e| e.to_string())?;
+            wallet.set_hrp(&config.params.hrp);
             Some(wallet)
         } else {
             None
@@ -673,6 +679,7 @@ impl Shared {
             for tx in apply.disconnected {
                 let _ = mem.insert(&chain, tx);
             }
+            mem.drop_inactive(&chain);
             drop(mem);
         }
         let grew = matches!(apply.result, ApplyResult::Extended | ApplyResult::Reorg);
@@ -988,6 +995,13 @@ impl Shared {
     }
 
     fn save_wallet(wallet: &Wallet, path: &Path) -> Result<(), String> {
+        if wallet.is_watch_only() {
+            let watch = path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("watch.json");
+            return wallet.save_watch(&watch).map_err(|e| e.to_string());
+        }
         wallet.save(path).map_err(|e| e.to_string())
     }
 
@@ -1002,9 +1016,8 @@ impl Shared {
         let (mut wallet, phrase) = Wallet::create_with_passphrase(password, self.kdf(), passphrase)
             .map_err(|e| e.to_string())?;
         wallet.set_hrp(&self.params.hrp);
-        wallet
-            .new_address(canary_primitives::SchemeId::Falcon512)
-            .map_err(|e| e.to_string())?;
+        let scheme = self.chain.lock().unwrap().healthy_scheme();
+        wallet.new_address(scheme).map_err(|e| e.to_string())?;
         Self::save_wallet(&wallet, &self.wallet_path)?;
         *self.wallet.lock().unwrap() = Some(wallet);
         self.touch();
@@ -1012,11 +1025,10 @@ impl Shared {
     }
 
     fn new_address(&self) -> Result<String, String> {
+        let scheme = self.chain.lock().unwrap().healthy_scheme();
         let mut slot = self.wallet.lock().unwrap();
         let wallet = slot.as_mut().ok_or("no wallet")?;
-        let address = wallet
-            .new_address(canary_primitives::SchemeId::Falcon512)
-            .map_err(|e| e.to_string())?;
+        let address = wallet.new_address(scheme).map_err(|e| e.to_string())?;
         Self::save_wallet(wallet, &self.wallet_path)?;
         drop(slot);
         self.touch();
@@ -1032,6 +1044,346 @@ impl Shared {
 
     fn send(&self, to: &str, amount: &str) -> Result<String, String> {
         self.send_scheme(to, amount, None)
+    }
+
+    fn issue_token(&self, name: &str, ticker: &str, supply: u64) -> Result<String, String> {
+        let skip = self.reserved();
+        let tx = {
+            let mut slot = self.wallet.lock().unwrap();
+            let wallet = slot.as_mut().ok_or("no wallet")?;
+            let chain = self.chain.lock().unwrap();
+            let tx = wallet
+                .issue_token(&chain, name, ticker, supply, &skip)
+                .map_err(|e| e.to_string())?;
+            drop(chain);
+            Self::save_wallet(wallet, &self.wallet_path)?;
+            tx
+        };
+        let id = self.accept_tx(tx, true)?;
+        self.touch();
+        Ok(hex::encode(id.0))
+    }
+
+    fn send_token(&self, id: &str, to: &str, amount: u64) -> Result<String, String> {
+        let token = parse_token_id(id)?;
+        let skip = self.reserved();
+        let tx = {
+            let mut slot = self.wallet.lock().unwrap();
+            let wallet = slot.as_mut().ok_or("no wallet")?;
+            let chain = self.chain.lock().unwrap();
+            let hrp = canary_crypto::address_hrp(to).map_err(|e| e.to_string())?;
+            if hrp != self.params.hrp {
+                return Err("that address is for a different Canary network".into());
+            }
+            let tx = wallet
+                .send_token(&chain, token, to, amount, &skip)
+                .map_err(|e| e.to_string())?;
+            drop(chain);
+            Self::save_wallet(wallet, &self.wallet_path)?;
+            tx
+        };
+        let txid = self.accept_tx(tx, true)?;
+        self.touch();
+        Ok(hex::encode(txid.0))
+    }
+
+    fn burn_token(&self, id: &str, amount: u64) -> Result<String, String> {
+        let token = parse_token_id(id)?;
+        let skip = self.reserved();
+        let tx = {
+            let mut slot = self.wallet.lock().unwrap();
+            let wallet = slot.as_mut().ok_or("no wallet")?;
+            let chain = self.chain.lock().unwrap();
+            let tx = wallet
+                .burn_token(&chain, token, amount, &skip)
+                .map_err(|e| e.to_string())?;
+            drop(chain);
+            Self::save_wallet(wallet, &self.wallet_path)?;
+            tx
+        };
+        let txid = self.accept_tx(tx, true)?;
+        self.touch();
+        Ok(hex::encode(txid.0))
+    }
+
+    fn submit_wallet_tx(&self, tx: canary_consensus::Tx) -> Result<String, String> {
+        let raw = hex::encode(tx.encode());
+        match self.accept_tx(tx, true) {
+            Ok(txid) => {
+                self.touch();
+                Ok(hex::encode(txid.0))
+            }
+            Err(err) => Err(format!("{err}; partial {raw}")),
+        }
+    }
+
+    fn list_contracts(&self) -> Result<serde_json::Value, String> {
+        let slot = self.wallet.lock().unwrap();
+        let wallet = slot.as_ref().ok_or("no wallet")?;
+        let chain = self.chain.lock().unwrap();
+        let rows: Vec<_> = wallet
+            .list_contracts(&chain)
+            .into_iter()
+            .map(|row| {
+                serde_json::json!({
+                    "txid": row.txid,
+                    "vout": row.vout,
+                    "kind": row.kind,
+                    "height": row.height,
+                    "feathers": row.feathers,
+                    "detail": row.detail,
+                    "role": row.role,
+                })
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "contracts_active": chain.contracts_active(),
+            "contracts_activation_mtp_ms": chain.params().contracts_activation_mtp_ms,
+            "contracts": rows,
+        }))
+    }
+
+    fn create_escrow(
+        &self,
+        buyer: &str,
+        seller: &str,
+        arbiter: &str,
+        amount: u64,
+        timeout_blocks: u32,
+        claim_blocks: u32,
+        token: Option<(Hash, u64)>,
+    ) -> Result<String, String> {
+        let skip = self.reserved();
+        let tx = {
+            let mut slot = self.wallet.lock().unwrap();
+            let wallet = slot.as_mut().ok_or("no wallet")?;
+            let chain = self.chain.lock().unwrap();
+            let tx = wallet
+                .create_escrow(
+                    &chain,
+                    buyer,
+                    seller,
+                    arbiter,
+                    amount,
+                    token,
+                    timeout_blocks,
+                    claim_blocks,
+                    &skip,
+                )
+                .map_err(|e| e.to_string())?;
+            drop(chain);
+            Self::save_wallet(wallet, &self.wallet_path)?;
+            tx
+        };
+        self.submit_wallet_tx(tx)
+    }
+
+    fn create_multi(
+        &self,
+        threshold: u8,
+        signers: Vec<String>,
+        amount: u64,
+        token: Option<(Hash, u64)>,
+    ) -> Result<String, String> {
+        let skip = self.reserved();
+        let tx = {
+            let mut slot = self.wallet.lock().unwrap();
+            let wallet = slot.as_mut().ok_or("no wallet")?;
+            let chain = self.chain.lock().unwrap();
+            let tx = wallet
+                .create_multi(&chain, threshold, &signers, amount, token, &skip)
+                .map_err(|e| e.to_string())?;
+            drop(chain);
+            Self::save_wallet(wallet, &self.wallet_path)?;
+            tx
+        };
+        self.submit_wallet_tx(tx)
+    }
+
+    fn create_swap(
+        &self,
+        offer_id: Option<&str>,
+        offer_amount: u64,
+        want_id: Option<&str>,
+        want_amount: u64,
+        expiry_blocks: u32,
+    ) -> Result<String, String> {
+        let offer = match offer_id {
+            Some(id) if !id.is_empty() && id != "CANARY" => Some(parse_token_id(id)?),
+            _ => None,
+        };
+        let want = match want_id {
+            Some(id) if !id.is_empty() && id != "CANARY" => Some(parse_token_id(id)?),
+            _ => None,
+        };
+        let skip = self.reserved();
+        let tx = {
+            let mut slot = self.wallet.lock().unwrap();
+            let wallet = slot.as_mut().ok_or("no wallet")?;
+            let chain = self.chain.lock().unwrap();
+            let tx = wallet
+                .create_swap(
+                    &chain,
+                    offer,
+                    offer_amount,
+                    want,
+                    want_amount,
+                    expiry_blocks,
+                    &skip,
+                )
+                .map_err(|e| e.to_string())?;
+            drop(chain);
+            Self::save_wallet(wallet, &self.wallet_path)?;
+            tx
+        };
+        self.submit_wallet_tx(tx)
+    }
+
+    fn spend_escrow(&self, txid: &str, vout: u32, action: &str) -> Result<String, String> {
+        let id = parse_token_id(txid)?;
+        let skip = self.reserved();
+        let tx = {
+            let mut slot = self.wallet.lock().unwrap();
+            let wallet = slot.as_mut().ok_or("no wallet")?;
+            let chain = self.chain.lock().unwrap();
+            let tx = wallet
+                .spend_escrow(&chain, id, vout, action, &skip)
+                .map_err(|e| e.to_string())?;
+            drop(chain);
+            Self::save_wallet(wallet, &self.wallet_path)?;
+            tx
+        };
+        self.submit_wallet_tx(tx)
+    }
+
+    fn spend_multi(&self, txid: &str, vout: u32, address: &str) -> Result<String, String> {
+        let id = parse_token_id(txid)?;
+        let skip = self.reserved();
+        let tx = {
+            let mut slot = self.wallet.lock().unwrap();
+            let wallet = slot.as_mut().ok_or("no wallet")?;
+            let chain = self.chain.lock().unwrap();
+            let hrp = canary_crypto::address_hrp(address).map_err(|e| e.to_string())?;
+            if hrp != self.params.hrp {
+                return Err("that address is for a different Canary network".into());
+            }
+            let tx = wallet
+                .spend_multi(&chain, id, vout, address, &skip)
+                .map_err(|e| e.to_string())?;
+            drop(chain);
+            Self::save_wallet(wallet, &self.wallet_path)?;
+            tx
+        };
+        self.submit_wallet_tx(tx)
+    }
+
+    fn fill_swap(&self, txid: &str, vout: u32) -> Result<String, String> {
+        let id = parse_token_id(txid)?;
+        let skip = self.reserved();
+        let tx = {
+            let mut slot = self.wallet.lock().unwrap();
+            let wallet = slot.as_mut().ok_or("no wallet")?;
+            let chain = self.chain.lock().unwrap();
+            let tx = wallet
+                .fill_swap(&chain, id, vout, &skip)
+                .map_err(|e| e.to_string())?;
+            drop(chain);
+            Self::save_wallet(wallet, &self.wallet_path)?;
+            tx
+        };
+        self.submit_wallet_tx(tx)
+    }
+
+    fn cancel_swap(&self, txid: &str, vout: u32) -> Result<String, String> {
+        let id = parse_token_id(txid)?;
+        let skip = self.reserved();
+        let tx = {
+            let mut slot = self.wallet.lock().unwrap();
+            let wallet = slot.as_mut().ok_or("no wallet")?;
+            let chain = self.chain.lock().unwrap();
+            let tx = wallet
+                .cancel_swap(&chain, id, vout, &skip)
+                .map_err(|e| e.to_string())?;
+            drop(chain);
+            Self::save_wallet(wallet, &self.wallet_path)?;
+            tx
+        };
+        self.submit_wallet_tx(tx)
+    }
+
+    fn export_watch(&self) -> Result<String, String> {
+        let mut slot = self.wallet.lock().unwrap();
+        let wallet = slot.as_mut().ok_or("no wallet")?;
+        let text = wallet.export_watch().map_err(|e| e.to_string())?;
+        Self::save_wallet(wallet, &self.wallet_path)?;
+        self.touch();
+        Ok(text)
+    }
+
+    fn load_watch(&self, text: &str) -> Result<(), String> {
+        if self.wallet_path.exists() {
+            return Err(
+                "this datadir has a seed wallet; load a watch file only on a machine without wallet.json"
+                    .into(),
+            );
+        }
+        let mut wallet = canary_wallet::Wallet::from_watch(text).map_err(|e| e.to_string())?;
+        wallet.set_hrp(&self.params.hrp);
+        Self::save_wallet(&wallet, &self.wallet_path)?;
+        *self.wallet.lock().unwrap() = Some(wallet);
+        self.touch();
+        Ok(())
+    }
+
+    fn prepare_request(&self, kind: &str, args: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let skip = self.reserved();
+        let mut slot = self.wallet.lock().unwrap();
+        let wallet = slot.as_mut().ok_or("no wallet")?;
+        let chain = self.chain.lock().unwrap();
+        let request = wallet
+            .prepare(&chain, |wallet| {
+                prepare_kind(wallet, &chain, kind, args, &skip)
+            })
+            .map_err(|e| e.to_string())?;
+        drop(chain);
+        Self::save_wallet(wallet, &self.wallet_path)?;
+        serde_json::to_value(request).map_err(|e| e.to_string())
+    }
+
+    fn sign_offline(&self, raw: &str, confirm: &str) -> Result<serde_json::Value, String> {
+        let request = canary_wallet::request_from_json(raw).map_err(|e| e.to_string())?;
+        let mut slot = self.wallet.lock().unwrap();
+        let wallet = slot.as_mut().ok_or("no wallet")?;
+        let genesis = self.chain.lock().unwrap().genesis();
+        let signed = wallet
+            .sign_offline(&request, &genesis, confirm)
+            .map_err(|e| e.to_string())?;
+        self.touch();
+        serde_json::to_value(signed).map_err(|e| e.to_string())
+    }
+
+    fn submit_signed(&self, raw: &str, signed_hex: &str) -> Result<String, String> {
+        let request = canary_wallet::request_from_json(raw).map_err(|e| e.to_string())?;
+        let (tx, complete) = {
+            let chain = self.chain.lock().unwrap();
+            canary_wallet::verify_signed(&chain, &request, signed_hex).map_err(|e| e.to_string())?
+        };
+        if !complete {
+            return Ok(format!("partial {}", hex::encode(tx.encode())));
+        }
+        let id = self.accept_tx(tx, true)?;
+        self.touch();
+        Ok(hex::encode(id.0))
+    }
+
+    fn sign_contract(&self, raw_hex: &str) -> Result<String, String> {
+        let mut slot = self.wallet.lock().unwrap();
+        let wallet = slot.as_mut().ok_or("no wallet")?;
+        let chain = self.chain.lock().unwrap();
+        let tx = wallet
+            .sign_contract(&chain, raw_hex)
+            .map_err(|e| e.to_string())?;
+        Ok(hex::encode(tx.encode()))
     }
 
     fn send_scheme(&self, to: &str, amount: &str, scheme: Option<&str>) -> Result<String, String> {
@@ -1121,6 +1473,159 @@ impl Shared {
 
     fn net_banned(&self) -> u64 {
         self.banned.load(Ordering::Relaxed)
+    }
+}
+
+fn parse_token_id(text: &str) -> Result<Hash, String> {
+    let bytes = hex::decode(text.trim()).map_err(|_| "token id must be 64 hex characters".to_string())?;
+    if bytes.len() != 32 {
+        return Err("token id must be 64 hex characters".into());
+    }
+    let mut id = [0u8; 32];
+    id.copy_from_slice(&bytes);
+    Ok(Hash(id))
+}
+
+fn arg_text(args: &serde_json::Value, index: usize) -> Result<String, String> {
+    args.get(index)
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| format!("missing argument {index}"))
+}
+
+fn arg_u64(args: &serde_json::Value, index: usize) -> Result<u64, String> {
+    if let Some(value) = args.get(index).and_then(|value| value.as_u64()) {
+        return Ok(value);
+    }
+    arg_text(args, index)?
+        .parse()
+        .map_err(|_| format!("bad number at {index}"))
+}
+
+fn prepare_kind(
+    wallet: &mut Wallet,
+    chain: &canary_consensus::Chain,
+    kind: &str,
+    args: &serde_json::Value,
+    skip: &HashSet<OutPoint>,
+) -> Result<canary_consensus::Tx, canary_wallet::WalletError> {
+    let fail = |message: String| canary_wallet::WalletError::Message(message);
+    match kind {
+        "send" => wallet.send_canary(chain, &arg_text(args, 0).map_err(fail)?, &arg_text(args, 1).map_err(fail)?, skip),
+        "sendtoken" => wallet.send_token(
+            chain,
+            parse_token_id(&arg_text(args, 0).map_err(fail)?).map_err(fail)?,
+            &arg_text(args, 1).map_err(fail)?,
+            arg_u64(args, 2).map_err(fail)?,
+            skip,
+        ),
+        "issuetoken" => wallet.issue_token(
+            chain,
+            &arg_text(args, 0).map_err(fail)?,
+            &arg_text(args, 1).map_err(fail)?,
+            arg_u64(args, 2).map_err(fail)?,
+            skip,
+        ),
+        "burntoken" => wallet.burn_token(
+            chain,
+            parse_token_id(&arg_text(args, 0).map_err(fail)?).map_err(fail)?,
+            arg_u64(args, 1).map_err(fail)?,
+            skip,
+        ),
+        "createescrow" => {
+            let token_id = arg_text(args, 6).unwrap_or_default();
+            let token = if token_id.trim().is_empty() {
+                None
+            } else {
+                Some((
+                    parse_token_id(&token_id).map_err(fail)?,
+                    arg_u64(args, 7).map_err(fail)?,
+                ))
+            };
+            wallet.create_escrow(
+                chain,
+                &arg_text(args, 0).map_err(fail)?,
+                &arg_text(args, 1).map_err(fail)?,
+                &arg_text(args, 2).map_err(fail)?,
+                arg_u64(args, 3).map_err(fail)?,
+                token,
+                arg_u64(args, 4).map_err(fail)? as u32,
+                arg_u64(args, 5).map_err(fail)? as u32,
+                skip,
+            )
+        }
+        "createmulti" => {
+            let signers = if let Some(list) = args.get(1).and_then(|value| value.as_array()) {
+                list.iter()
+                    .map(|item| item.as_str().unwrap_or("").to_string())
+                    .collect::<Vec<_>>()
+            } else {
+                arg_text(args, 1)
+                    .map_err(fail)?
+                    .split(',')
+                    .map(|item| item.trim().to_string())
+                    .filter(|item| !item.is_empty())
+                    .collect()
+            };
+            wallet.create_multi(
+                chain,
+                arg_u64(args, 0).map_err(fail)? as u8,
+                &signers,
+                arg_u64(args, 2).map_err(fail)?,
+                None,
+                skip,
+            )
+        }
+        "createswap" => {
+            let offer = arg_text(args, 0).unwrap_or_default();
+            let want = arg_text(args, 2).unwrap_or_default();
+            let offer_id = if offer.is_empty() || offer == "CANARY" {
+                None
+            } else {
+                Some(parse_token_id(&offer).map_err(fail)?)
+            };
+            let want_id = if want.is_empty() || want == "CANARY" {
+                None
+            } else {
+                Some(parse_token_id(&want).map_err(fail)?)
+            };
+            wallet.create_swap(
+                chain,
+                offer_id,
+                arg_u64(args, 1).map_err(fail)?,
+                want_id,
+                arg_u64(args, 3).map_err(fail)?,
+                arg_u64(args, 4).map_err(fail)? as u32,
+                skip,
+            )
+        }
+        "spendescrow" => wallet.spend_escrow(
+            chain,
+            parse_token_id(&arg_text(args, 0).map_err(fail)?).map_err(fail)?,
+            arg_u64(args, 1).map_err(fail)? as u32,
+            &arg_text(args, 2).map_err(fail)?,
+            skip,
+        ),
+        "spendmulti" => wallet.spend_multi(
+            chain,
+            parse_token_id(&arg_text(args, 0).map_err(fail)?).map_err(fail)?,
+            arg_u64(args, 1).map_err(fail)? as u32,
+            &arg_text(args, 2).map_err(fail)?,
+            skip,
+        ),
+        "fillswap" => wallet.fill_swap(
+            chain,
+            parse_token_id(&arg_text(args, 0).map_err(fail)?).map_err(fail)?,
+            arg_u64(args, 1).map_err(fail)? as u32,
+            skip,
+        ),
+        "cancelswap" => wallet.cancel_swap(
+            chain,
+            parse_token_id(&arg_text(args, 0).map_err(fail)?).map_err(fail)?,
+            arg_u64(args, 1).map_err(fail)? as u32,
+            skip,
+        ),
+        _ => Err(fail("unknown prepare kind".into())),
     }
 }
 
@@ -2032,6 +2537,27 @@ mod tests {
         assert!(body.contains("Not enough blocks yet"), "{body}");
         assert!(!body.to_lowercase().contains("cookie"));
         assert!(!body.contains("wallet"));
+        let overview = http_json(&bound, "/api/explorer");
+        assert_eq!(overview["tokens_active"], false);
+        assert_eq!(overview["contracts_active"], false);
+        assert_eq!(
+            NetworkParams::mainnet_draft().tokens_activation_mtp_ms,
+            Some(canary_consensus::TOKEN_CONTRACT_ACTIVATION_MTP_MS)
+        );
+        assert_eq!(
+            NetworkParams::mainnet_draft().contracts_activation_mtp_ms,
+            Some(canary_consensus::TOKEN_CONTRACT_ACTIVATION_MTP_MS)
+        );
+        assert_eq!(
+            NetworkParams::testnet().tokens_activation_mtp_ms,
+            Some(canary_consensus::TOKEN_CONTRACT_ACTIVATION_MTP_MS)
+        );
+        assert_eq!(
+            NetworkParams::testnet().contracts_activation_mtp_ms,
+            Some(canary_consensus::TOKEN_CONTRACT_ACTIVATION_MTP_MS)
+        );
+        assert!(NetworkParams::devnet().tokens_activation_mtp_ms.is_none());
+        assert!(NetworkParams::devnet().contracts_activation_mtp_ms.is_none());
         let denied = http_get(&bound, "POST", "/api/explorer");
         assert!(denied.contains("read requests"), "{denied}");
         let pool = http_get(&bound, "GET", "/api/mempool");
@@ -2086,6 +2612,15 @@ mod tests {
         assert!(confirmed["size"].as_u64().unwrap() > 0);
         assert!(confirmed["outputs"].as_array().unwrap().len() >= 1);
         assert_eq!(confirmed["outputs"][0]["kind"], "null");
+        assert_eq!(confirmed["version"], 1);
+        assert_eq!(confirmed["token_op"]["kind"], "transfer");
+        assert!(confirmed["outputs"][0]["token"].is_null());
+        let tokens = http_json(&bound, "/api/tokens");
+        assert_eq!(tokens["tokens_active"], false);
+        assert_eq!(tokens["tokens"].as_array().unwrap().len(), 0);
+        let contracts = http_json(&bound, "/api/contracts");
+        assert_eq!(contracts["contracts_active"], false);
+        assert_eq!(contracts["contracts"].as_array().unwrap().len(), 0);
         let by_hash = http_json(
             &bound,
             "/api/block?q=2e3eda3849a528b9496cb3d9c258523dade38bbb1ee1a3e741e959c85d3bb1db",
@@ -2204,6 +2739,260 @@ mod tests {
             .unwrap()
             .iter()
             .any(|id| id == &txid));
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_http_shows_tokens_contracts_and_signed_payments() {
+        let dir = std::env::temp_dir().join(format!(
+            "canary-explorer-assets-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut params = NetworkParams::devnet();
+        params.tokens_activation_mtp_ms = Some(0);
+        params.contracts_activation_mtp_ms = Some(0);
+        let node = Node::start(NodeConfig {
+            datadir: dir.clone(),
+            rpc_port: 0,
+            params,
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        })
+        .expect("devnet starts");
+        let bound = node
+            .serve_explorer("127.0.0.1:0".parse().unwrap())
+            .expect("explorer");
+        node.create_wallet("pw").unwrap();
+        let receive = node
+            .rpc("getreceivingaddress", serde_json::json!([]))
+            .unwrap()["result"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let other = node.new_address().unwrap();
+        let arbiter = node.new_address().unwrap();
+        node.rpc("setminingpayout", serde_json::json!([receive.clone()]))
+            .unwrap();
+        node.set_mining(true).unwrap();
+        wait_until("mature coinbase", || node.height() >= 3).unwrap();
+        node.set_mining(false).unwrap();
+
+        let issue = node
+            .rpc(
+                "issuetoken",
+                serde_json::json!(["Canary Bird", "BIRD", 100]),
+            )
+            .unwrap()["result"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        node.set_mining(true).unwrap();
+        wait_until("issue confirms", || {
+            node.shared.mempool.lock().unwrap().is_empty()
+        })
+        .unwrap();
+        node.set_mining(false).unwrap();
+        let tokens = http_json(&bound, "/api/tokens");
+        assert_eq!(tokens["tokens_active"], true);
+        let token_id = tokens["tokens"][0]["id"].as_str().unwrap().to_string();
+        let token = http_json(&bound, &format!("/api/token?id={token_id}"));
+        assert_eq!(token["ticker"], "BIRD");
+        assert_eq!(token["supply"], 100);
+        assert_eq!(token["issue_txid"], issue);
+        assert_eq!(token["events"][0]["kind"], "issue");
+        let issued = http_json(&bound, &format!("/api/tx?q={issue}"));
+        assert_eq!(issued["token_op"]["kind"], "issue");
+        assert_eq!(issued["signed_with"][0], "falcon-512");
+        assert!(issued["signature_note"]
+            .as_str()
+            .unwrap()
+            .contains("does not record whether the signature was made"));
+        assert!(!issued.to_string().to_lowercase().contains("hardware"));
+
+        let transfer = node
+            .rpc(
+                "sendtoken",
+                serde_json::json!([token_id.clone(), other.clone(), 10]),
+            )
+            .unwrap()["result"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        node.set_mining(true).unwrap();
+        wait_until("token transfer confirms", || {
+            node.shared.mempool.lock().unwrap().is_empty()
+        })
+        .unwrap();
+        node.set_mining(false).unwrap();
+        let burn = node
+            .rpc("burntoken", serde_json::json!([token_id.clone(), 5]))
+            .unwrap_or_else(|err| panic!("burntoken: {err}"))["result"]
+            .as_str()
+            .unwrap_or_else(|| panic!("burntoken returned no txid"))
+            .to_string();
+        node.set_mining(true).unwrap();
+        wait_until("token burn confirms", || {
+            node.shared.mempool.lock().unwrap().is_empty()
+        })
+        .unwrap();
+        node.set_mining(false).unwrap();
+        let moved = http_json(&bound, &format!("/api/tx?q={transfer}"));
+        assert!(moved["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|output| output["token"] == token_id && output["token_amount"] == 10));
+        let burned = http_json(&bound, &format!("/api/tx?q={burn}"));
+        assert_eq!(burned["token_op"]["kind"], "burn");
+        assert_eq!(burned["token_op"]["amount"], 5);
+        let token = http_json(&bound, &format!("/api/token?id={token_id}"));
+        assert_eq!(token["burned"], 5);
+        assert_eq!(token["circulating"], 95);
+        let kinds: Vec<_> = token["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["kind"].as_str().unwrap().to_string())
+            .collect();
+        assert!(kinds.iter().any(|kind| kind == "issue"), "{kinds:?}");
+        assert!(kinds.iter().any(|kind| kind == "transfer"), "{kinds:?}");
+        assert!(kinds.iter().any(|kind| kind == "burn"), "{kinds:?}");
+        let holder = http_json(&bound, &format!("/api/address?q={other}"));
+        assert_eq!(holder["tokens"][0]["id"], token_id);
+        assert_eq!(holder["tokens"][0]["amount"], 10);
+
+        let escrow_reply = node
+            .rpc(
+                "createescrow",
+                serde_json::json!([receive.clone(), other.clone(), arbiter.clone(), 50_000, 4, 8]),
+            )
+            .unwrap_or_else(|err| panic!("createescrow: {err}"));
+        let escrow = escrow_reply["result"]
+            .as_str()
+            .unwrap_or_else(|| panic!("createescrow: {escrow_reply}"))
+            .to_string();
+        let multi_reply = node
+            .rpc(
+                "createmulti",
+                serde_json::json!([2, [receive.clone(), other.clone()], 40_000]),
+            )
+            .unwrap_or_else(|err| panic!("createmulti: {err}"));
+        let multi = multi_reply["result"]
+            .as_str()
+            .unwrap_or_else(|| panic!("createmulti: {multi_reply}"))
+            .to_string();
+        let swap_reply = node
+            .rpc(
+                "createswap",
+                serde_json::json!(["CANARY", 20_000, token_id.clone(), 1, 12]),
+            )
+            .unwrap_or_else(|err| panic!("createswap: {err}"));
+        let swap = swap_reply["result"]
+            .as_str()
+            .unwrap_or_else(|| panic!("createswap: {swap_reply}"))
+            .to_string();
+        node.set_mining(true).unwrap();
+        wait_until("contracts confirm", || {
+            node.shared.mempool.lock().unwrap().is_empty()
+        })
+        .unwrap();
+        node.set_mining(false).unwrap();
+
+        let open = http_json(&bound, "/api/contracts");
+        assert_eq!(open["contracts_active"], true);
+        let kinds: Vec<_> = open["contracts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["kind"].as_str().unwrap().to_string())
+            .collect();
+        assert!(kinds.iter().any(|kind| kind == "escrow"), "{kinds:?}");
+        assert!(kinds.iter().any(|kind| kind == "multisig"), "{kinds:?}");
+        assert!(kinds.iter().any(|kind| kind == "swap"), "{kinds:?}");
+
+        let escrow_tx = http_json(&bound, &format!("/api/tx?q={escrow}"));
+        let escrow_out = escrow_tx["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|output| output["kind"] == "escrow")
+            .expect("escrow output");
+        let escrow_vout = escrow_out["vout"].as_u64().unwrap();
+        assert_eq!(escrow_out["buyer"], receive);
+        let open_escrow = http_json(
+            &bound,
+            &format!("/api/contract?txid={escrow}&vout={escrow_vout}"),
+        );
+        assert_eq!(open_escrow["status"], "open");
+        assert_eq!(open_escrow["seller"], other);
+        let party = http_json(&bound, &format!("/api/address?q={other}"));
+        assert!(party["contracts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["txid"] == escrow));
+
+        let multi_tx = http_json(&bound, &format!("/api/tx?q={multi}"));
+        assert!(multi_tx["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|output| output["kind"] == "multisig" && output["threshold"] == 2));
+        let swap_tx = http_json(&bound, &format!("/api/tx?q={swap}"));
+        assert!(swap_tx["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|output| output["kind"] == "swap" && output["want_id"] == token_id));
+
+        let settled_reply = node
+            .rpc(
+                "spendescrow",
+                serde_json::json!([escrow.clone(), escrow_vout, "release"]),
+            )
+            .unwrap_or_else(|err| panic!("spendescrow: {err}"));
+        let settled = settled_reply["result"]
+            .as_str()
+            .unwrap_or_else(|| panic!("spendescrow: {settled_reply}"))
+            .to_string();
+        node.set_mining(true).unwrap();
+        wait_until("escrow settles", || {
+            node.shared.mempool.lock().unwrap().is_empty()
+        })
+        .unwrap();
+        node.set_mining(false).unwrap();
+        let closed = http_json(
+            &bound,
+            &format!("/api/contract?txid={escrow}&vout={escrow_vout}"),
+        );
+        assert_eq!(closed["status"], "settled");
+        assert_eq!(closed["settlement"]["txid"], settled);
+        assert_eq!(closed["settlement"]["witness"]["action"], "release");
+        let spend = http_json(&bound, &format!("/api/tx?q={settled}"));
+        assert_eq!(spend["inputs"][0]["kind"], "escrow");
+        assert_eq!(spend["inputs"][0]["action"], "release");
+        let recent = http_json(&bound, "/api/contracts");
+        assert!(recent["settled"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["txid"] == escrow && row["status"] == "settled"));
+
+        let denied = http_get(&bound, "POST", "/api/contract?txid=00&vout=0");
+        assert!(denied.contains("read requests"), "{denied}");
         drop(node);
         let _ = std::fs::remove_dir_all(&dir);
     }

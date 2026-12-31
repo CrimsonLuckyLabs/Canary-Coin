@@ -902,6 +902,16 @@ h2 {
   font-size: 0.75rem;
   overflow-wrap: anywhere;
 }
+.io-extra {
+  margin: 0;
+  color: #6f6c64;
+  font-size: 0.75rem;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+#ex-tokens .move, #ex-contracts .move, .detail-page .move {
+  min-width: 0;
+}
 .io-row .addr, .io-row .txid {
   flex: 1;
   font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
@@ -1155,7 +1165,7 @@ h2 {
 }
 .fork-note p + p { margin-top: 0.35rem; }
 
-#explorer, #ladder, #blocks, #mempool, #pool, #about, #specs, #start, #detail {
+#explorer, #ladder, #blocks, #mempool, #tokens, #contracts, #pool, #about, #specs, #start, #detail {
   scroll-margin-top: calc(var(--header-h) + 10px);
 }
 
@@ -1430,5 +1440,11 @@ body.detail-view #overview { display: none; }
   .block-tx-id .hash-full { text-align: left; }
   .io-prev, .io-party, .addr-row {
     flex-wrap: wrap;
+  }
+  #tokens .section-head, #contracts .section-head, #tokens .move, #contracts .move {
+    gap: 0.25rem;
+  }
+  #ex-tokens .move, #ex-contracts .move, .detail-page .token-hero, .detail-page .contract-hero {
+    padding: 10px 12px;
   }
 }
