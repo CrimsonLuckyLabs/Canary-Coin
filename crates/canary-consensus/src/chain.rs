@@ -22,7 +22,11 @@ use crate::types::{
 use canary_pow::{verify, verify_stored};
 use canary_primitives::{Hash, SchemeId};
 use num_bigint::BigUint;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+/// Deepest reorg a node will apply. Checked before any tip is disconnected.
+pub const MAX_REORG_DEPTH: usize = 10_000;
+const MAX_ORPHANS: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UtxoEntry {
@@ -98,6 +102,10 @@ pub struct Chain {
     canary: CanaryState,
     tokens: HashMap<Hash, TokenRecord>,
     orphans: HashMap<Hash, Block>,
+    /// Insertion order for [`Self::orphans`]. Oldest hashes sit at the front.
+    orphan_order: VecDeque<Hash>,
+    #[cfg(test)]
+    reorg_limit: usize,
 }
 
 impl Chain {
@@ -121,6 +129,9 @@ impl Chain {
             canary: CanaryState::launch(),
             tokens: HashMap::new(),
             orphans: HashMap::new(),
+            orphan_order: VecDeque::new(),
+            #[cfg(test)]
+            reorg_limit: MAX_REORG_DEPTH,
         };
         chain.blocks.insert(hash, block);
         chain.work.insert(hash, BigUint::from(0u32));
@@ -310,6 +321,44 @@ impl Chain {
             .unwrap_or_else(|| BigUint::from(0u32))
     }
 
+    /// Cumulative work as lowercase hex, for the peer status exchange.
+    pub fn tip_work_hex(&self) -> String {
+        self.tip_work().to_str_radix(16)
+    }
+
+    fn reorg_limit(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.reorg_limit
+        }
+        #[cfg(not(test))]
+        {
+            MAX_REORG_DEPTH
+        }
+    }
+
+    /// Cheap header checks that do not re-run the lattice search.
+    /// Shape, norm bound, and lottery still run. Used when a peer sends
+    /// headers ahead of the bodies.
+    pub fn header_cheap_ok(&self, header: &Header) -> bool {
+        if header.version != 1 || header.network_id != self.params.network_id {
+            return false;
+        }
+        if !header.aux.is_zero() {
+            return false;
+        }
+        let seed = header.lattice_seed();
+        verify_stored(
+            &seed.0,
+            header.dimension,
+            header.f_millis,
+            &header.vector,
+            &header.hash(),
+            &header.lottery_target,
+        )
+        .is_ok()
+    }
+
     pub fn canon_hashes(&self) -> &[Hash] {
         &self.canon
     }
@@ -479,6 +528,9 @@ impl Chain {
             &view.recent[view.recent.len() - 1],
         )?;
         let height = view.parent_height + 1;
+        if sigop_count(&txs) > MAX_SIGOPS {
+            return Err(Error::Size);
+        }
         let mut delta = if txs.is_empty() {
             Delta {
                 fee: 0,
@@ -569,7 +621,11 @@ impl Chain {
             utxo_root: root,
             vector: Vec::new(),
         };
-        Ok(Block { header, txs: all })
+        let block = Block { header, txs: all };
+        if block.encode().len() > self.params.max_block_bytes as usize {
+            return Err(Error::Size);
+        }
+        Ok(block)
     }
 
     pub fn consider(&mut self, block: Block, now: u64) -> Result<Apply, Error> {
@@ -603,10 +659,7 @@ impl Chain {
             if block.header.prev.is_zero() {
                 return Err(Error::BadParent);
             }
-            if self.orphans.len() >= 32 {
-                self.orphans.clear();
-            }
-            self.orphans.insert(hash, block);
+            self.remember_orphan(hash, block);
             return Ok(Apply {
                 result: ApplyResult::Orphan,
                 disconnected: Vec::new(),
@@ -661,7 +714,7 @@ impl Chain {
                 break;
             }
             for block in ready {
-                self.orphans.remove(&block.hash());
+                self.forget_orphan(&block.hash());
                 if let Ok(apply) = self.consider_inner(block, now, check_sigs, search_pow) {
                     out.extend(apply.disconnected);
                 }
@@ -682,11 +735,12 @@ impl Chain {
         if !self.height_of.contains_key(&ancestor) {
             return Err(Error::BadParent);
         }
+        let disconnect = self.canonical_depth_to(&ancestor)?;
+        if disconnect > self.reorg_limit() || fork.len() > self.reorg_limit() {
+            return Err(Error::Depth);
+        }
         let mut old = Vec::new();
         while self.tip != ancestor {
-            if old.len() > 10_000 {
-                return Err(Error::Depth);
-            }
             old.push(self.disconnect_tip()?);
         }
         let mut disconnected = Vec::new();
@@ -702,7 +756,11 @@ impl Chain {
                     let _ = self.disconnect_tip();
                 }
                 for block in old.iter().rev() {
-                    self.connect_on_tip(block.clone(), now, true, true)
+                    // These blocks were already accepted. Replay the cheap
+                    // proof and a clock that cannot make a stored timestamp
+                    // look too far ahead of `now`.
+                    let replay_now = now.max(block.header.time);
+                    self.connect_on_tip(block.clone(), replay_now, true, false)
                         .map_err(|_| Error::Message("reorg rollback failed"))?;
                 }
                 self.discard_branch(failed);
@@ -710,6 +768,39 @@ impl Chain {
             }
         }
         Ok(disconnected)
+    }
+
+    fn canonical_depth_to(&self, ancestor: &Hash) -> Result<usize, Error> {
+        let mut depth = 0usize;
+        let mut hash = self.tip;
+        while hash != *ancestor {
+            depth = depth.saturating_add(1);
+            if depth > self.reorg_limit() {
+                return Err(Error::Depth);
+            }
+            let block = self.blocks.get(&hash).ok_or(Error::BadParent)?;
+            hash = block.header.prev;
+        }
+        Ok(depth)
+    }
+
+    fn remember_orphan(&mut self, hash: Hash, block: Block) {
+        if self.orphans.contains_key(&hash) {
+            return;
+        }
+        while self.orphans.len() >= MAX_ORPHANS {
+            let Some(oldest) = self.orphan_order.pop_front() else {
+                break;
+            };
+            self.orphans.remove(&oldest);
+        }
+        self.orphan_order.push_back(hash);
+        self.orphans.insert(hash, block);
+    }
+
+    fn forget_orphan(&mut self, hash: &Hash) {
+        self.orphans.remove(hash);
+        self.orphan_order.retain(|have| have != hash);
     }
 
     fn collect_fork(&self, tip: Hash) -> Result<Vec<Block>, Error> {
@@ -723,7 +814,7 @@ impl Chain {
             let prev = block.header.prev;
             seq.push(block);
             hash = prev;
-            if seq.len() > 10_000 {
+            if seq.len() > self.reorg_limit() {
                 return Err(Error::Depth);
             }
         }
@@ -1749,5 +1840,37 @@ fn check_witness(
                 .map_err(|_| Error::Witness)
         }
         _ => Err(Error::Witness),
+    }
+}
+
+#[cfg(test)]
+impl Chain {
+    pub fn set_reorg_limit(&mut self, limit: usize) {
+        self.reorg_limit = limit.max(1);
+    }
+
+    pub fn orphan_len(&self) -> usize {
+        self.orphans.len()
+    }
+
+    pub fn has_orphan(&self, hash: &Hash) -> bool {
+        self.orphans.contains_key(hash)
+    }
+
+    /// Store a block that already passed header checks, without connecting it.
+    pub fn remember_side_for_test(&mut self, block: Block) {
+        let hash = block.hash();
+        let parent_work = self
+            .work
+            .get(&block.header.prev)
+            .cloned()
+            .unwrap_or_else(|| BigUint::from(0u32));
+        self.work
+            .insert(hash, parent_work + block_work(&block.header));
+        self.blocks.insert(hash, block);
+    }
+
+    pub fn reorg_to_for_test(&mut self, new_tip: Hash, now: u64) -> Result<Vec<Tx>, Error> {
+        self.reorg_to(new_tip, now, true, true)
     }
 }

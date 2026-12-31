@@ -345,7 +345,8 @@ pub struct NetworkParams {
     /// When true, the miner stamps wall-clock time. Devnet stamps
     /// `parent + target_spacing` so tests do not wait on the clock.
     pub wall_clock: bool,
-    /// Height and expected header hash. Empty until a public chain exists.
+    /// Height and expected header hash. Mainnet pins a few settled heights.
+    /// Devnet and testnet leave this empty.
     pub checkpoints: Vec<(u64, Hash)>,
     /// Real keygen public keys, one per ladder scheme. Mainnet starts empty.
     /// Devnet and testnet hold keys from the published TEST-ONLY seed.
@@ -357,6 +358,37 @@ pub struct NetworkParams {
 
 fn test_honeypot_keys(network_id: u32) -> [Vec<u8>; 4] {
     SchemeId::all().map(|scheme| canary_crypto::honeypot_test_public(network_id, scheme))
+}
+
+/// Settled mainnet header hashes, read from the public explorer.
+/// A node that reaches one of these heights rejects any other hash.
+fn mainnet_checkpoints() -> Vec<(u64, Hash)> {
+    const ROWS: [(u64, &str); 4] = [
+        (
+            1,
+            "000ea1071bfeedacf50430b84b5eaa0709a5973d55157f1a1986c0312c6a4858",
+        ),
+        (
+            10_000,
+            "0000033fd74538abcd70f6c10d99bb17f918251bc03b95a25d35c02ca47b7d0e",
+        ),
+        (
+            20_000,
+            "00000a00cb0d2cd7d5f4394ada3182c00e07ab02e39faa9256098ffab77fadce",
+        ),
+        (
+            29_000,
+            "00000892d0ca4ca10bcdffcb881eda4fce07d767faa0b68f5614e89f7d924523",
+        ),
+    ];
+    ROWS.iter()
+        .map(|(height, hex)| {
+            (
+                *height,
+                Hash::from_hex(hex).expect("mainnet checkpoint hash"),
+            )
+        })
+        .collect()
 }
 
 impl NetworkParams {
@@ -408,6 +440,7 @@ impl NetworkParams {
         p.ladder_activation_mtp_ms = Some(TOKEN_CONTRACT_ACTIVATION_MTP_MS);
         p.launchable =
             !MAINNET_HEADLINE.contains("PLACEHOLDER") && p.honeypot_keys_configured();
+        p.checkpoints = mainnet_checkpoints();
         p
     }
 

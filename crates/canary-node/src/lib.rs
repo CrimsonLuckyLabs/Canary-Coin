@@ -12,7 +12,8 @@ mod rpc_wallet;
 use canary_consensus::{ApplyResult, Block, Chain, NetworkParams, OutPoint, Script, Tx};
 use canary_crypto::KdfParams;
 use canary_mempool::Mempool;
-use canary_p2p::{spawn, BlockTake, Cmd, HeaderPlan, Hooks, Net, PeerLimits, Tip};
+use canary_mempool::MempoolError;
+use canary_p2p::{spawn, BlockTake, Cmd, HeaderPlan, Hooks, Net, PeerLimits, Tip, TxTake};
 use canary_primitives::Hash;
 use canary_storage::Store;
 use canary_wallet::{script_from_address, Wallet};
@@ -102,6 +103,8 @@ struct Shared {
     scan_running: AtomicBool,
     /// Highest height reported by a connected peer. Zero until Status arrives.
     best_peer_height: Arc<AtomicU64>,
+    /// True when a connected peer has more cumulative work than this node.
+    peer_ahead: Arc<AtomicBool>,
     /// When true, hashing pauses at 0 peers and resumes when a peer connects.
     pause_without_peers: AtomicBool,
     /// User asked to mine. Distinct from hashing, which may be paused.
@@ -233,6 +236,7 @@ impl Node {
             rescan_due_ms: AtomicU64::new(0),
             scan_running: AtomicBool::new(false),
             best_peer_height: Arc::new(AtomicU64::new(0)),
+            peer_ahead: Arc::new(AtomicBool::new(false)),
             pause_without_peers: AtomicBool::new(false),
             mine_requested: AtomicBool::new(false),
         });
@@ -253,6 +257,7 @@ impl Node {
             &identity,
             public_addr.clone(),
             shared.best_peer_height.clone(),
+            shared.peer_ahead.clone(),
             limits,
         ) {
             Ok(net) => net,
@@ -266,6 +271,7 @@ impl Node {
                 &identity,
                 public_addr,
                 shared.best_peer_height.clone(),
+                shared.peer_ahead.clone(),
                 limits,
             )
             .map_err(|fallback| format!("{err}; {fallback}"))?,
@@ -426,8 +432,21 @@ fn hooks(shared: Arc<Shared>) -> Hooks {
             }
         }),
         on_tx: Arc::new(move |body| {
-            if let Ok(tx) = Tx::decode(&body) {
-                let _ = txs.accept_tx(tx, false);
+            let Ok(tx) = Tx::decode(&body) else {
+                return TxTake::Rejected;
+            };
+            match txs.accept_tx(tx, false) {
+                Ok(_) => TxTake::Kept,
+                Err(err)
+                    if err == format!("{:?}", MempoolError::Consensus)
+                        || err == format!("{:?}", MempoolError::Duplicate)
+                        || err == format!("{:?}", MempoolError::LockTime)
+                        || err == format!("{:?}", MempoolError::Immature)
+                        || err == format!("{:?}", MempoolError::Coinbase) =>
+                {
+                    TxTake::Rejected
+                }
+                Err(_) => TxTake::Kept,
             }
         }),
         tip: Arc::new(move || {
@@ -437,6 +456,7 @@ fn hooks(shared: Arc<Shared>) -> Hooks {
                 genesis: chain.genesis().0,
                 hash: chain.tip().0,
                 height: chain.height(),
+                work: chain.tip_work_hex(),
             }
         }),
         block_at: Arc::new(move |height| {
@@ -517,6 +537,9 @@ fn plan_header_chain(chain: &Chain, items: &[Vec<u8>]) -> HeaderPlan {
         if header.network_id != chain.params().network_id {
             return HeaderPlan::Reject;
         }
+        if !chain.header_cheap_ok(&header) {
+            return HeaderPlan::Reject;
+        }
         headers.push(header);
     }
     for pair in headers.windows(2) {
@@ -586,14 +609,7 @@ fn miner_loop(shared: Arc<Shared>) {
             continue;
         };
         let started = Instant::now();
-        let template = {
-            let chain = shared.chain.lock().unwrap();
-            let txs = shared.mempool.lock().unwrap().candidates(&chain);
-            let extra = shared.extra.fetch_add(1, Ordering::Relaxed);
-            let time = canary_miner::stamp(&chain);
-            chain.template(payout, extra, time, txs)
-        };
-        let template = match template {
+        let template = match shared.mining_template(payout) {
             Ok(block) => block,
             Err(err) => {
                 *shared.note.lock().unwrap() = format!("template {err}");
@@ -713,7 +729,7 @@ impl Shared {
     /// `payout` is a receive address on this network; empty uses the node's
     /// mining payout. Each call takes a fresh coinbase extra, so two
     /// templates never share a nonce space. Refused with no peer, or while a
-    /// peer reports a higher chain, so a pool does not mine a stale tip.
+    /// peer reports more cumulative work, so a pool does not mine a stale tip.
     fn pool_template(&self, payout: &str) -> Result<Block, String> {
         let script = if payout.trim().is_empty() {
             self.payout
@@ -735,17 +751,52 @@ impl Shared {
         }
         let chain = self.chain.lock().unwrap();
         let peer_height = self.best_peer_height.load(Ordering::Relaxed);
-        if peer_height > chain.height() {
+        if self.peer_ahead.load(Ordering::Relaxed) {
             return Err(format!(
                 "node is syncing: local height {}, peer height {peer_height}",
                 chain.height()
             ));
         }
-        let txs = self.mempool.lock().unwrap().candidates(&chain);
+        drop(chain);
+        self.mining_template(script)
+    }
+
+    /// Build the next block from mempool candidates. If the set still fails,
+    /// drop the transactions that cannot enter a block on their own and try
+    /// again. An empty set always builds.
+    fn mining_template(&self, payout: Script) -> Result<Block, String> {
+        for _ in 0..8 {
+            let chain = self.chain.lock().unwrap();
+            let mut pool = self.mempool.lock().unwrap();
+            let txs = pool.candidates(&chain);
+            let extra = self.extra.fetch_add(1, Ordering::Relaxed);
+            let time = canary_miner::stamp(&chain);
+            match chain.template(payout.clone(), extra, time, txs.clone()) {
+                Ok(block) => return Ok(block),
+                Err(_) => {
+                    let mut dropped = false;
+                    for tx in &txs {
+                        if chain
+                            .template(payout.clone(), extra, time, vec![tx.clone()])
+                            .is_err()
+                        {
+                            pool.evict(&tx.txid());
+                            dropped = true;
+                        }
+                    }
+                    if !dropped {
+                        return chain
+                            .template(payout, extra, time, Vec::new())
+                            .map_err(|e| e.to_string());
+                    }
+                }
+            }
+        }
+        let chain = self.chain.lock().unwrap();
         let extra = self.extra.fetch_add(1, Ordering::Relaxed);
         let time = canary_miner::stamp(&chain);
         chain
-            .template(script, extra, time, txs)
+            .template(payout, extra, time, Vec::new())
             .map_err(|e| e.to_string())
     }
 
@@ -3786,6 +3837,14 @@ mod tests {
         broken.extend_from_slice(&headers[2]);
         assert_eq!(
             super::plan_header_chain(&chain, &[broken]),
+            HeaderPlan::Reject
+        );
+        let mut bad_pow = rival.clone();
+        if let Some(first) = bad_pow.header.vector.first_mut() {
+            *first = first.saturating_add(1);
+        }
+        assert_eq!(
+            super::plan_header_chain(&chain, &[bad_pow.encode_header()]),
             HeaderPlan::Reject
         );
         let mut other = Chain::open(params.clone());

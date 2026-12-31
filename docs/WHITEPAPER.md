@@ -20,7 +20,7 @@ Mainnet genesis is fixed in the source. The headline is `2026-12-05 UK backs 11 
 
 A node refuses to start a network whose `launchable` flag is false. It also refuses mainnet when any honeypot public key is missing or the wrong length, and it refuses any network that has a test-only honeypot override set.
 
-Genesis time on every network is `1_735_689_600_000` milliseconds (2025-01-01 00:00:00 UTC). Genesis is assembled by the node. It is not mined: the genesis header carries an empty vector, nonce 0, and `aux` of zero. `checkpoints` is empty on every network.
+Genesis time on every network is `1_735_689_600_000` milliseconds (2025-01-01 00:00:00 UTC). Genesis is assembled by the node. It is not mined: the genesis header carries an empty vector, nonce 0, and `aux` of zero. Mainnet pins settled header hashes at heights 1, 10000, 20000, and 29000. Devnet and testnet leave `checkpoints` empty.
 
 The software is experimental.
 
