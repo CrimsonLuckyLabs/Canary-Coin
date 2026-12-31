@@ -1015,7 +1015,9 @@ impl Wallet {
     ///
     /// With `early` true, move the active scheme's coins to the next scheme
     /// that is not tripped or disabled. This is the deliberate early move,
-    /// and it works before and after the ladder rules.
+    /// and it works before and after the ladder rules. If the wallet still
+    /// holds coins a sweep can move off a tripped or disabled scheme, the
+    /// early move is refused so those coins are swept first.
     ///
     /// Inputs are limited so the signed transaction fits in `MAX_TX_BYTES`.
     /// Call again to sweep the next batch. The returned address is the
@@ -1027,6 +1029,11 @@ impl Wallet {
         skip: &HashSet<OutPoint>,
         early: bool,
     ) -> Result<(Tx, String), WalletError> {
+        if early && self.sweepable_stuck(chain, skip)? {
+            return Err(WalletError::Message(
+                "sweep coins on a tripped or disabled scheme first".into(),
+            ));
+        }
         let source = self.migrate_source(chain, skip, early)?;
         let mut inputs = self.collect(chain, Some(source), u64::MAX, skip)?;
         if inputs.is_empty() {
@@ -1070,11 +1077,13 @@ impl Wallet {
         early: bool,
     ) -> Vec<MigrateLeft> {
         let mut rows = Vec::new();
-        let schemes = if early {
-            vec![chain.canary().active]
-        } else {
-            self.migrate_schemes(chain)
-        };
+        let mut schemes = self.migrate_schemes(chain);
+        if early {
+            let active = chain.canary().active;
+            if !schemes.contains(&active) {
+                schemes.push(active);
+            }
+        }
         for scheme in schemes {
             let mut immature = 0u64;
             let mut token = 0u64;
@@ -1139,6 +1148,19 @@ impl Wallet {
             }
         }
         schemes
+    }
+
+    fn sweepable_stuck(
+        &self,
+        chain: &Chain,
+        skip: &HashSet<OutPoint>,
+    ) -> Result<bool, WalletError> {
+        for scheme in self.migrate_schemes(chain) {
+            if !self.collect_preview(chain, scheme, skip)?.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn migrate_source(
@@ -4937,6 +4959,17 @@ mod tests {
             leftover > 0,
             "need ML-DSA coins still on the tripped scheme"
         );
+        let known_before_early = wallet.meta.known.len();
+        let early_err = wallet
+            .migrate(&chain, false, &HashSet::new(), true)
+            .expect_err("early migrate waits until tripped coins are swept");
+        assert!(
+            early_err
+                .to_string()
+                .contains("sweep coins on a tripped or disabled scheme first"),
+            "{early_err}"
+        );
+        assert_eq!(wallet.meta.known.len(), known_before_early);
         let (moved, dest) = wallet
             .migrate(&chain, false, &HashSet::new(), false)
             .expect("migrate sweeps the earlier tripped scheme");

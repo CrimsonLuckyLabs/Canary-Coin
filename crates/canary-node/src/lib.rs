@@ -5520,6 +5520,14 @@ mod tests {
             .find(|row| row["scheme"] == "falcon-512")
             .and_then(|row| row["feathers"].as_u64())
             .unwrap_or(0);
+        let early_too_soon = node.rpc("migrate", json!([true])).unwrap();
+        assert!(
+            early_too_soon["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("sweep coins on a tripped or disabled scheme first"),
+            "early migrate must not hop Falcon while ML-DSA coins remain: {early_too_soon}"
+        );
         let after = ok_rpc(&node, "migrate", json!([]));
         assert!(after["txids"].as_array().unwrap().len() >= 1, "{after}");
         assert!(after["moved_feathers"].as_u64().unwrap_or(0) > 0, "{after}");

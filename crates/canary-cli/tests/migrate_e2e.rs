@@ -266,6 +266,29 @@ fn cli_migrate_sweeps_after_ladder_activation() {
     {
         mine_blocks(&node, 1);
     }
+    let early_too_soon = Command::new(env!("CARGO_BIN_EXE_canary"))
+        .args([
+            "wallet",
+            "migrate",
+            "--early",
+            "--datadir",
+            dir.to_str().unwrap(),
+            "--network",
+            "devnet",
+            "--rpc-port",
+            &port,
+        ])
+        .output()
+        .expect("run early migrate before the sweep");
+    assert!(
+        !early_too_soon.status.success(),
+        "early migrate must wait for the sweep"
+    );
+    let early_too_soon_err = String::from_utf8_lossy(&early_too_soon.stderr);
+    assert!(
+        early_too_soon_err.contains("sweep coins on a tripped or disabled scheme first"),
+        "early migrate message: {early_too_soon_err}"
+    );
     let output = Command::new(env!("CARGO_BIN_EXE_canary"))
         .args([
             "wallet",

@@ -31,7 +31,11 @@ type Canary = {
   migration_deadline: number | null;
   next_scheme: string | null;
   honeypot_tripped?: boolean;
+  tripped?: boolean[];
+  disabled?: boolean[];
 };
+
+const SCHEME_ORDER = ["falcon-512", "ml-dsa-65", "falcon-1024", "slh-dsa-shake-128s"];
 type Row = {
   txid: string;
   height: number | null;
@@ -255,6 +259,7 @@ export default function App() {
   const [book, setBook] = useState<BookEntry[]>(loadBook);
   const [label, setLabel] = useState("");
   const [migrateStep, setMigrateStep] = useState(0);
+  const [migrateEarly, setMigrateEarly] = useState(false);
   const [backupWords, setBackupWords] = useState("");
   const [backupPass, setBackupPass] = useState("");
   const [backupOk, setBackupOk] = useState<boolean | null>(null);
@@ -736,7 +741,7 @@ export default function App() {
     setNet(await rpc<NetInfo>("getnetworkinfo"));
   }
 
-  async function onMigrate() {
+  async function onMigrate(early: boolean) {
     setBusy(true);
     setError("");
     try {
@@ -760,7 +765,7 @@ export default function App() {
             note?: string;
             moved_feathers?: number;
             left_feathers?: number;
-          }>("migrate", [true]);
+          }>("migrate", early ? [true] : []);
           batches += moved.txids?.length ?? 1;
           if (moved.complete !== undefined) {
             break;
@@ -849,6 +854,10 @@ export default function App() {
   const currentKey = canary?.active_scheme ?? "falcon-512";
   const nextKey = canary?.next_scheme ?? "ml-dsa-65";
   const fundedSchemes = (balance?.schemes ?? []).filter((row) => row.feathers > 0);
+  const needsSweep = fundedSchemes.some((row) => {
+    const index = SCHEME_ORDER.indexOf(row.scheme);
+    return index >= 0 && Boolean(canary?.tripped?.[index] || canary?.disabled?.[index]);
+  });
   const selectedSchemeBalance = fundedSchemes.find((row) => row.scheme === scheme);
   const miningWithoutPeers = Boolean(mine?.mining) && (mine?.peers ?? net?.peers ?? nodeStatus?.peers ?? 0) === 0;
 
@@ -1669,10 +1678,29 @@ export default function App() {
               </div>
             </dl>
           </div>
+          {migrateStep === 0 && needsSweep && (
+            <div className="card stack">
+              <p className="menu-label">Move coins off a tripped key</p>
+              <p>This wallet still holds coins on a tripped or disabled key. Move those coins first. Healthy {currentKey} coins stay where they are.</p>
+              <button
+                className="btn btn-primary"
+                type="button"
+                disabled={!nodeReady}
+                onClick={() => {
+                  setMigrateEarly(false);
+                  setMigrateStep(1);
+                }}
+              >
+                Sweep coins off the tripped key
+              </button>
+            </div>
+          )}
           {migrateStep === 0 && (
             <div className="card stack">
               <p className="menu-label">Moving early</p>
-              {status === "green" ? (
+              {needsSweep ? (
+                <p>Moving {currentKey} coins to {nextKey} is optional, and it waits until the tripped coins are swept.</p>
+              ) : status === "green" ? (
                 <p>Moving to {nextKey} while the gauge is green is optional. You do not need to do this yet.</p>
               ) : (
                 <p>You can move coins to {nextKey} now. Check the status above before you decide.</p>
@@ -1683,14 +1711,26 @@ export default function App() {
                 <li>You pay a transaction fee to move. {nextKey} signatures are larger, so later sends cost a little more.</li>
                 <li>If you keep mining or receiving {currentKey}, the balance splits across both keys. One send cannot mix {currentKey} and {nextKey} coins.</li>
               </ul>
-              <button className="btn btn-quiet" type="button" disabled={!nodeReady} onClick={() => setMigrateStep(1)}>
-                {status === "green" ? `Move coins to ${nextKey} (optional)` : `Move coins to ${nextKey}`}
+              <button
+                className="btn btn-quiet"
+                type="button"
+                disabled={!nodeReady || needsSweep}
+                onClick={() => {
+                  setMigrateEarly(true);
+                  setMigrateStep(1);
+                }}
+              >
+                {status === "green" ? `Move coins to ${nextKey} (optional)` : `Move coins to ${nextKey} (optional)`}
               </button>
             </div>
           )}
           {migrateStep === 1 && (
             <div className="card stack">
-              <p>This moves every unlocked {currentKey} coin to a new {nextKey} address.</p>
+              <p>
+                {migrateEarly
+                  ? `This moves every unlocked ${currentKey} coin to a new ${nextKey} address.`
+                  : "This moves coins off each tripped or disabled key. Healthy coins on the current key stay where they are."}
+              </p>
               <ul className="plain-list">
                 <li>The move is one-way.</li>
                 <li>It pays a normal transaction fee.</li>
@@ -1707,7 +1747,7 @@ export default function App() {
           )}
           {migrateStep === 2 && (
             <div className="card stack">
-              <button className="btn btn-primary" type="button" disabled={busy || !nodeReady} onClick={() => void onMigrate()}>
+              <button className="btn btn-primary" type="button" disabled={busy || !nodeReady} onClick={() => void onMigrate(migrateEarly)}>
                 {busy ? "Moving…" : "Confirm move"}
               </button>
               <button className="text-btn" type="button" onClick={() => setMigrateStep(0)}>
