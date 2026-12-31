@@ -9,13 +9,15 @@
 //! requires it to be zero. Commit-reveal of record canary vectors is not
 //! built: the solved dimension is public in the header immediately.
 
-use crate::error::Error;
 use crate::contracts::{
     contract_sigops, decode_contract, decode_contract_witness, encode_contract_tail,
     encode_contract_witness, Party, PartyAuth,
 };
-use crate::tokens::{decode_token_trailer, encode_token_trailer, token_shape_ok, TokenHold, TokenOp};
-use canary_pow::find_vector;
+use crate::error::Error;
+use crate::tokens::{
+    decode_token_trailer, encode_token_trailer, token_shape_ok, TokenHold, TokenOp,
+};
+use canary_pow::find_vector_mine;
 use canary_primitives::{
     put_bytes, put_hash, put_i64, put_u16, put_u32, put_u64, put_u8, take_bytes, take_hash,
     take_i64, take_u16, take_u32, take_u64, take_u8, Hash, SchemeId,
@@ -246,7 +248,7 @@ impl Header {
             self.nonce = n;
             self.vector.clear();
             let seed = self.lattice_seed();
-            if let Some(v) = find_vector(&seed.0, self.dimension, self.f_millis) {
+            if let Some(v) = find_vector_mine(&seed.0, self.dimension, self.f_millis) {
                 self.vector = v;
                 if self.hash().below_target(&self.lottery_target) {
                     return true;
@@ -262,7 +264,7 @@ impl Header {
         self.nonce = nonce;
         self.vector.clear();
         let seed = self.lattice_seed();
-        match find_vector(&seed.0, self.dimension, self.f_millis) {
+        match find_vector_mine(&seed.0, self.dimension, self.f_millis) {
             Some(v) => {
                 self.vector = v;
                 if self.hash().below_target(&self.lottery_target) {
@@ -783,5 +785,35 @@ mod fuzz {
         huge_inputs.extend_from_slice(&1u32.to_le_bytes());
         huge_inputs.extend_from_slice(&4_096u32.to_le_bytes());
         assert!(Tx::decode(&huge_inputs).is_err());
+    }
+
+    #[test]
+    fn attempt_matches_reference_vector_and_hash() {
+        let mut mined = Header {
+            version: 1,
+            network_id: 0,
+            prev: Hash::zero(),
+            merkle: Hash::zero(),
+            tx_count: 0,
+            time: 1_700_000_000,
+            dimension: 16,
+            f_millis: 1_600,
+            lottery_target: Hash([0xff; 32]),
+            nonce: 7,
+            aux: Hash::zero(),
+            witness_root: Hash::zero(),
+            utxo_root: Hash::zero(),
+            vector: Vec::new(),
+        };
+        let outcome = mined.attempt(7);
+        assert_ne!(outcome, SealAttempt::Miss);
+        let seed = mined.lattice_seed();
+        let reference = canary_pow::find_vector(&seed.0, 16, 1_600).expect("reference ticket");
+        assert_eq!(mined.vector, reference);
+        let mut checked = mined.clone();
+        checked.vector = reference;
+        assert_eq!(mined.hash(), checked.hash());
+        let easy = Hash([0xff; 32]);
+        canary_pow::verify(&seed.0, 16, 1_600, &mined.vector, &mined.hash(), &easy).unwrap();
     }
 }

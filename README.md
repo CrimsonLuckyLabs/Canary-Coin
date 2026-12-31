@@ -118,6 +118,8 @@ canary mine --threads 3 --eco --payout <address> --datadir .canary
 - `--payout <addr>` sets the coinbase address
 - `--pause-without-peers` pauses hashing while no peer is connected and resumes when one reconnects
 
+Mining uses the CPU integer search on Windows, macOS, and Linux. The miner returns the same vector that nodes recompute when they check a block. See [docs/MINING.md](docs/MINING.md).
+
 The terminal prints height, peers, mining state, ticket rate, and blocks found. Ctrl-C stops the miner and the node.
 
 If mining is on with 0 connected peers, the CLI and the desktop app warn that newly found blocks may end up on an isolated fork.

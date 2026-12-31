@@ -1493,6 +1493,7 @@ export default function App() {
               />
               Eco mode, about a quarter of one core
             </label>
+            <p className="muted">CPU mining. The node checks each ticket with the original integer search.</p>
             <label className="check">
               <input
                 type="checkbox"
