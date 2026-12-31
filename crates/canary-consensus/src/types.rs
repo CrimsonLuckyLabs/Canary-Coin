@@ -479,7 +479,8 @@ impl Script {
         out
     }
 
-    /// Decode one script and reject leftover bytes.
+    /// Reads a script back from [`Script::encode`]'s bytes. Every byte must
+    /// be used.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let mut input = bytes;
         let script = decode_script(&mut input)?;

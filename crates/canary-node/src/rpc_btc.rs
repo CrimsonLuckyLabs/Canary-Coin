@@ -809,6 +809,11 @@ const HELP: &[(&str, &str, &str)] = &[
     ),
     ("getmempoolinfo", "", "Mempool size, bytes and fee rates."),
     (
+        "savemempool",
+        "",
+        "Write the mempool to mempool.dat now (it is also saved on its own).",
+    ),
+    (
         "getrawmempool",
         "( verbose )",
         "Mempool txids, or entries keyed by txid when verbose.",
@@ -840,6 +845,11 @@ const HELP: &[(&str, &str, &str)] = &[
     ("ping", "", "Liveness check; returns null."),
     ("== Raw transactions ==", "", ""),
     (
+        "createrawtransaction",
+        "[{\"txid\":\"hex\",\"vout\":n},...] {\"address\":amount,...} ( locktime )",
+        "Build an unsigned transaction.",
+    ),
+    (
         "decoderawtransaction",
         "\"hexstring\"",
         "Decode a transaction without sending it.",
@@ -850,9 +860,19 @@ const HELP: &[(&str, &str, &str)] = &[
         "No flag: {hex, blockhash}. false: hex. true: decoded JSON.",
     ),
     (
+        "fundrawtransaction",
+        "\"hexstring\" ( options )",
+        "Add wallet coins, change and the fee to a transaction.",
+    ),
+    (
         "sendrawtransaction",
         "\"hexstring\"",
         "Validate, add to the mempool and relay.",
+    ),
+    (
+        "signrawtransactionwithwallet",
+        "\"hexstring\" ( [{\"txid\",\"vout\",\"scriptPubKey\",\"amount\"},...] )",
+        "Sign the inputs that spend this wallet's coins.",
     ),
     (
         "testmempoolaccept",
@@ -918,7 +938,17 @@ const HELP: &[(&str, &str, &str)] = &[
         "\"address\"",
         "Whether an address is this wallet's, with its label and kind.",
     ),
+    (
+        "dumpprivkey",
+        "\"address\"",
+        "Private key of a wallet address (web wallet format). Needs the wallet unlocked.",
+    ),
     ("getbalance", "", "Wallet balance, including CHIRPS20 tokens."),
+    (
+        "getbalances",
+        "",
+        "Trusted, pending and immature balance.",
+    ),
     ("listtokens", "", "Issued CHIRPS20 tokens, newest first, at most 100."),
     ("gettoken", "\"id\"", "One CHIRPS20 token: creator, supply, and how much the creator still holds."),
     (
@@ -970,9 +1000,29 @@ const HELP: &[(&str, &str, &str)] = &[
         "",
         "Balances, lock state and auto-lock time.",
     ),
+    (
+        "importprivkey",
+        "\"privkey\" ( \"label\" rescan )",
+        "Add a key from dumpprivkey or the web wallet. The recovery words do not back it up.",
+    ),
     ("listaddresses", "", "Wallet addresses with balances."),
     ("listlabels", "", "Labels of this wallet's addresses."),
     ("listtransactions", "", "Wallet history."),
+    (
+        "listlockunspent",
+        "",
+        "Coins locked with lockunspent.",
+    ),
+    (
+        "listreceivedbyaddress",
+        "( minconf include_empty include_watchonly \"address_filter\" )",
+        "What each wallet address was paid.",
+    ),
+    (
+        "listsinceblock",
+        "( \"blockhash\" target_confirmations )",
+        "Wallet transactions since a block.",
+    ),
     (
         "listunspent",
         "( minconf maxconf [\"address\",...] )",
@@ -982,6 +1032,11 @@ const HELP: &[(&str, &str, &str)] = &[
         "listwallets",
         "",
         "[\"wallet\"] when this node has a wallet.",
+    ),
+    (
+        "lockunspent",
+        "unlock ( [{\"txid\":\"hex\",\"vout\":n},...] persistent )",
+        "Keep coins out of sends, or release them.",
     ),
     ("lock", "", "Lock the wallet."),
     (
@@ -1000,6 +1055,11 @@ const HELP: &[(&str, &str, &str)] = &[
         "Find the wallet's outputs in the chain again.",
     ),
     (
+        "resendwallettransactions",
+        "",
+        "Announce the wallet's unconfirmed payments again.",
+    ),
+    (
         "restorewallet",
         "\"words\" \"password\" ( \"passphrase\" )",
         "Wallet from recovery words (alias: restore).",
@@ -1008,6 +1068,11 @@ const HELP: &[(&str, &str, &str)] = &[
         "sealwallet",
         "\"password\" ( \"passphrase\" )",
         "Save the draft wallet.",
+    ),
+    (
+        "sendmany",
+        "\"\" {\"address\":amount,...} ( minconf \"comment\" [\"address\",...] replaceable conf_target \"estimate_mode\" fee_rate verbose \"scheme\" )",
+        "Pay several addresses in one transaction.",
     ),
     (
         "sendtoaddress",
