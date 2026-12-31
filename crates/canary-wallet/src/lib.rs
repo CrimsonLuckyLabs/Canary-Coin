@@ -11,8 +11,8 @@
 
 use canary_consensus::{
     sighash, Chain, OutPoint, Party, PartyAuth, Script, Tx, TxIn, TxOut, UtxoEntry, Witness,
-    ESCROW_CLAIM, ESCROW_REFUND, ESCROW_RELEASE, MAX_MULTI_SIGNERS, MAX_TX_BYTES,
-    MULTI_SPEND, SWAP_CANCEL, SWAP_FILL,
+    ESCROW_CLAIM, ESCROW_REFUND, ESCROW_RELEASE, MAX_MULTI_SIGNERS, MAX_TX_BYTES, MULTI_SPEND,
+    SWAP_CANCEL, SWAP_FILL,
 };
 use canary_crypto::{
     address_for, backup_hash, decode_address, decrypt_blob, encrypt_blob, keygen, max_sig_len,
@@ -614,16 +614,22 @@ impl Wallet {
     }
 
     /// Script of the current receive address. A send that creates change does
-    /// not move this script.
+    /// not move this script. A wallet with no receive address does not invent
+    /// one here; the caller names the scheme with [`Self::ensure_receive`].
     pub fn receive_script(&mut self) -> Result<Script, WalletError> {
-        if self.receive_known().is_none() {
-            self.new_address(SchemeId::Falcon512)?;
-        }
         let known = self
             .receive_known()
             .cloned()
             .ok_or_else(|| WalletError::Message("no receive address".into()))?;
         Ok(script_of(&known))
+    }
+
+    /// Current receive address, creating one on `scheme` when the wallet has none.
+    pub fn ensure_receive(&mut self, scheme: SchemeId) -> Result<String, WalletError> {
+        if let Some(address) = self.receive_address() {
+            return Ok(address);
+        }
+        self.new_address(scheme)
     }
 
     /// Current receive address. Change addresses are never returned here.
@@ -999,49 +1005,69 @@ impl Wallet {
         self.spend(chain, dest, feathers, false, skip, only)
     }
 
-    /// Move unlocked outputs of the active scheme to a fresh address on the
-    /// next healthy scheme. Uses the backup key when that scheme is tripped
-    /// or disabled, or when the caller sets `emergency`. Inputs are limited
-    /// so the signed transaction fits in `MAX_TX_BYTES`.
+    /// Move unlocked outputs to a fresh address on a healthy scheme.
+    ///
+    /// Coins still sitting on a tripped or disabled scheme are swept first,
+    /// including a scheme that is no longer the active one, once a backup
+    /// spend of that scheme is allowed. Otherwise this takes the active
+    /// scheme. Uses the backup key when the source scheme is tripped or
+    /// disabled, or when the caller sets `emergency`. Inputs are limited so
+    /// the signed transaction fits in `MAX_TX_BYTES`. Call again to sweep
+    /// the next batch.
     pub fn migrate(
         &mut self,
         chain: &Chain,
         emergency: bool,
         skip: &HashSet<OutPoint>,
     ) -> Result<Tx, WalletError> {
-        let active = chain.canary().active;
-        let tripped = chain.canary().tripped[active as u8 as usize]
-            || chain.canary().disabled[active as u8 as usize];
-        let next = if tripped {
-            let healthy = chain.healthy_scheme();
-            if healthy == active {
-                active
-                    .next()
-                    .ok_or_else(|| WalletError::Message("no further scheme".into()))?
-            } else {
-                healthy
-            }
-        } else {
-            active
-                .next()
-                .ok_or_else(|| WalletError::Message("no further scheme".into()))?
-        };
-        let dest_addr = self.new_address(next)?;
+        let source = self.migrate_source(chain, skip)?;
+        let source_stuck = scheme_needs_backup(chain, source);
+        let dest_scheme = migrate_dest(chain, source)?;
+        let dest_addr = self.new_address(dest_scheme)?;
         let dest = script_from_address(&dest_addr)?;
-        let mut inputs = self.collect(chain, Some(active), u64::MAX, skip)?;
+        let mut inputs = self.collect(chain, Some(source), u64::MAX, skip)?;
         if inputs.is_empty() {
             return Err(WalletError::Funds);
         }
-        let force = emergency || tripped;
+        let force = emergency || source_stuck;
         let sign_scheme = if force {
             SchemeId::SlhDsaShake128s
         } else {
-            active
+            source
         };
-        while inputs.len() > 1 && estimated_size(inputs.len(), 2, sign_scheme) > MAX_TX_BYTES as u64 {
+        while inputs.len() > 1 && estimated_size(inputs.len(), 2, sign_scheme) > MAX_TX_BYTES as u64
+        {
             inputs.pop();
         }
         self.finish(chain, inputs, dest, None, force)
+    }
+
+    fn migrate_source(
+        &self,
+        chain: &Chain,
+        skip: &HashSet<OutPoint>,
+    ) -> Result<SchemeId, WalletError> {
+        for scheme in SchemeId::all() {
+            if !scheme_needs_backup(chain, scheme) {
+                continue;
+            }
+            if !backup_allowed(chain, scheme) {
+                continue;
+            }
+            if !self.collect_preview(chain, scheme, skip)?.is_empty() {
+                return Ok(scheme);
+            }
+        }
+        Ok(chain.canary().active)
+    }
+
+    fn collect_preview(
+        &self,
+        chain: &Chain,
+        scheme: SchemeId,
+        skip: &HashSet<OutPoint>,
+    ) -> Result<Vec<(OutPoint, UtxoEntry, Known)>, WalletError> {
+        self.gather(chain, Some(scheme), u64::MAX, skip)
     }
 
     /// Receive address on the current healthy scheme.
@@ -1106,16 +1132,16 @@ impl Wallet {
                     if skip.contains(&op) {
                         continue;
                     }
-                if entry.coinbase
-                    && chain.height() - entry.height < chain.params().coinbase_maturity
-                {
-                    continue;
-                }
-                // CANARY locked as a token carrier is not spent by an ordinary payment.
-                if entry.token.is_some() {
-                    continue;
-                }
-                feathers = feathers.saturating_add(entry.value);
+                    if entry.coinbase
+                        && chain.height() - entry.height < chain.params().coinbase_maturity
+                    {
+                        continue;
+                    }
+                    // CANARY locked as a token carrier is not spent by an ordinary payment.
+                    if entry.token.is_some() {
+                        continue;
+                    }
+                    feathers = feathers.saturating_add(entry.value);
                 }
             }
             out.push((scheme, feathers));
@@ -1597,7 +1623,9 @@ impl Wallet {
             || !canary_consensus::token_ticker_ok(ticker)
             || !canary_consensus::token_supply_ok(supply)
         {
-            return Err(WalletError::Message("bad token name, ticker, or supply".into()));
+            return Err(WalletError::Message(
+                "bad token name, ticker, or supply".into(),
+            ));
         }
         let inputs = self.gather(
             chain,
@@ -1653,7 +1681,9 @@ impl Wallet {
         }
         let dest = script_from_address(address)?;
         if !canary_consensus::token_script_ok(&dest) {
-            return Err(WalletError::Message("tokens can only be sent to a wallet address".into()));
+            return Err(WalletError::Message(
+                "tokens can only be sent to a wallet address".into(),
+            ));
         }
         let (token_inputs, have) = self.gather_token(chain, &id, amount, skip)?;
         if have < amount {
@@ -1806,7 +1836,10 @@ impl Wallet {
         self.require_signer()?;
         let scheme = SchemeId::from_u8(inputs[0].2.scheme)
             .ok_or_else(|| WalletError::Message("scheme".into()))?;
-        if inputs.iter().any(|(_, _, known)| known.scheme != scheme as u8) {
+        if inputs
+            .iter()
+            .any(|(_, _, known)| known.scheme != scheme as u8)
+        {
             return Err(WalletError::Message(
                 "this token transaction mixes schemes".into(),
             ));
@@ -2102,7 +2135,11 @@ impl Wallet {
             "release" => (ESCROW_RELEASE, seller.payout_script()),
             "refund" => (ESCROW_REFUND, buyer.payout_script()),
             "claim" => (ESCROW_CLAIM, seller.payout_script()),
-            _ => return Err(WalletError::Message("action must be release, refund, or claim".into())),
+            _ => {
+                return Err(WalletError::Message(
+                    "action must be release, refund, or claim".into(),
+                ))
+            }
         };
         self.spend_locked(chain, op, entry, dest, code, skip)
     }
@@ -2239,11 +2276,19 @@ impl Wallet {
             .utxo(&op)
             .cloned()
             .ok_or_else(|| WalletError::Message("unknown swap".into()))?;
-        let Script::Swap { maker, offer_id, offer_amount, .. } = &entry.script else {
+        let Script::Swap {
+            maker,
+            offer_id,
+            offer_amount,
+            ..
+        } = &entry.script
+        else {
             return Err(WalletError::Message("not a swap".into()));
         };
         if self.known_for_party(maker).is_none() {
-            return Err(WalletError::Message("only the maker can cancel this swap".into()));
+            return Err(WalletError::Message(
+                "only the maker can cancel this swap".into(),
+            ));
         }
         let dest = maker.payout_script();
         let _ = (offer_id, offer_amount);
@@ -2254,7 +2299,8 @@ impl Wallet {
     pub fn sign_contract(&mut self, chain: &Chain, raw_hex: &str) -> Result<Tx, WalletError> {
         self.require_contracts(chain)?;
         let bytes = hex::decode(raw_hex.trim()).map_err(|e| WalletError::Message(e.to_string()))?;
-        let mut tx = Tx::decode(&bytes).map_err(|_| WalletError::Message("bad transaction".into()))?;
+        let mut tx =
+            Tx::decode(&bytes).map_err(|_| WalletError::Message("bad transaction".into()))?;
         for index in 0..tx.inputs.len() {
             let prev = tx.inputs[index].prev.clone();
             let empty = matches!(tx.inputs[index].witness, Witness::Empty);
@@ -2502,7 +2548,11 @@ impl Wallet {
             let action = match &tx.inputs[index].witness {
                 Witness::Contract { action, .. } => *action,
                 Witness::Empty => default_action(&entry.script),
-                _ => return Err(WalletError::Message("contract input needs a contract witness".into())),
+                _ => {
+                    return Err(WalletError::Message(
+                        "contract input needs a contract witness".into(),
+                    ))
+                }
             };
             if matches!(entry.script, Script::Swap { .. }) && action == SWAP_FILL {
                 tx.inputs[index].witness = Witness::Contract {
@@ -2645,12 +2695,7 @@ pub struct ContractView {
 }
 
 impl ContractView {
-    fn from_utxo(
-        chain: &Chain,
-        op: &OutPoint,
-        entry: &UtxoEntry,
-        owned: &HashSet<Script>,
-    ) -> Self {
+    fn from_utxo(chain: &Chain, op: &OutPoint, entry: &UtxoEntry, owned: &HashSet<Script>) -> Self {
         let kind = match &entry.script {
             Script::Escrow { .. } => "escrow",
             Script::Multi { .. } => "multisig",
@@ -2726,8 +2771,16 @@ fn roles_for(script: &Script, action: u8) -> Vec<(u8, Party)> {
             arbiter,
             ..
         } => match action {
-            ESCROW_RELEASE => vec![(1, buyer.clone()), (2, seller.clone()), (3, arbiter.clone())],
-            ESCROW_REFUND => vec![(1, buyer.clone()), (2, seller.clone()), (3, arbiter.clone())],
+            ESCROW_RELEASE => vec![
+                (1, buyer.clone()),
+                (2, seller.clone()),
+                (3, arbiter.clone()),
+            ],
+            ESCROW_REFUND => vec![
+                (1, buyer.clone()),
+                (2, seller.clone()),
+                (3, arbiter.clone()),
+            ],
             ESCROW_CLAIM => vec![(2, seller.clone())],
             _ => Vec::new(),
         },
@@ -2852,11 +2905,34 @@ fn scheme_needs_backup(chain: &Chain, scheme: SchemeId) -> bool {
     chain.canary().disabled[scheme as u8 as usize] || chain.canary().tripped[scheme as u8 as usize]
 }
 
+/// Destination scheme for a migrate. A stuck source goes to the healthy
+/// scheme. A voluntary migrate goes to the next scheme that is not tripped
+/// or disabled, so coins are not parked on a later scheme that already failed.
+fn migrate_dest(chain: &Chain, source: SchemeId) -> Result<SchemeId, WalletError> {
+    let healthy = chain.healthy_scheme();
+    if scheme_needs_backup(chain, source) && healthy != source {
+        return Ok(healthy);
+    }
+    let mut candidate = source.next();
+    while let Some(scheme) = candidate {
+        if !scheme_needs_backup(chain, scheme) {
+            return Ok(scheme);
+        }
+        candidate = scheme.next();
+    }
+    if healthy != source && !scheme_needs_backup(chain, healthy) {
+        return Ok(healthy);
+    }
+    Err(WalletError::Message("no further scheme".into()))
+}
+
 fn backup_allowed(chain: &Chain, scheme: SchemeId) -> bool {
-    let status = chain.canary().status(chain.params());
-    status == canary_consensus::CanaryStatus::Red
-        || chain.canary().disabled[scheme as u8 as usize]
-        || chain.canary().tripped[scheme as u8 as usize]
+    canary_consensus::emergency_spend_allowed(
+        &chain.canary(),
+        chain.params(),
+        scheme,
+        chain.ladder_active(),
+    )
 }
 
 /// Schemes that actually appear in `seen`. A gap scan does not derive a scheme
@@ -3958,7 +4034,9 @@ mod tests {
             .unwrap();
         let id = issue.output_tokens[0].clone().unwrap().id;
         let time = chain.tip_time() + params.target_spacing_ms;
-        let block = chain.mine(script.clone(), 2, time, vec![issue], 48).unwrap();
+        let block = chain
+            .mine(script.clone(), 2, time, vec![issue], 48)
+            .unwrap();
         chain.consider(block, time).unwrap();
         assert_eq!(wallet.token_balances(&chain)[0].1, 12);
 
@@ -3974,7 +4052,10 @@ mod tests {
         let time = chain.tip_time() + params.target_spacing_ms;
         let block = chain.mine(script, 3, time, vec![tx], 48).unwrap();
         chain.consider(block, time).unwrap();
-        assert_eq!(chain.token_balance(&script_from_address(&receive).unwrap(), &id), 12);
+        assert_eq!(
+            chain.token_balance(&script_from_address(&receive).unwrap(), &id),
+            12
+        );
 
         let mut locked = NetworkParams::devnet();
         locked.tokens_activation_mtp_ms = None;
@@ -4035,15 +4116,13 @@ mod tests {
         chain.consider(block, time).unwrap();
         let listed = wallet.list_contracts(&chain);
         assert_eq!(listed.len(), 1);
-        let txid = canary_primitives::Hash(
-            hex::decode(&listed[0].txid)
-                .unwrap()
-                .try_into()
-                .unwrap(),
-        );
+        let txid =
+            canary_primitives::Hash(hex::decode(&listed[0].txid).unwrap().try_into().unwrap());
         while chain.height() < 4 {
             let time = chain.tip_time() + params.target_spacing_ms;
-            let block = chain.mine(script.clone(), 10 + chain.height(), time, vec![], 48).unwrap();
+            let block = chain
+                .mine(script.clone(), 10 + chain.height(), time, vec![], 48)
+                .unwrap();
             chain.consider(block, time).unwrap();
         }
         let refund = wallet
@@ -4201,7 +4280,9 @@ mod tests {
         assert!(escrow_review
             .lines
             .iter()
-            .any(|line| line.contains("escrow") && line.contains("timeout") && line.contains(&seller)));
+            .any(|line| line.contains("escrow")
+                && line.contains("timeout")
+                && line.contains(&seller)));
         let signed = wallet
             .sign_offline(&escrow, &chain.genesis(), &escrow_review.fingerprint)
             .unwrap();
@@ -4258,20 +4339,10 @@ mod tests {
         chain.consider(block, time).unwrap();
         let offer = 400_000;
         let open = maker
-            .create_swap(
-                &chain,
-                None,
-                offer,
-                Some(id),
-                5,
-                20,
-                &HashSet::new(),
-            )
+            .create_swap(&chain, None, offer, Some(id), 5, 20, &HashSet::new())
             .unwrap();
         let time = chain.tip_time() + params.target_spacing_ms;
-        let block = chain
-            .mine(maker_script, 7, time, vec![open], 48)
-            .unwrap();
+        let block = chain.mine(maker_script, 7, time, vec![open], 48).unwrap();
         chain.consider(block, time).unwrap();
         let listed = maker.list_contracts(&chain);
         let swap = listed.iter().find(|row| row.kind == "swap").unwrap();
@@ -4301,7 +4372,14 @@ mod tests {
         let time = chain.tip_time() + params.target_spacing_ms;
         let block = chain.mine(sink_script, 9, time, vec![fill], 48).unwrap();
         chain.consider(block, time).unwrap();
-        assert_eq!(taker.token_balances(&chain).iter().map(|row| row.1).sum::<u64>(), 0);
+        assert_eq!(
+            taker
+                .token_balances(&chain)
+                .iter()
+                .map(|row| row.1)
+                .sum::<u64>(),
+            0
+        );
         assert_eq!(maker.token_balances(&chain)[0].1, 5);
     }
 
@@ -4324,7 +4402,9 @@ mod tests {
             .unwrap();
         let id = issue.output_tokens[0].clone().unwrap().id;
         let time = chain.tip_time() + params.target_spacing_ms;
-        let block = chain.mine(script.clone(), 3, time, vec![issue], 48).unwrap();
+        let block = chain
+            .mine(script.clone(), 3, time, vec![issue], 48)
+            .unwrap();
         chain.consider(block, time).unwrap();
         let (mut sink, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
         sink.set_hrp(params.hrp);
@@ -4429,8 +4509,14 @@ mod tests {
         );
         mine_to(&mut chain, sink_script.clone(), 6);
         let plain = plain_balance(&wallet, &chain);
-        assert!(plain < 100_000, "plain balance {plain} must stay below 100000");
-        assert!(plain >= 90_001, "plain balance {plain} must cover the burn shortfall");
+        assert!(
+            plain < 100_000,
+            "plain balance {plain} must stay below 100000"
+        );
+        assert!(
+            plain >= 90_001,
+            "plain balance {plain} must cover the burn shortfall"
+        );
         let burned = wallet
             .burn_token(&chain, id, 4, &HashSet::new())
             .expect("token carriers can fund the burn fee");
@@ -4481,8 +4567,14 @@ mod tests {
         );
         mine_to(&mut chain, sink_script.clone(), 6);
         let plain = plain_balance(&wallet, &chain);
-        assert!(plain < 140_000, "plain balance {plain} must stay below 140000");
-        assert!(plain >= 130_000, "plain balance {plain} must cover the lock shortfall");
+        assert!(
+            plain < 140_000,
+            "plain balance {plain} must stay below 140000"
+        );
+        assert!(
+            plain >= 130_000,
+            "plain balance {plain} must cover the lock shortfall"
+        );
         let locked = wallet
             .create_escrow(
                 &chain,
@@ -4550,7 +4642,9 @@ mod tests {
             signature: canary_crypto::sign(honeypot.scheme, &honeypot.secret, &msg.0).unwrap(),
         };
         let time = chain.tip_time() + params.target_spacing_ms;
-        let block = chain.mine(script.clone(), 17, time, vec![trip], 48).unwrap();
+        let block = chain
+            .mine(script.clone(), 17, time, vec![trip], 48)
+            .unwrap();
         chain.consider(block, time).unwrap();
         assert!(chain.canary().tripped[SchemeId::Falcon512 as u8 as usize]);
         let deadline = chain.canary().migration_deadline.unwrap();
@@ -4589,10 +4683,10 @@ mod tests {
                 .migrate(&chain, false, &HashSet::new())
                 .expect("migrate uses the backup key during a trip");
             assert!(moved.encode().len() <= canary_consensus::MAX_TX_BYTES);
-            assert!(moved.inputs.iter().all(|input| matches!(
-                input.witness,
-                canary_consensus::Witness::Emergency { .. }
-            )));
+            assert!(moved
+                .inputs
+                .iter()
+                .all(|input| matches!(input.witness, canary_consensus::Witness::Emergency { .. })));
             swept += moved.inputs.len();
             let time = chain.tip_time() + params.target_spacing_ms;
             let block = chain
@@ -4613,6 +4707,152 @@ mod tests {
         let next_script = script_from_address(&next).unwrap();
         assert!(matches!(
             next_script,
+            Script::PayToKey {
+                scheme: SchemeId::MlDsa65,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn migrate_sweeps_coins_left_on_an_earlier_tripped_scheme() {
+        use canary_consensus::{Chain, NetworkParams, Script, TxOut};
+
+        let mut params = NetworkParams::devnet();
+        params.ladder_activation_mtp_ms = Some(0);
+        let mut chain = Chain::open(params.clone());
+        let (mut wallet, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        wallet.set_hrp(params.hrp);
+        let falcon = wallet.new_address(SchemeId::Falcon512).unwrap();
+        let mldsa = wallet.new_address(SchemeId::MlDsa65).unwrap();
+        let falcon_script = script_from_address(&falcon).unwrap();
+        let mldsa_script = script_from_address(&mldsa).unwrap();
+        mine_to(&mut chain, falcon_script.clone(), 1);
+        mine_to(&mut chain, mldsa_script.clone(), 2);
+        let honeypot =
+            canary_crypto::honeypot_test_keypair(params.network_id, SchemeId::MlDsa65).unwrap();
+        let (fund_prev, fund_entry) = chain
+            .unspent(&falcon_script)
+            .into_iter()
+            .find(|(_, item)| item.height == 1)
+            .unwrap();
+        let mut fund = canary_consensus::Tx {
+            version: 1,
+            inputs: vec![canary_consensus::TxIn {
+                prev: fund_prev,
+                sequence: 0,
+                witness: canary_consensus::Witness::Empty,
+            }],
+            outputs: vec![TxOut {
+                value: fund_entry.value,
+                script: Script::Honeypot {
+                    scheme: SchemeId::MlDsa65,
+                },
+            }],
+            lock_time: 0,
+            extra: 0,
+            output_tokens: Vec::new(),
+            token_op: canary_consensus::TokenOp::Transfer,
+        };
+        let msg = canary_consensus::sighash(
+            &chain.genesis(),
+            &fund,
+            0,
+            fund_entry.value,
+            &fund_entry.script,
+        );
+        let falcon_key = wallet
+            .keypair(
+                SchemeId::Falcon512,
+                wallet.meta.known[0].index,
+                wallet.meta.known[0].hd_chain,
+            )
+            .unwrap();
+        fund.inputs[0].witness = canary_consensus::Witness::Standard {
+            scheme: SchemeId::Falcon512,
+            public: falcon_key.public.clone(),
+            signature: canary_crypto::sign(SchemeId::Falcon512, &falcon_key.secret, &msg.0)
+                .unwrap(),
+        };
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain
+            .mine(falcon_script.clone(), 3, time, vec![fund], 48)
+            .unwrap();
+        chain.consider(block, time).unwrap();
+        let pot = Script::Honeypot {
+            scheme: SchemeId::MlDsa65,
+        };
+        let (prev, entry) = chain.unspent(&pot)[0].clone();
+        let mut trip = canary_consensus::Tx {
+            version: 1,
+            inputs: vec![canary_consensus::TxIn {
+                prev,
+                sequence: 0,
+                witness: canary_consensus::Witness::Empty,
+            }],
+            outputs: vec![TxOut {
+                value: entry.value,
+                script: falcon_script.clone(),
+            }],
+            lock_time: 0,
+            extra: 0,
+            output_tokens: Vec::new(),
+            token_op: canary_consensus::TokenOp::Transfer,
+        };
+        let msg = canary_consensus::sighash(&chain.genesis(), &trip, 0, entry.value, &entry.script);
+        trip.inputs[0].witness = canary_consensus::Witness::Standard {
+            scheme: honeypot.scheme,
+            public: honeypot.public.clone(),
+            signature: canary_crypto::sign(honeypot.scheme, &honeypot.secret, &msg.0).unwrap(),
+        };
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain
+            .mine(falcon_script.clone(), 4, time, vec![trip], 48)
+            .unwrap();
+        chain.consider(block, time).unwrap();
+        assert!(chain.canary().tripped[SchemeId::MlDsa65 as u8 as usize]);
+        assert_eq!(chain.canary().active, SchemeId::Falcon512);
+        let leftover = wallet
+            .meta
+            .known
+            .iter()
+            .filter(|known| known.scheme == SchemeId::MlDsa65 as u8)
+            .flat_map(|known| chain.unspent(&script_of(known)))
+            .count();
+        assert!(
+            leftover > 0,
+            "need ML-DSA coins still on the tripped scheme"
+        );
+        let moved = wallet
+            .migrate(&chain, false, &HashSet::new())
+            .expect("migrate sweeps the earlier tripped scheme");
+        assert!(moved
+            .inputs
+            .iter()
+            .all(|input| matches!(input.witness, canary_consensus::Witness::Emergency { .. })));
+        let time = chain.tip_time() + params.target_spacing_ms;
+        let block = chain.mine(falcon_script, 5, time, vec![moved], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        let left = wallet
+            .meta
+            .known
+            .iter()
+            .filter(|known| known.scheme == SchemeId::MlDsa65 as u8)
+            .flat_map(|known| chain.unspent(&script_of(known)))
+            .filter(|(_, item)| item.token.is_none())
+            .count();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn a_wallet_with_no_receive_address_does_not_invent_a_falcon_script() {
+        let (mut wallet, _) = Wallet::create("pw", KdfParams::fast_for_tests()).unwrap();
+        assert!(wallet.receive_address().is_none());
+        assert!(wallet.receive_script().is_err());
+        let address = wallet.ensure_receive(SchemeId::MlDsa65).unwrap();
+        let script = script_from_address(&address).unwrap();
+        assert!(matches!(
+            script,
             Script::PayToKey {
                 scheme: SchemeId::MlDsa65,
                 ..

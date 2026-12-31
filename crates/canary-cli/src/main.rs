@@ -533,9 +533,7 @@ enum WalletCommand {
 #[derive(Subcommand)]
 enum OfflineCommand {
     /// Print the review computed from the request bytes.
-    Review {
-        request: PathBuf,
-    },
+    Review { request: PathBuf },
     /// Sign after `--confirm` matches the fingerprint printed by review.
     Sign {
         request: PathBuf,
@@ -1360,13 +1358,7 @@ fn run_wallet(command: WalletCommand) -> Result<(), String> {
             network,
             rpc_port,
         } => {
-            let signed = rpc_wallet(
-                &datadir,
-                &network,
-                rpc_port,
-                "signcontract",
-                json!([hex]),
-            )?;
+            let signed = rpc_wallet(&datadir, &network, rpc_port, "signcontract", json!([hex]))?;
             println!("{}", signed.as_str().unwrap_or(""));
             Ok(())
         }
@@ -1422,7 +1414,8 @@ fn run_wallet(command: WalletCommand) -> Result<(), String> {
             rpc_port,
             out,
         } => {
-            let values: Vec<serde_json::Value> = args.into_iter().map(serde_json::Value::String).collect();
+            let values: Vec<serde_json::Value> =
+                args.into_iter().map(serde_json::Value::String).collect();
             let request = rpc_wallet(
                 &datadir,
                 &network,
@@ -1468,9 +1461,28 @@ fn run_wallet(command: WalletCommand) -> Result<(), String> {
             network,
             rpc_port,
         } => {
-            let moved = rpc_wallet(&datadir, &network, rpc_port, "migrate", json!([]))?;
-            println!("{}", moved["txid"].as_str().unwrap_or(""));
-            println!("{}", moved["address"].as_str().unwrap_or(""));
+            let mut address = String::new();
+            let mut moved_any = false;
+            // A node that still returns one batch per call needs another
+            // request until the wallet has nothing left to sweep.
+            for _ in 0..256 {
+                match rpc_wallet(&datadir, &network, rpc_port, "migrate", json!([])) {
+                    Ok(moved) => {
+                        moved_any = true;
+                        if let Some(txids) = moved["txids"].as_array() {
+                            for txid in txids {
+                                println!("{}", txid.as_str().unwrap_or(""));
+                            }
+                        } else {
+                            println!("{}", moved["txid"].as_str().unwrap_or(""));
+                        }
+                        address = moved["address"].as_str().unwrap_or("").to_string();
+                    }
+                    Err(err) if moved_any && err.contains("not enough feathers") => break,
+                    Err(err) => return Err(err),
+                }
+            }
+            println!("{address}");
             Ok(())
         }
     }

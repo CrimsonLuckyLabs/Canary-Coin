@@ -740,10 +740,30 @@ export default function App() {
     setBusy(true);
     setError("");
     try {
-      const moved = await rpc<{ txid: string; address: string }>("migrate");
+      let moved: { txid: string; address: string; txids?: string[] } | null = null;
+      let batches = 0;
+      for (let step = 0; step < 256; step += 1) {
+        try {
+          moved = await rpc<{ txid: string; address: string; txids?: string[] }>("migrate");
+          batches += moved.txids?.length ?? 1;
+        } catch (err) {
+          const message = err instanceof Error ? err.message : "migration failed";
+          if (moved && message.includes("not enough feathers")) {
+            break;
+          }
+          throw err;
+        }
+      }
+      if (!moved) {
+        throw new Error("migration failed");
+      }
       addressRef.current = moved.address;
       setAddress(moved.address);
-      setNotice(`Migration broadcast. ${moved.txid.slice(0, 18)}…`);
+      setNotice(
+        batches > 1
+          ? `Migration broadcast. ${batches} transactions.`
+          : `Migration broadcast. ${moved.txid.slice(0, 18)}…`,
+      );
       setMigrateStep(0);
       go("activity");
       await refresh();

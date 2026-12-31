@@ -1003,21 +1003,40 @@ impl Shared {
         (seen, height)
     }
 
-    fn migrate(&self) -> Result<(String, String), String> {
+    fn migrate(&self) -> Result<(String, String, Vec<String>), String> {
         self.touch();
-        let skip = self.reserved();
-        let tx = {
-            let mut slot = self.wallet.lock().unwrap();
-            let wallet = slot.as_mut().ok_or("no wallet")?;
-            let chain = self.chain.lock().unwrap();
-            let tx = wallet
-                .migrate(&chain, false, &skip)
-                .map_err(|e| e.to_string())?;
-            drop(chain);
-            Self::save_wallet(wallet, &self.wallet_path)?;
-            tx
-        };
-        let id = self.accept_tx(tx, true)?;
+        let mut txids = Vec::new();
+        // One migrate transaction is capped by `MAX_TX_BYTES`. Keep building
+        // batches until every sweepable output has been broadcast.
+        for _ in 0..256 {
+            let skip = self.reserved();
+            let built = {
+                let mut slot = self.wallet.lock().unwrap();
+                let wallet = slot.as_mut().ok_or("no wallet")?;
+                let chain = self.chain.lock().unwrap();
+                let tx = wallet.migrate(&chain, false, &skip);
+                drop(chain);
+                match tx {
+                    Ok(tx) => {
+                        Self::save_wallet(wallet, &self.wallet_path)?;
+                        Ok(tx)
+                    }
+                    Err(err) => Err(err.to_string()),
+                }
+            };
+            match built {
+                Ok(tx) => {
+                    let id = self.accept_tx(tx, true)?;
+                    txids.push(hex::encode(id.0));
+                }
+                Err(err) if !txids.is_empty() && err.contains("not enough feathers") => break,
+                Err(err) => return Err(err),
+            }
+        }
+        let txid = txids
+            .last()
+            .cloned()
+            .ok_or_else(|| "not enough feathers".to_string())?;
         let address = self
             .wallet
             .lock()
@@ -1025,7 +1044,7 @@ impl Shared {
             .as_ref()
             .and_then(|wallet| wallet.receive_address())
             .unwrap_or_default();
-        Ok((hex::encode(id.0), address))
+        Ok((txid, address, txids))
     }
 
     fn kdf(&self) -> KdfParams {
@@ -1633,7 +1652,11 @@ impl Shared {
         Ok(())
     }
 
-    fn prepare_request(&self, kind: &str, args: &serde_json::Value) -> Result<serde_json::Value, String> {
+    fn prepare_request(
+        &self,
+        kind: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
         let skip = self.reserved();
         let mut slot = self.wallet.lock().unwrap();
         let wallet = slot.as_mut().ok_or("no wallet")?;
@@ -1713,8 +1736,12 @@ impl Shared {
     fn set_mining(&self, on: bool) -> Result<(), String> {
         if on {
             if self.payout.lock().unwrap().is_none() {
+                let scheme = self.chain.lock().unwrap().healthy_scheme();
                 let mut slot = self.wallet.lock().unwrap();
                 let wallet = slot.as_mut().ok_or("create a wallet before mining")?;
+                if wallet.receive_address().is_none() {
+                    wallet.ensure_receive(scheme).map_err(|e| e.to_string())?;
+                }
                 let script = wallet.mining_script().map_err(|e| e.to_string())?;
                 Self::save_wallet(wallet, &self.wallet_path)?;
                 *self.payout.lock().unwrap() = Some(script);
@@ -1775,7 +1802,8 @@ impl Shared {
 }
 
 fn parse_token_id(text: &str) -> Result<Hash, String> {
-    let bytes = hex::decode(text.trim()).map_err(|_| "token id must be 64 hex characters".to_string())?;
+    let bytes =
+        hex::decode(text.trim()).map_err(|_| "token id must be 64 hex characters".to_string())?;
     if bytes.len() != 32 {
         return Err("token id must be 64 hex characters".into());
     }
@@ -1809,7 +1837,12 @@ fn prepare_kind(
 ) -> Result<canary_consensus::Tx, canary_wallet::WalletError> {
     let fail = |message: String| canary_wallet::WalletError::Message(message);
     match kind {
-        "send" => wallet.send_canary(chain, &arg_text(args, 0).map_err(fail)?, &arg_text(args, 1).map_err(fail)?, skip),
+        "send" => wallet.send_canary(
+            chain,
+            &arg_text(args, 0).map_err(fail)?,
+            &arg_text(args, 1).map_err(fail)?,
+            skip,
+        ),
         "sendtoken" => wallet.send_token(
             chain,
             parse_token_id(&arg_text(args, 0).map_err(fail)?).map_err(fail)?,
@@ -2417,6 +2450,7 @@ fn wait_until(label: &str, mut pred: impl FnMut() -> bool) -> Result<(), String>
 mod tests {
     use super::*;
     use canary_p2p::HeaderPlan;
+    use serde_json::json;
 
     #[test]
     fn future_blocks_use_the_wall_clock_only_on_wall_clock_networks() {
@@ -2855,7 +2889,9 @@ mod tests {
             Some(canary_consensus::TOKEN_CONTRACT_ACTIVATION_MTP_MS)
         );
         assert!(NetworkParams::devnet().tokens_activation_mtp_ms.is_none());
-        assert!(NetworkParams::devnet().contracts_activation_mtp_ms.is_none());
+        assert!(NetworkParams::devnet()
+            .contracts_activation_mtp_ms
+            .is_none());
         let denied = http_get(&bound, "POST", "/api/explorer");
         assert!(denied.contains("read requests"), "{denied}");
         let pool = http_get(&bound, "GET", "/api/mempool");
@@ -3175,7 +3211,14 @@ mod tests {
         let escrow_reply = node
             .rpc(
                 "createescrow",
-                serde_json::json!([receive.clone(), other.clone(), arbiter.clone(), 50_000, 4, 8]),
+                serde_json::json!([
+                    receive.clone(),
+                    other.clone(),
+                    arbiter.clone(),
+                    50_000,
+                    4,
+                    8
+                ]),
             )
             .unwrap_or_else(|err| panic!("createescrow: {err}"));
         let escrow = escrow_reply["result"]
@@ -5149,5 +5192,254 @@ mod tests {
         drop(a);
         drop(b);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn trip_scheme_rpc(node: &Node, scheme: canary_primitives::SchemeId, payout: &str) {
+        use canary_consensus::{sighash, Script, Tx, TxIn, TxOut, Witness};
+        let pot = Script::Honeypot { scheme };
+        let (prev, entry) = {
+            let chain = node.shared.chain.lock().unwrap();
+            let coins = chain.unspent(&pot);
+            coins.into_iter().next().expect("honeypot output")
+        };
+        if entry.value == 0 {
+            panic!("empty honeypot");
+        }
+        let honeypot =
+            canary_crypto::honeypot_test_keypair(node.shared.params.network_id, scheme).unwrap();
+        let dest = canary_wallet::script_from_address(payout).unwrap();
+        let mut trip = Tx {
+            version: 1,
+            inputs: vec![TxIn {
+                prev,
+                sequence: 0,
+                witness: Witness::Empty,
+            }],
+            outputs: vec![TxOut {
+                value: entry.value.saturating_sub(8_000).max(1),
+                script: dest,
+            }],
+            lock_time: 0,
+            extra: 0,
+            output_tokens: Vec::new(),
+            token_op: canary_consensus::TokenOp::Transfer,
+        };
+        let genesis = node.shared.chain.lock().unwrap().genesis();
+        let msg = sighash(&genesis, &trip, 0, entry.value, &entry.script);
+        trip.inputs[0].witness = Witness::Standard {
+            scheme: honeypot.scheme,
+            public: honeypot.public.clone(),
+            signature: canary_crypto::sign(honeypot.scheme, &honeypot.secret, &msg.0).unwrap(),
+        };
+        ok_rpc(
+            node,
+            "sendrawtransaction",
+            json!([hex::encode(trip.encode())]),
+        );
+        mine_blocks(node, 1);
+    }
+
+    fn fund_later_honeypot(node: &Node, scheme: canary_primitives::SchemeId) {
+        use canary_consensus::{OutPoint, Script, Tx, TxIn, TxOut, Witness};
+        let pot = Script::Honeypot { scheme };
+        let funded = {
+            let chain = node.shared.chain.lock().unwrap();
+            chain.unspent(&pot).iter().any(|(_, entry)| entry.value > 0)
+        };
+        if funded {
+            return;
+        }
+        let coins = ok_rpc(node, "listunspent", json!([]));
+        let pay = 100_000_000u64;
+        let fee = 20_000u64;
+        let coin = coins
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["spendable"].as_bool() != Some(false))
+            .max_by_key(|row| {
+                row["amount_feathers"]
+                    .as_u64()
+                    .or_else(|| row["feathers"].as_u64())
+                    .unwrap_or(0)
+            })
+            .expect("spendable coin");
+        let txid = coin["txid"].as_str().unwrap();
+        let vout = coin["vout"].as_u64().unwrap() as u32;
+        let value = coin["amount_feathers"]
+            .as_u64()
+            .or_else(|| coin["feathers"].as_u64())
+            .expect("coin value");
+        assert!(
+            value > pay + fee,
+            "need a coin large enough to fund the honeypot"
+        );
+        let change_addr = ok_rpc(node, "getreceivingaddress", json!([]))
+            .as_str()
+            .unwrap()
+            .to_string();
+        let change_script = canary_wallet::script_from_address(&change_addr).unwrap();
+        let tx = Tx {
+            version: 1,
+            inputs: vec![TxIn {
+                prev: OutPoint {
+                    txid: canary_primitives::Hash(hex::decode(txid).unwrap().try_into().unwrap()),
+                    vout,
+                },
+                sequence: 0,
+                witness: Witness::Empty,
+            }],
+            outputs: vec![
+                TxOut {
+                    value: pay,
+                    script: pot,
+                },
+                TxOut {
+                    value: value - pay - fee,
+                    script: change_script,
+                },
+            ],
+            lock_time: 0,
+            extra: 0,
+            output_tokens: Vec::new(),
+            token_op: canary_consensus::TokenOp::Transfer,
+        };
+        let signed = ok_rpc(
+            node,
+            "signrawtransactionwithwallet",
+            json!([hex::encode(tx.encode())]),
+        );
+        assert_eq!(signed["complete"], true, "{signed}");
+        ok_rpc(
+            node,
+            "sendrawtransaction",
+            json!([signed["hex"].as_str().unwrap()]),
+        );
+        mine_blocks(node, 1);
+    }
+
+    #[test]
+    fn getbalance_skips_mempool_outputs_already_spent_by_another_pool_tx() {
+        let dir = std::env::temp_dir().join(format!(
+            "canary-pool-balance-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let node = Node::start(NodeConfig {
+            datadir: dir.clone(),
+            rpc_port: 0,
+            params: NetworkParams::devnet(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        })
+        .expect("devnet starts");
+        node.create_wallet("pw").unwrap();
+        mine_blocks(&node, 3);
+        let dest = node.new_address().unwrap();
+        let before = ok_rpc(&node, "getbalance", json!([]))["feathers"]
+            .as_u64()
+            .unwrap();
+        ok_rpc(&node, "sendtoaddress", json!([dest, "1"]));
+        let mid = ok_rpc(&node, "getbalance", json!([]))["feathers"]
+            .as_u64()
+            .unwrap();
+        assert!(mid < before, "first payment must leave the confirmed set");
+        let dest2 = node.new_address().unwrap();
+        ok_rpc(&node, "sendtoaddress", json!([dest2, "0.5"]));
+        let after = ok_rpc(&node, "getbalance", json!([]))["feathers"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            after <= mid,
+            "a second mempool spend must not count the first change twice: before {before} mid {mid} after {after}"
+        );
+        let listed = ok_rpc(&node, "listtransactions", json!([]));
+        let again = ok_rpc(&node, "listtransactions", json!([]));
+        assert_eq!(listed, again, "mempool rows must be deterministic");
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_rpc_sweeps_across_a_test_ladder_activation() {
+        let dir = std::env::temp_dir().join(format!(
+            "canary-migrate-rpc-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut params = NetworkParams::devnet();
+        params.ladder_activation_mtp_ms = Some(params.genesis_time + params.target_spacing_ms * 24);
+        let node = Node::start(NodeConfig {
+            datadir: dir.clone(),
+            rpc_port: 0,
+            params: params.clone(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        })
+        .expect("devnet starts");
+        node.create_wallet("pw").unwrap();
+        mine_blocks(&node, 4);
+        let mldsa = ok_rpc(&node, "getnewaddress", json!(["ml-dsa-65"]))
+            .as_str()
+            .unwrap()
+            .to_string();
+        ok_rpc(&node, "sendtoaddress", json!([mldsa, "1"]));
+        mine_blocks(&node, 1);
+        fund_later_honeypot(&node, canary_primitives::SchemeId::MlDsa65);
+        let payout = ok_rpc(&node, "getreceivingaddress", json!([]))
+            .as_str()
+            .unwrap()
+            .to_string();
+        trip_scheme_rpc(&node, canary_primitives::SchemeId::MlDsa65, &payout);
+        assert!(
+            node.shared.chain.lock().unwrap().canary().tripped
+                [canary_primitives::SchemeId::MlDsa65 as u8 as usize],
+            "ML-DSA honeypot spend must trip the scheme"
+        );
+        assert!(
+            !ok_rpc(&node, "getblockchaininfo", json!([]))["ladder_active"]
+                .as_bool()
+                .unwrap()
+        );
+        let refused = node
+            .rpc("sendtoaddress", json!([payout, "0.1", "ml-dsa-65"]))
+            .unwrap();
+        assert!(
+            refused.get("result").is_none(),
+            "backup spend of a tripped non-active scheme stays out before activation: {refused}"
+        );
+        while !node.shared.chain.lock().unwrap().ladder_active() {
+            mine_blocks(&node, 1);
+        }
+        let after = ok_rpc(&node, "migrate", json!([]));
+        assert!(after["txids"].as_array().unwrap().len() >= 1, "{after}");
+        mine_blocks(&node, 1);
+        let schemes = ok_rpc(&node, "getbalance", json!([]));
+        let mldsa_left = schemes["schemes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["scheme"] == "ml-dsa-65")
+            .and_then(|row| row["feathers"].as_u64())
+            .unwrap_or(0);
+        assert_eq!(mldsa_left, 0, "{schemes}");
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
