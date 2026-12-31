@@ -111,6 +111,9 @@ struct Shared {
     pause_without_peers: AtomicBool,
     /// User asked to mine. Distinct from hashing, which may be paused.
     mine_requested: AtomicBool,
+    /// When non-zero, hashing stops once the chain reaches this height.
+    /// Tests use it so a fast miner cannot run past a requested height.
+    mine_until: AtomicU64,
     /// When this node started, for `uptime`.
     started: Instant,
     /// Node data directory (chain, wallet, mempool.dat, lockedunspent.json).
@@ -260,6 +263,7 @@ impl Node {
             peer_ahead: Arc::new(AtomicBool::new(false)),
             pause_without_peers: AtomicBool::new(false),
             mine_requested: AtomicBool::new(false),
+            mine_until: AtomicU64::new(0),
             datadir: config.datadir.clone(),
             locked: Mutex::new(HashMap::new()),
             mempool_dirty: AtomicBool::new(false),
@@ -644,6 +648,11 @@ fn miner_loop(shared: Arc<Shared>) {
             std::thread::sleep(Duration::from_millis(50));
             continue;
         }
+        let until = shared.mine_until.load(Ordering::Relaxed);
+        if until != 0 && shared.chain.lock().unwrap().height() >= until {
+            shared.mining.store(false, Ordering::Relaxed);
+            continue;
+        }
         if shared.paused_for_peers() {
             std::thread::sleep(Duration::from_millis(50));
             continue;
@@ -690,8 +699,13 @@ fn miner_loop(shared: Arc<Shared>) {
         );
         if let Some(block) = found.block {
             cursor = 0;
-            if let Err(err) = shared.accept_block(block) {
+            let until = shared.mine_until.load(Ordering::Relaxed);
+            if until != 0 && shared.chain.lock().unwrap().height() >= until {
+                shared.mining.store(false, Ordering::Relaxed);
+            } else if let Err(err) = shared.accept_block(block) {
                 *shared.note.lock().unwrap() = format!("accept {err}");
+            } else if until != 0 && shared.chain.lock().unwrap().height() >= until {
+                shared.mining.store(false, Ordering::Relaxed);
             }
         }
     }
@@ -1634,7 +1648,11 @@ impl Shared {
         Ok(())
     }
 
-    fn prepare_request(&self, kind: &str, args: &serde_json::Value) -> Result<serde_json::Value, String> {
+    fn prepare_request(
+        &self,
+        kind: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
         let skip = self.reserved();
         let mut slot = self.wallet.lock().unwrap();
         let wallet = slot.as_mut().ok_or("no wallet")?;
@@ -1723,6 +1741,9 @@ impl Shared {
         }
         self.mine_requested.store(on, Ordering::Relaxed);
         self.mining.store(on, Ordering::Relaxed);
+        if !on {
+            self.mine_until.store(0, Ordering::Relaxed);
+        }
         self.touch();
         Ok(())
     }
@@ -1780,7 +1801,8 @@ impl Shared {
 }
 
 fn parse_token_id(text: &str) -> Result<Hash, String> {
-    let bytes = hex::decode(text.trim()).map_err(|_| "token id must be 64 hex characters".to_string())?;
+    let bytes =
+        hex::decode(text.trim()).map_err(|_| "token id must be 64 hex characters".to_string())?;
     if bytes.len() != 32 {
         return Err("token id must be 64 hex characters".into());
     }
@@ -1814,7 +1836,12 @@ fn prepare_kind(
 ) -> Result<canary_consensus::Tx, canary_wallet::WalletError> {
     let fail = |message: String| canary_wallet::WalletError::Message(message);
     match kind {
-        "send" => wallet.send_canary(chain, &arg_text(args, 0).map_err(fail)?, &arg_text(args, 1).map_err(fail)?, skip),
+        "send" => wallet.send_canary(
+            chain,
+            &arg_text(args, 0).map_err(fail)?,
+            &arg_text(args, 1).map_err(fail)?,
+            skip,
+        ),
         "sendtoken" => wallet.send_token(
             chain,
             parse_token_id(&arg_text(args, 0).map_err(fail)?).map_err(fail)?,
@@ -2863,7 +2890,9 @@ mod tests {
             Some(canary_consensus::TOKEN_CONTRACT_ACTIVATION_MTP_MS)
         );
         assert!(NetworkParams::devnet().tokens_activation_mtp_ms.is_none());
-        assert!(NetworkParams::devnet().contracts_activation_mtp_ms.is_none());
+        assert!(NetworkParams::devnet()
+            .contracts_activation_mtp_ms
+            .is_none());
         let denied = http_get(&bound, "POST", "/api/explorer");
         assert!(denied.contains("read requests"), "{denied}");
         let pool = http_get(&bound, "GET", "/api/mempool");
@@ -3183,7 +3212,14 @@ mod tests {
         let escrow_reply = node
             .rpc(
                 "createescrow",
-                serde_json::json!([receive.clone(), other.clone(), arbiter.clone(), 50_000, 4, 8]),
+                serde_json::json!([
+                    receive.clone(),
+                    other.clone(),
+                    arbiter.clone(),
+                    50_000,
+                    4,
+                    8
+                ]),
             )
             .unwrap_or_else(|err| panic!("createescrow: {err}"));
         let escrow = escrow_reply["result"]
@@ -4132,14 +4168,104 @@ mod tests {
         reply["error"].clone()
     }
 
+    #[test]
+    fn mine_blocks_stops_at_the_requested_height() {
+        let dir = std::env::temp_dir().join(format!(
+            "canary-mine-exact-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let node = Node::start(NodeConfig {
+            datadir: dir.clone(),
+            rpc_port: 0,
+            params: NetworkParams::devnet(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        })
+        .unwrap();
+        node.create_wallet("pw").unwrap();
+        let start = node.height();
+        mine_blocks(&node, 3);
+        assert_eq!(node.height(), start + 3);
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sync_burst_keeps_the_peer_connected() {
+        let root = std::env::temp_dir().join(format!(
+            "canary-sync-burst-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = |name: &str| NodeConfig {
+            datadir: root.join(name),
+            rpc_port: 0,
+            params: NetworkParams::devnet(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        };
+        let a = Node::start(mk("a")).unwrap();
+        a.create_wallet("pw").unwrap();
+        // More blocks than the per-second peer message budget, so catch-up
+        // is a burst rather than a short handshake.
+        mine_blocks(&a, 24);
+        let b = Node::start(mk("b")).unwrap();
+        b.dial(a.listen());
+        let target = a.height();
+        wait_until("b syncs the burst", || {
+            b.height() >= target && b.peer_count() >= 1 && a.peer_count() >= 1
+        })
+        .unwrap();
+        mine_blocks(&a, 8);
+        let next = a.height();
+        wait_until("b follows the next burst", || {
+            b.height() >= next && b.peer_count() >= 1 && a.peer_count() >= 1
+        })
+        .unwrap();
+        drop(a);
+        drop(b);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn mine_blocks(node: &Node, count: u64) {
-        let target = node.height() + count;
+        let start = node.height();
+        let target = start + count;
+        node.shared.mine_until.store(target, Ordering::Relaxed);
         node.set_mining(true).unwrap();
         wait_until("blocks mined", || {
             node.height() >= target && node.shared.mempool.lock().unwrap().is_empty()
         })
         .unwrap();
         node.set_mining(false).unwrap();
+        assert_eq!(
+            node.height(),
+            target,
+            "mined {} blocks, expected {count}",
+            node.height().saturating_sub(start)
+        );
     }
 
     /// Starts a node on a datadir a dropped node may still be letting go of.
