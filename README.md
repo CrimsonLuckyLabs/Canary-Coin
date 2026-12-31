@@ -8,6 +8,8 @@ Signatures start on Falcon-512. If that scheme ever weakens, the network can mov
 
 This software is experimental. Read [docs/SECURITY.md](docs/SECURITY.md) and [docs/WHITEPAPER.md](docs/WHITEPAPER.md) before relying on it.
 
+CHIRPS20, the native fungible token standard, is specified in [docs/TOKENS.md](docs/TOKENS.md). Built-in escrow, multisig, and swaps are specified in [docs/CONTRACTS.md](docs/CONTRACTS.md). Mainnet and testnet activate both when a block's parent median time past reaches 12:00 UTC on 14 January 2027. See [docs/UPGRADE.md](docs/UPGRADE.md). An ordinary CANARY payment cannot spend a token output. No commercial hardware wallet signs Canary. Air-gapped signing is specified in [docs/OFFLINE.md](docs/OFFLINE.md).
+
 ## Desktop app
 
 Prebuilt installers, when published, are on the GitHub Releases page:
@@ -61,6 +63,10 @@ canary wallet addresses --datadir .canary
 canary wallet balance --datadir .canary
 canary wallet send <address> 1.25 --scheme falcon-512 --datadir .canary
 canary wallet migrate --datadir .canary
+canary wallet tokens --datadir .canary
+canary wallet issue-token "Blue Jay" JAY 1000 --datadir .canary
+canary wallet send-token <token-id> <address> 10 --datadir .canary
+canary wallet burn-token <token-id> 1 --datadir .canary
 ```
 
 `--scheme` is required when the wallet holds coins on more than one ladder scheme. One transaction cannot mix schemes.
@@ -84,12 +90,12 @@ RPC stays on `127.0.0.1`. The node writes `datadir/rpc.cookie`. CLI commands rea
 A desktop or home node keeps at most 16 peers, and at most 8 inbound connections from one remote IP. Raise those caps on a public seed:
 
 ```bash
-canary node --network mainnet --datadir .canary --listen-public --max-peers 256 --max-peers-per-ip 256
+canary node --network mainnet --datadir .canary --listen-public --max-peers 256 --max-peers-per-ip 32
 ```
 
-`--max-peers-per-ip` defaults to 8. The seed image in `deploy/seed-entrypoint.sh` passes `--max-peers 256` and `--max-peers-per-ip 256` when the binary supports those flags. Railway's TCP proxy does not preserve client source IPs, so every inbound peer on a seed can appear from one proxy address; matching the per-IP cap to `--max-peers` keeps that proxy from exhausting the default 8-per-IP limit. `CANARY_MAX_PEERS` and `CANARY_MAX_PEERS_PER_IP` override the seed defaults. An older binary without those flags still starts.
+`--max-peers-per-ip` defaults to 8. The seed image in `deploy/seed-entrypoint.sh` passes `--max-peers 256` and `--max-peers-per-ip 32` when the binary supports those flags. A proxy that hides client source IPs can make every inbound peer appear from one address; raise `CANARY_MAX_PEERS_PER_IP` in that case. `CANARY_MAX_PEERS` and `CANARY_MAX_PEERS_PER_IP` override the seed defaults. An older binary without those flags still starts. A node keeps some outbound slots free so inbound peers cannot fill every connection.
 
-While the node is synced, it asks peers for Status every 5 seconds. Catch-up, and a new block announcement, keep the faster 400 ms loop so sync still starts promptly.
+While the node is synced, it asks peers for Status every 5 seconds. Catch-up, and a new block announcement, keep the faster 400 ms loop so sync still starts promptly. Status replies may include cumulative work. A peer that omits work is still asked for headers when its tip differs, including when that peer is shorter. After the bodies arrive, fork choice uses cumulative work. Mainnet pins settled header hashes at heights 1, 10000, 20000, and 29000.
 
 With no `--seed` and no seed file, a mainnet node dials:
 
@@ -136,8 +142,12 @@ The RPC speaks the dialect of Bitcoin Core, so tools written for `bitcoind` work
 - Bitcoin fields next to the Canary ones: `getblockchaininfo` gives `chain`, `headers`, `difficulty`, `mediantime`, `verificationprogress`, `initialblockdownload` and `chainwork`; `getblock` and `getblockheader` give `confirmations`, `previousblockhash`, `nextblockhash`, `merkleroot`, `bits`, `difficulty` and `nTx`; `getmininginfo`, `getmempoolinfo`, `getnetworkinfo` and `validateaddress` gain theirs. No existing field changed.
 - `getblock <hash> 2` decodes every transaction. `getrawtransaction <txid> true` decodes one, `false` returns plain hex, and no flag keeps the original `{hex, blockhash}` reply.
 - Wallet commands: `getwalletinfo`, `listunspent`, `getaddressinfo`, `gettransaction`, `getreceivedbyaddress`, `listwallets`, `listlabels`, `signmessage`, `verifymessage`, `walletpassphrase <password> <seconds>` and `walletlock`. `walletpassphrase` locks again after its timeout even while the wallet is in use, and the idle auto-lock still applies; a wallet made with a BIP39 passphrase unlocks with `unlock`, which takes both.
+- Spending: `sendmany "" {"address":amount,...}` pays several addresses in one transaction (`subtractfeefrom`, `fee_rate` in feathers per byte, `verbose`, and an 11th parameter to pick the paying scheme, as in `sendtoaddress`). `createrawtransaction` builds an unsigned transaction, `fundrawtransaction` adds wallet coins, change and the fee (`add_inputs`, `changeAddress`, `changePosition`, `lockUnspents`, `fee_rate`, `subtractFeeFromOutputs`), and `signrawtransactionwithwallet` signs the inputs that spend the wallet's coins. Canary has one signature hash, which covers the whole transaction (Bitcoin's `ALL`), and no data outputs.
+- Coin control: `lockunspent false [{"txid","vout"}] true` keeps coins out of every send and out of `listunspent`; `listlockunspent` lists them. Persistent locks are kept in `lockedunspent.json` in the data directory.
+- History and balances: `getbalances`, `listsinceblock` and `listreceivedbyaddress`.
+- Waiting payments are kept: the mempool is saved to `mempool.dat` (within a few seconds of a change, and on shutdown) and read back at start, dropping what a block already holds. Every 10 minutes the node announces the wallet's own unconfirmed payments to its peers again; `resendwallettransactions` does it now and `savemempool` saves now.
 - `signmessage` signs with the address's own post-quantum key. An address holds only a hash of its key, so the base64 signature carries the public key: version byte `1`, scheme byte, key length (2 bytes, little endian), key, then the signature over `SHA3-256("canary-message-v1" ‖ length as 8 bytes LE ‖ message)`. A Falcon-512 signature is about 2 KB of base64.
-- Errors carry Bitcoin's codes: -32601 unknown method, -5 unknown block or transaction, -8 bad parameter, -18 no wallet, -13 wallet locked, -14 wrong password, -4 other wallet errors, -22 undecodable transaction, -26 rejected transaction, and -1 for the rest.
+- Errors carry Bitcoin's codes: -32601 unknown method, -5 unknown block or transaction, -8 bad parameter, -18 no wallet, -13 wallet locked, -14 wrong password, -6 not enough coins, -4 other wallet errors, -22 undecodable transaction, -26 rejected transaction, and -1 for the rest.
 - A JSON array is a batch, answered in order. A request with `"jsonrpc": "2.0"` gets a JSON-RPC 2.0 reply, as before; any other gets Bitcoin's legacy reply, with `result`, `error` and `id`.
 
 Canary units stay: times are Unix **milliseconds**, difficulty is the expected number of tickets per block (`2^256 / lottery_target`), and amounts are a CANARY number next to an exact `*_feathers` integer.

@@ -9,7 +9,9 @@ import { clearRpcSecret, hasRpcSecret, rpc, setRpcSecret } from "./rpc";
 
 type Info = { network: string; blocks: number; canary: string; relay_fee: string; genesis: string };
 type SchemeBalance = { scheme: string; feathers: number; amount: string };
-type Balance = { feathers: number; amount: string; schemes?: SchemeBalance[] };
+type TokenBalance = { id: string; name: string; ticker: string; amount: number; creator_holds?: number };
+type Balance = { feathers: number; amount: string; schemes?: SchemeBalance[]; tokens?: TokenBalance[]; tokens_active?: boolean; contracts_active?: boolean; tokens_activation_mtp_ms?: number | null; contracts_activation_mtp_ms?: number | null };
+type ContractRow = { txid: string; vout: number; kind: string; height: number; feathers: number; detail: string; role: string };
 type WalletAddress = {
   address: string;
   kind: string;
@@ -43,7 +45,8 @@ type Row = {
   confirmations: number;
   mempool: boolean;
 };
-type WalletStatus = { has_wallet: boolean; unlocked: boolean; autolock_seconds: number };
+type WalletStatus = { has_wallet: boolean; unlocked: boolean; watch_only?: boolean; autolock_seconds: number };
+type OfflineReview = { fingerprint: string; fee_feathers: number; lines: string[] };
 type Preview = {
   amount: string;
   amount_feathers: number;
@@ -114,7 +117,16 @@ type Screen =
   | "settings"
   | "book"
   | "addresses"
-  | "backup";
+  | "backup"
+  | "tokens"
+  | "token-create"
+  | "token-send"
+  | "token-burn"
+  | "contracts"
+  | "escrow-create"
+  | "multi-create"
+  | "swap-create"
+  | "signer";
 
 const BOOK_KEY = "canary.book.v1";
 const THEME_KEY = "canary.theme";
@@ -228,6 +240,13 @@ export default function App() {
   const [selected, setSelected] = useState<Row | null>(null);
   const [to, setTo] = useState("");
   const [amount, setAmount] = useState("");
+  const [watchText, setWatchText] = useState("");
+  const [requestText, setRequestText] = useState("");
+  const [signedText, setSignedText] = useState("");
+  const [confirmPrint, setConfirmPrint] = useState("");
+  const [offlineLines, setOfflineLines] = useState<string[]>([]);
+  const [prepareKind, setPrepareKind] = useState("send");
+  const [prepareArgs, setPrepareArgs] = useState("");
   const [preview, setPreview] = useState<Preview | null>(null);
   const [mine, setMine] = useState<MineInfo | null>(null);
   const mineGen = useRef(0);
@@ -250,6 +269,29 @@ export default function App() {
   const [walletAddresses, setWalletAddresses] = useState<WalletAddress[]>([]);
   const [pauseWithoutPeers, setPauseWithoutPeers] = useState(localStorage.getItem(PAUSE_KEY) === "1");
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [tokenName, setTokenName] = useState("");
+  const [tokenTicker, setTokenTicker] = useState("");
+  const [tokenSupply, setTokenSupply] = useState("");
+  const [tokenPick, setTokenPick] = useState("");
+  const [tokenAmount, setTokenAmount] = useState("");
+  const [contracts, setContracts] = useState<ContractRow[]>([]);
+  const [escrowBuyer, setEscrowBuyer] = useState("");
+  const [escrowSeller, setEscrowSeller] = useState("");
+  const [escrowArbiter, setEscrowArbiter] = useState("");
+  const [escrowAmount, setEscrowAmount] = useState("");
+  const [escrowTimeout, setEscrowTimeout] = useState("20");
+  const [escrowClaim, setEscrowClaim] = useState("20");
+  const [escrowToken, setEscrowToken] = useState("");
+  const [escrowTokenAmount, setEscrowTokenAmount] = useState("");
+  const [multiThreshold, setMultiThreshold] = useState("2");
+  const [multiSigners, setMultiSigners] = useState("");
+  const [multiAmount, setMultiAmount] = useState("");
+  const [swapOfferId, setSwapOfferId] = useState("CANARY");
+  const [swapOfferAmount, setSwapOfferAmount] = useState("");
+  const [swapWantId, setSwapWantId] = useState("");
+  const [swapWantAmount, setSwapWantAmount] = useState("");
+  const [swapExpiry, setSwapExpiry] = useState("20");
+  const [multiDest, setMultiDest] = useState("");
   const [payoutDraft, setPayoutDraft] = useState("");
   const [labelDraft, setLabelDraft] = useState("");
   const addressRef = useRef("");
@@ -284,7 +326,7 @@ export default function App() {
       go("explain");
       return;
     }
-    if (!status.unlocked) {
+    if (!status.unlocked && !status.watch_only) {
       if (
         screenRef.current === "boot" ||
         screenRef.current === "home" ||
@@ -1015,16 +1057,270 @@ export default function App() {
           </div>
           <nav className="pills">
             <Pill title="Receive" hint="Your address" onClick={() => go("receive")} />
+            <Pill title="CHIRPS20" hint={balance?.tokens_active ? `${balance.tokens?.length ?? 0} held` : "Not active yet"} onClick={() => go("tokens")} />
+            <Pill title="Contracts" hint={balance?.contracts_active ? `${contracts.length} open` : "Not active yet"} onClick={() => { go("contracts"); void rpc<{ contracts: ContractRow[] }>("listcontracts").then((row) => setContracts(row.contracts ?? [])).catch(() => setContracts([])); }} />
             <Pill title="Activity" hint={rows[0] ? rows[0].category : "No payments yet"} onClick={() => go("activity")} />
             <Pill title="Mining" hint="Threads and rate" onClick={() => { go("mining"); void loadMine(); }} />
             <Pill title="Network" hint="Peers and seeds" onClick={() => { go("network"); void loadNet(); }} />
             <Pill title="Ladder" hint={ladderName(status)} onClick={() => go("security")} />
             <Pill title="Addresses" hint="Receive, change, payout" onClick={() => { go("addresses"); void rpc<WalletAddress[]>("listaddresses").then(setWalletAddresses); }} />
             <Pill title="Address book" hint={`${book.length} saved`} onClick={() => go("book")} />
+            <Pill title="Offline" hint="Watch-only and air-gap signing" onClick={() => go("signer")} />
             <Pill title="Settings" hint="Lock, theme, units" onClick={() => go("settings")} />
           </nav>
           {error && <p className="error">{error}</p>}
         </section>
+      )}
+
+      {screen === "tokens" && (
+        <section className="card stack">
+          <button className="btn btn-quiet" type="button" onClick={() => go("home")}>Back</button>
+          {!balance?.tokens_active && <p className="hero-foot">{balance?.tokens_activation_mtp_ms ? "CHIRPS20 activates when median time past reaches 12:00 UTC on 14 January 2027." : "CHIRPS20 is not active on this network."}</p>}
+          {(balance?.tokens ?? []).length === 0 && <p>No CHIRPS20 tokens in this wallet.</p>}
+          {(balance?.tokens ?? []).map((row) => (
+            <button
+              key={row.id}
+              className="pill"
+              type="button"
+              onClick={() => {
+                setTokenPick(row.id);
+                go("token-send");
+              }}
+            >
+              <strong>{row.ticker}</strong>
+              <span>{row.name} · {row.amount}</span>
+            </button>
+          ))}
+          <button className="btn btn-primary" type="button" disabled={!balance?.tokens_active} onClick={() => go("token-create")}>Create CHIRPS20 token</button>
+          <button className="btn btn-quiet" type="button" disabled={!tokenPick} onClick={() => go("token-burn")}>Burn selected</button>
+          {error && <p className="error">{error}</p>}
+          {notice && <p className="notice">{notice}</p>}
+        </section>
+      )}
+
+      {screen === "token-create" && (
+        <form
+          className="card stack"
+          onSubmit={(event) => {
+            event.preventDefault();
+            setBusy(true);
+            void rpc<string>("issuetoken", [tokenName.trim(), tokenTicker.trim().toUpperCase(), tokenSupply.trim()])
+              .then((txid) => {
+                setNotice("Created. " + txid.slice(0, 12));
+                go("tokens");
+              })
+              .catch((err: unknown) => setError(err instanceof Error ? err.message : "could not create the token"))
+              .finally(() => setBusy(false));
+          }}
+        >
+          <button className="btn btn-quiet" type="button" onClick={() => go("tokens")}>Back</button>
+          <label className="stack"><span className="menu-label">Name</span><input className="field" value={tokenName} maxLength={32} onChange={(e) => setTokenName(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Ticker</span><input className="field" value={tokenTicker} maxLength={8} onChange={(e) => setTokenTicker(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Fixed supply</span><input className="field" inputMode="numeric" value={tokenSupply} onChange={(e) => setTokenSupply(e.target.value)} /></label>
+          <p className="hero-foot">The whole supply comes to this wallet. Nobody can mint more. The fee is paid in CANARY.</p>
+          <button className="btn btn-primary" type="submit" disabled={busy}>Create</button>
+          {error && <p className="error">{error}</p>}
+        </form>
+      )}
+
+      {screen === "token-send" && (
+        <form
+          className="card stack"
+          onSubmit={(event) => {
+            event.preventDefault();
+            setBusy(true);
+            void rpc<string>("sendtoken", [tokenPick, to.trim(), tokenAmount.trim()])
+              .then((txid) => {
+                setNotice("Sent. " + txid.slice(0, 12));
+                go("tokens");
+              })
+              .catch((err: unknown) => setError(err instanceof Error ? err.message : "could not send the token"))
+              .finally(() => setBusy(false));
+          }}
+        >
+          <button className="btn btn-quiet" type="button" onClick={() => go("tokens")}>Back</button>
+          <Menu
+            label="Token"
+            value={tokenPick}
+            options={(balance?.tokens ?? []).map((row) => ({ value: row.id, label: row.ticker + " · " + row.name }))}
+            onChange={setTokenPick}
+          />
+          <label className="stack"><span className="menu-label">To</span><input className="field" value={to} onChange={(e) => setTo(e.target.value)} autoComplete="off" spellCheck={false} /></label>
+          <label className="stack"><span className="menu-label">Amount</span><input className="field" inputMode="numeric" value={tokenAmount} onChange={(e) => setTokenAmount(e.target.value)} /></label>
+          <p className="hero-foot">Identify a token by its id, not its ticker. The fee is paid in CANARY.</p>
+          <button className="btn btn-primary" type="submit" disabled={busy || !tokenPick}>Send</button>
+          {error && <p className="error">{error}</p>}
+        </form>
+      )}
+
+      {screen === "token-burn" && (
+        <form
+          className="card stack"
+          onSubmit={(event) => {
+            event.preventDefault();
+            setBusy(true);
+            void rpc<string>("burntoken", [tokenPick, tokenAmount.trim()])
+              .then((txid) => {
+                setNotice("Burned. " + txid.slice(0, 12));
+                go("tokens");
+              })
+              .catch((err: unknown) => setError(err instanceof Error ? err.message : "could not burn the token"))
+              .finally(() => setBusy(false));
+          }}
+        >
+          <button className="btn btn-quiet" type="button" onClick={() => go("tokens")}>Back</button>
+          <label className="stack"><span className="menu-label">Amount to burn</span><input className="field" inputMode="numeric" value={tokenAmount} onChange={(e) => setTokenAmount(e.target.value)} /></label>
+          <p className="hero-foot">Burning is permanent. An ordinary CANARY payment cannot burn tokens.</p>
+          <button className="btn btn-primary" type="submit" disabled={busy || !tokenPick}>Burn</button>
+          {error && <p className="error">{error}</p>}
+        </form>
+      )}
+
+      {screen === "signer" && (
+        <section className="card stack">
+          <button className="btn btn-quiet" type="button" onClick={() => go("home")}>Back</button>
+          <p className="hero-foot">No commercial hardware wallet signs Canary. Keep the seed on an offline machine. This screen prepares a request, shows the decoded review, and checks signatures before broadcast.</p>
+          <button className="btn btn-quiet" type="button" onClick={() => void rpc<string>("exportwatch").then((text) => { setWatchText(text); setNotice("Watch file ready. It has no seed."); }).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not export"))}>Export watch file</button>
+          <textarea className="field" rows={3} value={watchText} onChange={(e) => setWatchText(e.target.value)} placeholder="Watch file" />
+          <button className="btn btn-quiet" type="button" disabled={!watchText.trim()} onClick={() => void rpc<boolean>("loadwatch", [watchText]).then(() => setNotice("Watch-only wallet loaded.")).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not load watch file"))}>Load watch file</button>
+          <label className="stack"><span className="menu-label">Prepare</span>
+            <select className="field" value={prepareKind} onChange={(e) => setPrepareKind(e.target.value)}>
+              <option value="send">CANARY send</option>
+              <option value="sendtoken">Token send</option>
+              <option value="issuetoken">Token issue</option>
+              <option value="burntoken">Token burn</option>
+              <option value="createescrow">Create escrow</option>
+              <option value="createmulti">Create multisig</option>
+              <option value="createswap">Create swap</option>
+              <option value="spendescrow">Spend escrow</option>
+              <option value="spendmulti">Spend multisig</option>
+              <option value="fillswap">Fill swap</option>
+              <option value="cancelswap">Cancel swap</option>
+            </select>
+          </label>
+          <input className="field" value={prepareArgs} onChange={(e) => setPrepareArgs(e.target.value)} placeholder="Arguments, separated by |" />
+          <button className="btn btn-quiet" type="button" onClick={() => {
+            const args = prepareArgs.split("|").map((item) => item.trim()).filter(Boolean);
+            void rpc<Record<string, unknown>>("preparerequest", [prepareKind, args]).then((request) => {
+              setRequestText(JSON.stringify(request, null, 2));
+              setOfflineLines(Array.isArray(request.review) ? request.review.map(String) : []);
+            }).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not prepare"));
+          }}>Prepare request</button>
+          <textarea className="field" rows={4} value={requestText} onChange={(e) => setRequestText(e.target.value)} placeholder="Signing request" />
+          <button className="btn btn-quiet" type="button" disabled={!requestText.trim()} onClick={() => void rpc<OfflineReview>("reviewrequest", [requestText]).then((review) => setOfflineLines(review.lines)).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not review"))}>Review bytes</button>
+          {offlineLines.map((line) => <p key={line} className="hero-foot">{line}</p>)}
+          <input className="field" value={confirmPrint} onChange={(e) => setConfirmPrint(e.target.value)} placeholder="Type the fingerprint to sign" />
+          <button className="btn btn-quiet" type="button" disabled={!requestText.trim() || !confirmPrint.trim()} onClick={() => void rpc<{ signed_tx: string }>("signoffline", [requestText, confirmPrint.trim()]).then((signed) => { setSignedText(signed.signed_tx); setNotice("Signed. Keys stayed in this wallet."); }).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not sign"))}>Sign on this wallet</button>
+          <textarea className="field" rows={3} value={signedText} onChange={(e) => setSignedText(e.target.value)} placeholder="Signed transaction hex" />
+          <button className="btn btn-primary" type="button" disabled={!requestText.trim() || !signedText.trim()} onClick={() => void rpc<string>("submitsigned", [requestText, signedText.trim()]).then((txid) => { setNotice(txid); go("home"); }).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not submit"))}>Verify and broadcast</button>
+          {notice && <p className="hero-foot">{notice}</p>}
+          {error && <p className="error">{error}</p>}
+        </section>
+      )}
+
+      {screen === "contracts" && (
+        <section className="card stack">
+          <button className="btn btn-quiet" type="button" onClick={() => go("home")}>Back</button>
+          {!balance?.contracts_active && <p className="hero-foot">{balance?.contracts_activation_mtp_ms ? "Built-in contracts activate when median time past reaches 12:00 UTC on 14 January 2027." : "Built-in contracts are not active on this network."}</p>}
+          {contracts.length === 0 && <p>No open contracts.</p>}
+          {contracts.map((row) => (
+            <div key={row.txid + row.vout} className="stack">
+              <p className="menu-label">{row.kind} · {row.feathers} feathers</p>
+              <p className="hero-foot">{row.role || "open"} · {row.detail}</p>
+              {row.kind === "escrow" && (
+                <div className="hero-row">
+                  <button className="btn btn-quiet" type="button" disabled={!balance?.contracts_active} onClick={() => void rpc<string>("spendescrow", [row.txid, row.vout, "refund"]).then(() => go("home")).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not refund"))}>Refund</button>
+                  <button className="btn btn-quiet" type="button" disabled={!balance?.contracts_active} onClick={() => void rpc<string>("spendescrow", [row.txid, row.vout, "release"]).then(() => go("home")).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not release"))}>Release</button>
+                  <button className="btn btn-quiet" type="button" disabled={!balance?.contracts_active} onClick={() => void rpc<string>("spendescrow", [row.txid, row.vout, "claim"]).then(() => go("home")).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not claim"))}>Claim</button>
+                </div>
+              )}
+              {row.kind === "multisig" && (
+                <div className="stack">
+                  <input className="field" placeholder="Pay to address" value={multiDest} onChange={(e) => setMultiDest(e.target.value)} />
+                  <button className="btn btn-quiet" type="button" disabled={!balance?.contracts_active || !multiDest.trim()} onClick={() => void rpc<string>("spendmulti", [row.txid, row.vout, multiDest.trim()]).then(() => go("home")).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not spend"))}>Spend</button>
+                </div>
+              )}
+              {row.kind === "swap" && (
+                <div className="hero-row">
+                  <button className="btn btn-quiet" type="button" disabled={!balance?.contracts_active} onClick={() => void rpc<string>("fillswap", [row.txid, row.vout]).then(() => go("home")).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not fill"))}>Fill</button>
+                  <button className="btn btn-quiet" type="button" disabled={!balance?.contracts_active} onClick={() => void rpc<string>("cancelswap", [row.txid, row.vout]).then(() => go("home")).catch((err: unknown) => setError(err instanceof Error ? err.message : "could not cancel"))}>Cancel</button>
+                </div>
+              )}
+            </div>
+          ))}
+          <button className="btn btn-primary" type="button" disabled={!balance?.contracts_active} onClick={() => go("escrow-create")}>New escrow</button>
+          <button className="btn btn-quiet" type="button" disabled={!balance?.contracts_active} onClick={() => go("multi-create")}>New multisig</button>
+          <button className="btn btn-quiet" type="button" disabled={!balance?.contracts_active} onClick={() => go("swap-create")}>New swap</button>
+          {error && <p className="error">{error}</p>}
+        </section>
+      )}
+
+      {screen === "escrow-create" && (
+        <form
+          className="card stack"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void rpc<string>("createescrow", [escrowBuyer.trim(), escrowSeller.trim(), escrowArbiter.trim(), escrowAmount.trim(), Number(escrowTimeout), Number(escrowClaim), escrowToken.trim(), escrowTokenAmount.trim()])
+              .then(() => go("contracts"))
+              .catch((err: unknown) => setError(err instanceof Error ? err.message : "could not create the escrow"));
+          }}
+        >
+          <button className="btn btn-quiet" type="button" onClick={() => go("contracts")}>Back</button>
+          <label className="stack"><span className="menu-label">Buyer</span><input className="field" value={escrowBuyer} onChange={(e) => setEscrowBuyer(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Seller</span><input className="field" value={escrowSeller} onChange={(e) => setEscrowSeller(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Arbiter</span><input className="field" value={escrowArbiter} onChange={(e) => setEscrowArbiter(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Amount in feathers</span><input className="field" inputMode="numeric" value={escrowAmount} onChange={(e) => setEscrowAmount(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Timeout blocks</span><input className="field" inputMode="numeric" value={escrowTimeout} onChange={(e) => setEscrowTimeout(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Claim after timeout</span><input className="field" inputMode="numeric" value={escrowClaim} onChange={(e) => setEscrowClaim(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Token id, optional</span><input className="field" value={escrowToken} onChange={(e) => setEscrowToken(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Token amount</span><input className="field" inputMode="numeric" value={escrowTokenAmount} onChange={(e) => setEscrowTokenAmount(e.target.value)} /></label>
+          <p className="hero-foot">The buyer can refund after the timeout. The seller can claim later. Fees are CANARY.</p>
+          <button className="btn btn-primary" type="submit" disabled={busy}>Lock</button>
+          {error && <p className="error">{error}</p>}
+        </form>
+      )}
+
+      {screen === "multi-create" && (
+        <form
+          className="card stack"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const signers = multiSigners.split(/[\s,]+/).map((item) => item.trim()).filter(Boolean);
+            void rpc<string>("createmulti", [Number(multiThreshold), signers, multiAmount.trim()])
+              .then(() => go("contracts"))
+              .catch((err: unknown) => setError(err instanceof Error ? err.message : "could not create the multisig"));
+          }}
+        >
+          <button className="btn btn-quiet" type="button" onClick={() => go("contracts")}>Back</button>
+          <label className="stack"><span className="menu-label">Threshold</span><input className="field" inputMode="numeric" value={multiThreshold} onChange={(e) => setMultiThreshold(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Signer addresses</span><input className="field" value={multiSigners} onChange={(e) => setMultiSigners(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Amount in feathers</span><input className="field" inputMode="numeric" value={multiAmount} onChange={(e) => setMultiAmount(e.target.value)} /></label>
+          <p className="hero-foot">Two to five distinct addresses. Spends need that many signatures.</p>
+          <button className="btn btn-primary" type="submit" disabled={busy}>Lock</button>
+          {error && <p className="error">{error}</p>}
+        </form>
+      )}
+
+      {screen === "swap-create" && (
+        <form
+          className="card stack"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void rpc<string>("createswap", [swapOfferId.trim() || "CANARY", swapOfferAmount.trim(), swapWantId.trim() || "CANARY", swapWantAmount.trim(), Number(swapExpiry)])
+              .then(() => go("contracts"))
+              .catch((err: unknown) => setError(err instanceof Error ? err.message : "could not create the swap"));
+          }}
+        >
+          <button className="btn btn-quiet" type="button" onClick={() => go("contracts")}>Back</button>
+          <label className="stack"><span className="menu-label">Offer id</span><input className="field" value={swapOfferId} onChange={(e) => setSwapOfferId(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Offer amount</span><input className="field" inputMode="numeric" value={swapOfferAmount} onChange={(e) => setSwapOfferAmount(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Want id</span><input className="field" value={swapWantId} onChange={(e) => setSwapWantId(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Want amount</span><input className="field" inputMode="numeric" value={swapWantAmount} onChange={(e) => setSwapWantAmount(e.target.value)} /></label>
+          <label className="stack"><span className="menu-label">Expiry blocks</span><input className="field" inputMode="numeric" value={swapExpiry} onChange={(e) => setSwapExpiry(e.target.value)} /></label>
+          <p className="hero-foot">Use CANARY for feathers, or a token id. The maker can cancel, including after expiry.</p>
+          <button className="btn btn-primary" type="submit" disabled={busy}>Offer</button>
+          {error && <p className="error">{error}</p>}
+        </form>
       )}
 
       {screen === "receive" && (
@@ -1039,7 +1335,7 @@ export default function App() {
             type="button"
             onClick={() => {
               setBusy(true);
-              void rpc<string>("getnewaddress", ["falcon-512"])
+              void rpc<string>("getnewaddress", [])
                 .then((next) => {
                   addressRef.current = next;
                   setAddress(next);

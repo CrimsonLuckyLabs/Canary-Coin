@@ -1,5 +1,5 @@
 {
-  "version": "0.2.3",
-  "summary": "Scheduled ASERT retune (hard fork) at 12:00 UTC on 25 Dec 2026. Upgrade nodes, miners, wallets, and desktop apps before then.",
+  "version": "0.2.4",
+  "summary": "Scheduled hard fork for CHIRPS20 and built-in contracts at 12:00 UTC on 14 January 2027. The switch is median time past. Upgrade nodes, miners, pools, wallets, and desktop apps before then.",
   "download_url": "https://github.com/CrimsonLuckyLabs/Canary-Coin/releases"
 }

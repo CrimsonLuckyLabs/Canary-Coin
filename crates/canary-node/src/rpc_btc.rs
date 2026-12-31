@@ -204,6 +204,9 @@ pub(crate) fn script_pubkey_json(hrp: &str, script: &Script) -> Value {
         Script::Null => "null",
         Script::Note(_) => "note",
         Script::Honeypot { .. } => "honeypot",
+        Script::Escrow { .. } => "escrow",
+        Script::Multi { .. } => "multisig",
+        Script::Swap { .. } => "swap",
     };
     let mut value = json!({
         "hex": hex::encode(script.encode()),
@@ -261,6 +264,18 @@ pub(crate) fn tx_json(chain: &Chain, pool: Option<&Mempool>, hrp: &str, tx: &Tx)
                     row["witness_type"] = json!("emergency");
                     row["txinwitness"] = json!([hex::encode(signature), hex::encode(public)]);
                 }
+                Witness::Contract { action, auths } => {
+                    row["witness_type"] = json!("contract");
+                    row["action"] = json!(action);
+                    row["txinwitness"] = json!(auths
+                        .iter()
+                        .map(|auth| json!({
+                            "role": auth.role,
+                            "emergency": auth.emergency,
+                            "scheme": auth.scheme.to_string(),
+                        }))
+                        .collect::<Vec<_>>());
+                }
             }
             if let Some((script, value)) =
                 resolve_prevout(chain, pool, &input.prev.txid, input.prev.vout)
@@ -284,6 +299,10 @@ pub(crate) fn tx_json(chain: &Chain, pool: Option<&Mempool>, hrp: &str, tx: &Tx)
                 "value_feathers": output.value,
                 "n": n,
                 "scriptPubKey": script_pubkey_json(hrp, &output.script),
+                "token": tx.output_token(n).map(|hold| json!({
+                    "id": hex::encode(hold.id.0),
+                    "amount": hold.amount,
+                })),
             })
         })
         .collect();
@@ -790,6 +809,11 @@ const HELP: &[(&str, &str, &str)] = &[
     ),
     ("getmempoolinfo", "", "Mempool size, bytes and fee rates."),
     (
+        "savemempool",
+        "",
+        "Write the mempool to mempool.dat now (it is also saved on its own).",
+    ),
+    (
         "getrawmempool",
         "( verbose )",
         "Mempool txids, or entries keyed by txid when verbose.",
@@ -821,6 +845,11 @@ const HELP: &[(&str, &str, &str)] = &[
     ("ping", "", "Liveness check; returns null."),
     ("== Raw transactions ==", "", ""),
     (
+        "createrawtransaction",
+        "[{\"txid\":\"hex\",\"vout\":n},...] {\"address\":amount,...} ( locktime )",
+        "Build an unsigned transaction.",
+    ),
+    (
         "decoderawtransaction",
         "\"hexstring\"",
         "Decode a transaction without sending it.",
@@ -831,9 +860,19 @@ const HELP: &[(&str, &str, &str)] = &[
         "No flag: {hex, blockhash}. false: hex. true: decoded JSON.",
     ),
     (
+        "fundrawtransaction",
+        "\"hexstring\" ( options )",
+        "Add wallet coins, change and the fee to a transaction.",
+    ),
+    (
         "sendrawtransaction",
         "\"hexstring\"",
         "Validate, add to the mempool and relay.",
+    ),
+    (
+        "signrawtransactionwithwallet",
+        "\"hexstring\" ( [{\"txid\",\"vout\",\"scriptPubKey\",\"amount\"},...] )",
+        "Sign the inputs that spend this wallet's coins.",
     ),
     (
         "testmempoolaccept",
@@ -899,7 +938,51 @@ const HELP: &[(&str, &str, &str)] = &[
         "\"address\"",
         "Whether an address is this wallet's, with its label and kind.",
     ),
-    ("getbalance", "", "Wallet balance."),
+    (
+        "dumpprivkey",
+        "\"address\"",
+        "Private key of a wallet address (web wallet format). Needs the wallet unlocked.",
+    ),
+    ("getbalance", "", "Wallet balance, including CHIRPS20 tokens."),
+    (
+        "getbalances",
+        "",
+        "Trusted, pending and immature balance.",
+    ),
+    ("listtokens", "", "Issued CHIRPS20 tokens, newest first, at most 100."),
+    ("gettoken", "\"id\"", "One CHIRPS20 token: creator, supply, and how much the creator still holds."),
+    (
+        "issuetoken",
+        "\"name\" \"ticker\" supply",
+        "Create a fixed-supply CHIRPS20 token. The whole supply goes to this wallet. Fees are CANARY.",
+    ),
+    (
+        "sendtoken",
+        "\"id\" \"address\" amount",
+        "Send CHIRPS20 token units. The fee is paid in CANARY.",
+    ),
+    ("burntoken", "\"id\" amount", "Burn CHIRPS20 token units. The burn is explicit."),
+    ("listcontracts", "", "Open escrow, multisig, and swap outputs this wallet can see."),
+    (
+        "createescrow",
+        "\"buyer\" \"seller\" \"arbiter\" amount timeout_blocks claim_blocks",
+        "Lock CANARY in escrow. Fees are paid in CANARY.",
+    ),
+    (
+        "createmulti",
+        "threshold [\"address\", ...] amount",
+        "Lock CANARY in an M-of-N output.",
+    ),
+    (
+        "createswap",
+        "\"offer_id\" offer_amount \"want_id\" want_amount expiry_blocks",
+        "Offer CANARY or a token for the other asset. Use CANARY as the id for feathers.",
+    ),
+    ("spendescrow", "\"txid\" vout \"release|refund|claim\"", "Spend an escrow this wallet can authorize."),
+    ("spendmulti", "\"txid\" vout \"address\"", "Spend a multisig output this wallet can authorize."),
+    ("fillswap", "\"txid\" vout", "Fill an open swap."),
+    ("cancelswap", "\"txid\" vout", "Cancel a swap and return the offer to the maker."),
+    ("signcontract", "\"hex\"", "Add this wallet's contract signatures to a transaction."),
     ("getnewaddress", "( \"scheme\" )", "New receive address."),
     (
         "getreceivedbyaddress",
@@ -917,9 +1000,29 @@ const HELP: &[(&str, &str, &str)] = &[
         "",
         "Balances, lock state and auto-lock time.",
     ),
+    (
+        "importprivkey",
+        "\"privkey\" ( \"label\" rescan )",
+        "Add a key from dumpprivkey or the web wallet. The recovery words do not back it up.",
+    ),
     ("listaddresses", "", "Wallet addresses with balances."),
     ("listlabels", "", "Labels of this wallet's addresses."),
     ("listtransactions", "", "Wallet history."),
+    (
+        "listlockunspent",
+        "",
+        "Coins locked with lockunspent.",
+    ),
+    (
+        "listreceivedbyaddress",
+        "( minconf include_empty include_watchonly \"address_filter\" )",
+        "What each wallet address was paid.",
+    ),
+    (
+        "listsinceblock",
+        "( \"blockhash\" target_confirmations )",
+        "Wallet transactions since a block.",
+    ),
     (
         "listunspent",
         "( minconf maxconf [\"address\",...] )",
@@ -929,6 +1032,11 @@ const HELP: &[(&str, &str, &str)] = &[
         "listwallets",
         "",
         "[\"wallet\"] when this node has a wallet.",
+    ),
+    (
+        "lockunspent",
+        "unlock ( [{\"txid\":\"hex\",\"vout\":n},...] persistent )",
+        "Keep coins out of sends, or release them.",
     ),
     ("lock", "", "Lock the wallet."),
     (
@@ -947,6 +1055,11 @@ const HELP: &[(&str, &str, &str)] = &[
         "Find the wallet's outputs in the chain again.",
     ),
     (
+        "resendwallettransactions",
+        "",
+        "Announce the wallet's unconfirmed payments again.",
+    ),
+    (
         "restorewallet",
         "\"words\" \"password\" ( \"passphrase\" )",
         "Wallet from recovery words (alias: restore).",
@@ -955,6 +1068,11 @@ const HELP: &[(&str, &str, &str)] = &[
         "sealwallet",
         "\"password\" ( \"passphrase\" )",
         "Save the draft wallet.",
+    ),
+    (
+        "sendmany",
+        "\"\" {\"address\":amount,...} ( minconf \"comment\" [\"address\",...] replaceable conf_target \"estimate_mode\" fee_rate verbose \"scheme\" )",
+        "Pay several addresses in one transaction.",
     ),
     (
         "sendtoaddress",
