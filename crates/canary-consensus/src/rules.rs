@@ -638,11 +638,19 @@ impl NetworkParams {
 }
 
 /// A target that accepts about one hash in `odds`.
+///
+/// `odds` of 0 or 1 is the easy end of the range: every hash is below the
+/// all-ones target except the single all-ones hash, which `below_target`
+/// already treats as not strictly below. Without this, `2^256 / 1` does not
+/// fit in 32 bytes and the previous encoding collapsed to a zero target.
 pub fn target_one_in(odds: u64) -> Hash {
-    let two = BigUint::from(1u8) << 256;
-    let mut scaled = two / BigUint::from(odds.max(1));
+    let two: BigUint = BigUint::from(1u8) << 256;
+    let mut scaled = two.clone() / BigUint::from(odds.max(1));
     if scaled == BigUint::from(0u32) {
         scaled = BigUint::from(1u32);
+    }
+    if scaled >= two {
+        return Hash([0xff; 32]);
     }
     int_hash(&scaled)
 }

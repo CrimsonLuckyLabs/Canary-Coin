@@ -204,22 +204,33 @@ fn sign_with(
     if sk.len() != sk_len {
         return Err(Error::Length);
     }
-    let mut sig = vec![0u8; sig_max];
-    let mut siglen = 0usize;
-    let rc = with_tape(b"canary-falcon-sign-v1", &[sk, msg], || unsafe {
-        f(
-            sig.as_mut_ptr(),
-            &mut siglen,
-            msg.as_ptr(),
-            msg.len(),
-            sk.as_ptr(),
-        )
-    })?;
-    if rc != 0 || siglen == 0 || siglen > sig.len() {
-        return Err(Error::Keygen);
+    // Attempt 0 keeps the original tape, so a signature that already encoded
+    // stays the same bytes. Later attempts draw a fresh nonce when the
+    // compressed encoding does not fit.
+    for attempt in 0u32..32 {
+        let mut sig = vec![0u8; sig_max];
+        let mut siglen = 0usize;
+        let counter = attempt.to_le_bytes();
+        let parts: &[&[u8]] = if attempt == 0 {
+            &[sk, msg]
+        } else {
+            &[sk, msg, &counter]
+        };
+        let rc = with_tape(b"canary-falcon-sign-v1", parts, || unsafe {
+            f(
+                sig.as_mut_ptr(),
+                &mut siglen,
+                msg.as_ptr(),
+                msg.len(),
+                sk.as_ptr(),
+            )
+        })?;
+        if rc == 0 && siglen > 0 && siglen <= sig.len() {
+            sig.truncate(siglen);
+            return Ok(sig);
+        }
     }
-    sig.truncate(siglen);
-    Ok(sig)
+    Err(Error::Keygen)
 }
 
 pub fn sign512(sk: &[u8], msg: &[u8]) -> Result<Vec<u8>, Error> {

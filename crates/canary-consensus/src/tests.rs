@@ -2386,3 +2386,17 @@ fn ladder_moves_the_bounty_off_a_tripped_scheme_and_skips_that_rung() {
     assert!(chain.canary().disabled[SchemeId::Falcon512 as u8 as usize]);
     assert_eq!(chain.canary().active, SchemeId::Falcon1024);
 }
+
+#[test]
+fn target_one_in_one_is_the_easy_end_of_the_range() {
+    let easy = target_one_in(1);
+    assert_eq!(easy, Hash([0xff; 32]));
+    assert_eq!(target_one_in(0), easy);
+    let half = target_one_in(2);
+    assert_ne!(half, Hash([0; 32]));
+    assert_ne!(half, easy);
+    // Launch odds stay the same 32-byte encoding as before.
+    let launch = target_one_in(LAUNCH_LOTTERY_ODDS);
+    assert_ne!(launch, Hash([0; 32]));
+    assert_ne!(launch, easy);
+}

@@ -39,6 +39,7 @@ pub struct UtxoEntry {
     pub token: Option<TokenHold>,
 }
 
+#[derive(Clone)]
 struct Undo {
     spent: Vec<(OutPoint, UtxoEntry)>,
     inserted: Vec<OutPoint>,
@@ -86,6 +87,7 @@ struct ParentView {
     retune_anchor: Option<(u64, Header)>,
 }
 
+#[derive(Clone)]
 pub struct Chain {
     params: NetworkParams,
     genesis: Hash,
@@ -667,7 +669,7 @@ impl Chain {
         }
         self.precheck(&block, now, check_sigs, search_pow)?;
         if block.header.prev == self.tip {
-            self.connect_on_tip(block, now, check_sigs, search_pow)?;
+            self.connect_on_tip_checked(block, now, check_sigs)?;
             let disconnected = self.drain_orphans(now, check_sigs, search_pow);
             return Ok(Apply {
                 result: ApplyResult::Extended,
@@ -836,6 +838,19 @@ impl Chain {
             return Err(Error::BadParent);
         }
         self.precheck(&block, now, check_sigs, search_pow)?;
+        self.connect_on_tip_checked(block, now, check_sigs)
+    }
+
+    /// Connect a tip block whose [`Self::precheck`] already succeeded.
+    fn connect_on_tip_checked(
+        &mut self,
+        block: Block,
+        _now: u64,
+        check_sigs: bool,
+    ) -> Result<(), Error> {
+        if block.header.prev != self.tip {
+            return Err(Error::BadParent);
+        }
         let height = self.height + 1;
         let delta = self.assess(&block, height, check_sigs)?;
         let tokens_on = self.tokens_active();

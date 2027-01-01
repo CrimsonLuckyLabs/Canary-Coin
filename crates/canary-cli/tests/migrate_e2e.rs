@@ -31,7 +31,9 @@ fn ok_rpc(node: &Node, method: &str, params: serde_json::Value) -> serde_json::V
 }
 
 fn mine_blocks(node: &Node, count: u64) {
-    let target = node.height() + count;
+    let start = node.height();
+    let target = start + count;
+    node.limit_mining_to(target);
     node.set_mining(true).unwrap();
     wait_until("blocks mined", || {
         node.height() >= target
@@ -42,6 +44,12 @@ fn mine_blocks(node: &Node, count: u64) {
                 == Some(0)
     });
     node.set_mining(false).unwrap();
+    assert_eq!(
+        node.height(),
+        target,
+        "mined {} blocks, expected {count}",
+        node.height().saturating_sub(start)
+    );
 }
 
 fn fund_and_trip_mldsa(node: &Node) {

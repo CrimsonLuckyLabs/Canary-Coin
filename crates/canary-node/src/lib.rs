@@ -5,6 +5,7 @@
 //! app and can be added later with `addnode`.
 
 mod explorer_http;
+mod http_limit;
 mod rpc;
 mod rpc_btc;
 mod rpc_spend;
@@ -124,6 +125,9 @@ struct Shared {
     pause_without_peers: AtomicBool,
     /// User asked to mine. Distinct from hashing, which may be paused.
     mine_requested: AtomicBool,
+    /// When non-zero, hashing stops once the chain reaches this height.
+    /// Tests use it so a fast miner cannot run past a requested height.
+    mine_until: AtomicU64,
     /// When this node started, for `uptime`.
     started: Instant,
     /// Node data directory (chain, wallet, mempool.dat, lockedunspent.json).
@@ -273,6 +277,7 @@ impl Node {
             peer_ahead: Arc::new(AtomicBool::new(false)),
             pause_without_peers: AtomicBool::new(false),
             mine_requested: AtomicBool::new(false),
+            mine_until: AtomicU64::new(0),
             datadir: config.datadir.clone(),
             locked: Mutex::new(HashMap::new()),
             mempool_dirty: AtomicBool::new(false),
@@ -416,6 +421,12 @@ impl Node {
 
     pub fn set_mining(&self, on: bool) -> Result<(), String> {
         self.shared.set_mining(on)
+    }
+
+    /// Stop hashing once the chain reaches `height`. Used by tests that need
+    /// an exact block count. Turning mining off clears the limit.
+    pub fn limit_mining_to(&self, height: u64) {
+        self.shared.mine_until.store(height, Ordering::Relaxed);
     }
 
     pub fn set_payout_address(&self, address: &str) -> Result<(), String> {
@@ -657,6 +668,13 @@ fn miner_loop(shared: Arc<Shared>) {
             std::thread::sleep(Duration::from_millis(50));
             continue;
         }
+        let until = shared.mine_until.load(Ordering::Relaxed);
+        if until != 0 && shared.chain.lock().unwrap().height() >= until {
+            // Leave the mining flag alone. The caller clears it, and a late
+            // clear here can cancel the next mining request.
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
         if shared.paused_for_peers() {
             std::thread::sleep(Duration::from_millis(50));
             continue;
@@ -703,7 +721,11 @@ fn miner_loop(shared: Arc<Shared>) {
         );
         if let Some(block) = found.block {
             cursor = 0;
-            if let Err(err) = shared.accept_block(block) {
+            let until = shared.mine_until.load(Ordering::Relaxed);
+            if until != 0 && shared.chain.lock().unwrap().height() >= until {
+                // A block found for the previous request must not extend the
+                // chain, and must not turn mining off after the next request.
+            } else if let Err(err) = shared.accept_block(block) {
                 *shared.note.lock().unwrap() = format!("accept {err}");
             }
         }
@@ -723,10 +745,10 @@ impl Shared {
         let raw = block.encode();
         let mut chain = self.chain.lock().unwrap();
         let apply = chain.consider(block, now).map_err(|e| e.to_string())?;
-        if matches!(
-            apply.result,
-            ApplyResult::Extended | ApplyResult::Reorg | ApplyResult::Side
-        ) {
+        let tip_changed = matches!(apply.result, ApplyResult::Extended | ApplyResult::Reorg);
+        let persist = tip_changed || matches!(apply.result, ApplyResult::Side);
+        let mut save_failed = None;
+        if persist {
             let mut saved = self.store.write_canon(&chain);
             if saved.is_err() {
                 saved = self.store.write_canon(&chain);
@@ -736,14 +758,15 @@ impl Shared {
                 Err(err) => {
                     let msg = format!("chain save failed: {err}");
                     eprintln!("{msg}");
-                    *self.save_error.lock().unwrap() = Some(msg);
+                    *self.save_error.lock().unwrap() = Some(msg.clone());
+                    save_failed = Some(msg);
                 }
             }
             let _ = self
                 .store
                 .prune_witnesses(&chain, chain.params().prune_witness_depth);
         }
-        if matches!(apply.result, ApplyResult::Extended | ApplyResult::Reorg) {
+        if tip_changed {
             let included = chain
                 .block(&hash)
                 .map(|b| b.txs.clone())
@@ -756,17 +779,16 @@ impl Shared {
             mem.drop_inactive(&chain);
             drop(mem);
             self.mempool_dirty.store(true, Ordering::Relaxed);
-        }
-        let grew = matches!(apply.result, ApplyResult::Extended | ApplyResult::Reorg);
-        if matches!(
-            apply.result,
-            ApplyResult::Extended | ApplyResult::Reorg | ApplyResult::Side
-        ) {
             drop(chain);
-            if grew {
-                self.note_chain_grew();
+            self.note_chain_grew();
+            // A block that is not on disk is not announced. Side blocks stay
+            // local: they are stored, and a later tip save writes them again.
+            if save_failed.is_none() {
+                self.announce(Cmd::AnnounceBlock(raw));
             }
-            self.announce(Cmd::AnnounceBlock(raw));
+        }
+        if let Some(msg) = save_failed {
+            return Err(msg);
         }
         Ok(apply.result)
     }
@@ -1833,11 +1855,18 @@ impl Shared {
         }
         self.mine_requested.store(on, Ordering::Relaxed);
         self.mining.store(on, Ordering::Relaxed);
+        if !on {
+            self.mine_until.store(0, Ordering::Relaxed);
+        }
         self.touch();
         Ok(())
     }
 
     fn set_payout_address(&self, address: &str) -> Result<(), String> {
+        let hrp = canary_crypto::address_hrp(address).map_err(|e| e.to_string())?;
+        if hrp != self.params.hrp {
+            return Err("that address is for a different Canary network".into());
+        }
         let script = canary_wallet::script_from_address(address).map_err(|e| e.to_string())?;
         *self.payout.lock().unwrap() = Some(script);
         if let Some(wallet) = self.wallet.lock().unwrap().as_mut() {
@@ -2196,6 +2225,9 @@ pub fn append_seed_line(path: &Path, seed: &str) -> Result<bool, String> {
     let seed = seed.trim();
     if seed.is_empty() || seed.starts_with('#') {
         return Err("empty seed".into());
+    }
+    if seed.contains('\n') || seed.contains('\r') {
+        return Err("seed must be one line".into());
     }
     let key = seed.strip_prefix("dns:").unwrap_or(seed);
     if read_seed_file(path)?.iter().any(|line| line == key) {
@@ -4251,14 +4283,104 @@ mod tests {
         reply["error"].clone()
     }
 
+    #[test]
+    fn mine_blocks_stops_at_the_requested_height() {
+        let dir = std::env::temp_dir().join(format!(
+            "canary-mine-exact-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let node = Node::start(NodeConfig {
+            datadir: dir.clone(),
+            rpc_port: 0,
+            params: NetworkParams::devnet(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        })
+        .unwrap();
+        node.create_wallet("pw").unwrap();
+        let start = node.height();
+        mine_blocks(&node, 3);
+        assert_eq!(node.height(), start + 3);
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sync_burst_keeps_the_peer_connected() {
+        let root = std::env::temp_dir().join(format!(
+            "canary-sync-burst-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = |name: &str| NodeConfig {
+            datadir: root.join(name),
+            rpc_port: 0,
+            params: NetworkParams::devnet(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        };
+        let a = Node::start(mk("a")).unwrap();
+        a.create_wallet("pw").unwrap();
+        // More blocks than the per-second peer message budget, so catch-up
+        // is a burst rather than a short handshake.
+        mine_blocks(&a, 24);
+        let b = Node::start(mk("b")).unwrap();
+        b.dial(a.listen());
+        let target = a.height();
+        wait_until("b syncs the burst", || {
+            b.height() >= target && b.peer_count() >= 1 && a.peer_count() >= 1
+        })
+        .unwrap();
+        mine_blocks(&a, 8);
+        let next = a.height();
+        wait_until("b follows the next burst", || {
+            b.height() >= next && b.peer_count() >= 1 && a.peer_count() >= 1
+        })
+        .unwrap();
+        drop(a);
+        drop(b);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn mine_blocks(node: &Node, count: u64) {
-        let target = node.height() + count;
+        let start = node.height();
+        let target = start + count;
+        node.limit_mining_to(target);
         node.set_mining(true).unwrap();
         wait_until("blocks mined", || {
             node.height() >= target && node.shared.mempool.lock().unwrap().is_empty()
         })
         .unwrap();
         node.set_mining(false).unwrap();
+        assert_eq!(
+            node.height(),
+            target,
+            "mined {} blocks, expected {count}",
+            node.height().saturating_sub(start)
+        );
     }
 
     /// Starts a node on a datadir a dropped node may still be letting go of.
@@ -5276,6 +5398,50 @@ mod tests {
         drop(a);
         drop(b);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seed_lines_reject_embedded_newlines() {
+        let dir = std::env::temp_dir().join(format!("canary-seed-nl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("seeds.txt");
+        let err = append_seed_line(&path, "127.0.0.1:1\n8.8.8.8:1").unwrap_err();
+        assert!(err.contains("one line"), "{err}");
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn payout_address_must_match_the_network() {
+        let dir = std::env::temp_dir().join(format!("canary-payout-hrp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let node = Node::start(NodeConfig {
+            datadir: dir.clone(),
+            rpc_port: 0,
+            params: NetworkParams::devnet(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        })
+        .unwrap();
+        node.create_wallet("pw").unwrap();
+        let receive = node.new_address().unwrap();
+        node.set_payout_address(&receive).unwrap();
+        let other = receive.replacen("dcanary", "tcanary", 1);
+        let err = node.set_payout_address(&other).unwrap_err();
+        assert!(
+            err.contains("different Canary network") || err.contains("address"),
+            "{err}"
+        );
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn trip_scheme_rpc(node: &Node, scheme: canary_primitives::SchemeId, payout: &str) {

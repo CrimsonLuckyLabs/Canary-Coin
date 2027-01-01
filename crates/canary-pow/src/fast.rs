@@ -1,9 +1,9 @@
 //! Optimized integer search used by miners.
 //!
-//! [`find_vector_mine`] returns the same vector as [`crate::find_vector`] for
-//! every seed, dimension, and `f_millis` the original search accepts. Consensus
-//! verification still re-runs the original search. The faster path exists so
-//! desktop, CLI, pool, and node miners spend less CPU per nonce.
+//! [`find_vector_mine`] returns the same vector as the previous integer search
+//! for every seed, dimension, and `f_millis` that search accepts. Consensus
+//! verification re-runs this search. Tests compare it with the previous
+//! implementation kept in `legacy`.
 //!
 //! The arithmetic stays integer. Gram–Schmidt is updated only for rows whose
 //! basis vectors changed. Division still uses the same nearest-integer rule as
@@ -22,11 +22,16 @@ use std::cell::RefCell;
 /// Miner helper. Same result as [`crate::find_vector`].
 pub fn find_vector_mine(seed: &[u8], dimension: u16, f_millis: u32) -> Option<Vec<i64>> {
     let lat = expand_lattice(seed, dimension).ok()?;
+    find_vector_on(&lat, f_millis)
+}
+
+/// Same search as [`find_vector_mine`] on a lattice that is already expanded.
+pub(crate) fn find_vector_on(lat: &Lattice, f_millis: u32) -> Option<Vec<i64>> {
     let mut best = None;
-    lll_candidates(&lat, f_millis, &mut best);
+    lll_candidates(lat, f_millis, &mut best);
     if best.is_none() {
         let limit = if lat.m() <= 4 { 2 } else { 1 };
-        enumerate(&lat, f_millis, limit, &mut best);
+        enumerate(lat, f_millis, limit, &mut best);
     }
     best.map(|(_, v)| v)
 }
@@ -472,11 +477,13 @@ mod tests {
     use crate::find_vector;
 
     fn assert_same(seed: &[u8], dim: u16, f_millis: u32) {
+        let previous = crate::legacy::find_vector_legacy(seed, dim, f_millis);
         assert_eq!(
             find_vector_mine(seed, dim, f_millis),
-            find_vector(seed, dim, f_millis),
+            previous,
             "seed={seed:?} dim={dim} f={f_millis}"
         );
+        assert_eq!(find_vector(seed, dim, f_millis), previous);
     }
 
     #[test]
@@ -550,7 +557,7 @@ mod tests {
     fn mined_vector_is_accepted_by_reference_verify() {
         let seed = b"canary-golden-v3";
         let mined = find_vector_mine(seed, 16, 1_600).expect("ticket");
-        let reference = find_vector(seed, 16, 1_600).expect("ticket");
+        let reference = crate::legacy::find_vector_legacy(seed, 16, 1_600).expect("ticket");
         assert_eq!(mined, reference);
         let easy = canary_primitives::Hash([0xff; 32]);
         let hash = canary_primitives::Hash::sha3(

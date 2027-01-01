@@ -645,6 +645,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "hex",
+ "libc",
  "serde_json",
  "zeroize",
 ]

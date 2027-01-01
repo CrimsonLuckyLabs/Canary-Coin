@@ -385,6 +385,8 @@ struct PeerBook {
     banned: HashMap<PeerId, Instant>,
     banned_nets: HashMap<String, Instant>,
     rate: HashMap<PeerId, (Instant, u32)>,
+    /// Consecutive one-second windows in which the peer stayed over budget.
+    over_streak: HashMap<PeerId, u32>,
     banned_count: Arc<AtomicU64>,
 }
 
@@ -442,11 +444,30 @@ impl PeerBook {
         let now = Instant::now();
         let entry = self.rate.entry(peer).or_insert((now, 0));
         if now.duration_since(entry.0) >= Duration::from_secs(1) {
+            let previous_over = entry.1 > MAX_PER_SEC;
             *entry = (now, 1);
+            let streak = self.over_streak.entry(peer).or_insert(0);
+            if previous_over {
+                *streak = streak.saturating_add(1);
+            } else {
+                *streak = 0;
+            }
             return true;
         }
         entry.1 += 1;
         entry.1 <= MAX_PER_SEC
+    }
+
+    fn first_over_limit(&self, peer: PeerId) -> bool {
+        self.rate
+            .get(&peer)
+            .is_some_and(|(_, count)| *count == MAX_PER_SEC + 1)
+    }
+
+    /// A short burst is normal while a peer catches up or a miner announces
+    /// several blocks. Score the peer only after the flood lasts several seconds.
+    fn sustained_flood(&self, peer: PeerId) -> bool {
+        self.first_over_limit(peer) && self.over_streak.get(&peer).copied().unwrap_or(0) >= 8
     }
 
     fn punish(&mut self, peer: PeerId, by: i32, ip: Option<IpAddr>) {
@@ -576,6 +597,7 @@ async fn run(
         banned: HashMap::new(),
         banned_nets: HashMap::new(),
         rate: HashMap::new(),
+        over_streak: HashMap::new(),
         banned_count,
     };
     let (dns_tx, dns_rx) = std::sync::mpsc::channel::<String>();
@@ -680,10 +702,17 @@ async fn run(
                         links.remove(&peer_id);
                     }
                     SwarmEvent::Behaviour(NetBehaviourEvent::Proto(request_response::Event::Message { peer, message, .. })) => {
-                        if !book.note(peer) {
-                            book.punish(peer, 20, peer_ip(&links, peer));
+                        if book.is_banned(peer, peer_ip(&links, peer)) {
                             let _ = swarm.disconnect_peer_id(peer);
                             continue;
+                        }
+                        if !book.note(peer) {
+                            // Keep handling the message. Dropping a block reply
+                            // or a block request leaves the follower behind
+                            // even though the connection stays up.
+                            if book.sustained_flood(peer) {
+                                book.punish(peer, 20, peer_ip(&links, peer));
+                            }
                         }
                         match message {
                             request_response::Message::Request { request, channel, .. } => {
@@ -750,7 +779,13 @@ async fn run(
                     }
                     SwarmEvent::Behaviour(NetBehaviourEvent::Gossip(gossipsub::Event::Message { message, propagation_source, .. })) => {
                         if !book.note(propagation_source) {
-                            book.punish(propagation_source, 20, peer_ip(&links, propagation_source));
+                            if book.sustained_flood(propagation_source) {
+                                book.punish(
+                                    propagation_source,
+                                    20,
+                                    peer_ip(&links, propagation_source),
+                                );
+                            }
                             continue;
                         }
                         if message.topic == peers_topic.hash() {
@@ -1967,6 +2002,31 @@ fn push_all(swarm: &mut libp2p::Swarm<NetBehaviour>, block: bool, body: Vec<u8>)
 #[cfg(test)]
 mod tests {
     use super::load_or_create_keypair;
+
+    #[test]
+    fn rate_window_flags_only_the_first_message_past_the_budget() {
+        let mut book = super::PeerBook {
+            heights: std::collections::HashMap::new(),
+            work: std::collections::HashMap::new(),
+            tips: std::collections::HashMap::new(),
+            score: std::collections::HashMap::new(),
+            banned: std::collections::HashMap::new(),
+            banned_nets: std::collections::HashMap::new(),
+            rate: std::collections::HashMap::new(),
+            over_streak: std::collections::HashMap::new(),
+            banned_count: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        let peer = libp2p::PeerId::random();
+        for _ in 0..super::MAX_PER_SEC {
+            assert!(book.note(peer));
+            assert!(!book.first_over_limit(peer));
+        }
+        assert!(!book.note(peer));
+        assert!(book.first_over_limit(peer));
+        assert!(!book.sustained_flood(peer));
+        assert!(!book.note(peer));
+        assert!(!book.first_over_limit(peer));
+    }
 
     #[test]
     fn peer_id_is_stable_across_loads() {
