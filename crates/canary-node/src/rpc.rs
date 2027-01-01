@@ -4,9 +4,10 @@
 //! itself is a separate project and is not built.
 
 use crate::Shared;
-use canary_consensus::{Block, Tx};
+use canary_consensus::{Block, OutPoint, Tx};
 use canary_primitives::{format_canary, format_feathers, SchemeId, TICKER};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -571,8 +572,18 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError
             Ok(json!(true))
         }
         "migrate" => {
-            let (txid, address) = shared.migrate()?;
-            Ok(json!({"txid": txid, "address": address}))
+            let early = p(0).as_bool().unwrap_or(false);
+            let report = shared.migrate(early)?;
+            Ok(json!({
+                "txid": report.txid,
+                "address": report.address,
+                "txids": report.txids,
+                "moved_feathers": report.moved_feathers,
+                "left_feathers": report.left_feathers,
+                "left": report.left,
+                "complete": report.complete,
+                "note": report.note,
+            }))
         }
         "getreceivingaddress" => {
             let scheme = shared.chain.lock().unwrap().healthy_scheme();
@@ -884,7 +895,9 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError
                 .collect();
             let amount = parse_token_amount(&p(2)).ok_or("amount")?;
             let token = optional_token(&p(3), &p(4))?;
-            Ok(json!(shared.create_multi(threshold, signers, amount, token)?))
+            Ok(json!(
+                shared.create_multi(threshold, signers, amount, token)?
+            ))
         }
         "createswap" => {
             let offer_id = text(0)?;
@@ -966,7 +979,10 @@ fn list_tokens(shared: &Shared) -> Value {
     let mut rows: Vec<_> = chain.tokens().values().cloned().collect();
     rows.sort_by(|a, b| b.issue_height.cmp(&a.issue_height).then(a.id.cmp(&b.id)));
     rows.truncate(100);
-    json!(rows.iter().map(|record| token_record_json(&chain, record)).collect::<Vec<_>>())
+    json!(rows
+        .iter()
+        .map(|record| token_record_json(&chain, record))
+        .collect::<Vec<_>>())
 }
 
 fn token_json(shared: &Shared, id: &canary_primitives::Hash) -> Option<Value> {
@@ -975,9 +991,12 @@ fn token_json(shared: &Shared, id: &canary_primitives::Hash) -> Option<Value> {
     Some(token_record_json(&chain, record))
 }
 
-fn token_record_json(chain: &canary_consensus::Chain, record: &canary_consensus::TokenRecord) -> Value {
-    let creator = canary_consensus::script_address(chain.params().hrp, &record.creator)
-        .unwrap_or_default();
+fn token_record_json(
+    chain: &canary_consensus::Chain,
+    record: &canary_consensus::TokenRecord,
+) -> Value {
+    let creator =
+        canary_consensus::script_address(chain.params().hrp, &record.creator).unwrap_or_default();
     json!({
         "id": hex::encode(record.id.0),
         "name": record.name,
@@ -1102,8 +1121,35 @@ fn list_transactions(shared: &Shared) -> Result<Value, String> {
             consider(tx, height, block.header.time, false);
         }
     }
-    for tx in shared.mempool.lock().unwrap().iter() {
-        consider(tx, 0, 0, true);
+    let mut pooled: Vec<Tx> = shared.mempool.lock().unwrap().iter().cloned().collect();
+    pooled.sort_by(|a, b| a.txid().cmp(&b.txid()));
+    let mut ordered = Vec::new();
+    let mut ready = std::collections::HashSet::new();
+    while !pooled.is_empty() {
+        let mut progress = false;
+        let mut still = Vec::new();
+        for tx in pooled {
+            let ok = tx
+                .inputs
+                .iter()
+                .all(|input| chain.utxo(&input.prev).is_some() || ready.contains(&input.prev.txid));
+            if ok {
+                ready.insert(tx.txid());
+                ordered.push(tx);
+                progress = true;
+            } else {
+                still.push(tx);
+            }
+        }
+        if !progress {
+            still.sort_by(|a, b| a.txid().cmp(&b.txid()));
+            ordered.extend(still);
+            break;
+        }
+        pooled = still;
+    }
+    for tx in ordered {
+        consider(&tx, 0, 0, true);
     }
     if rows.len() > 200 {
         rows = rows.split_off(rows.len() - 200);
@@ -1156,8 +1202,20 @@ fn get_balance(shared: &Shared) -> Result<Value, String> {
         }
     }
     let pool = shared.mempool.lock().unwrap();
+    let spent: HashSet<OutPoint> = pool
+        .iter()
+        .flat_map(|tx| tx.inputs.iter().map(|input| input.prev.clone()))
+        .collect();
     for tx in pool.iter() {
-        for output in &tx.outputs {
+        let txid = tx.txid();
+        for (vout, output) in tx.outputs.iter().enumerate() {
+            let op = OutPoint {
+                txid,
+                vout: vout as u32,
+            };
+            if spent.contains(&op) {
+                continue;
+            }
             if scripts.iter().any(|script| script == &output.script) {
                 feathers = feathers.saturating_add(output.value);
             }
@@ -1447,7 +1505,10 @@ fn sync_copy(peers: usize, height: u64, peer_height: u64) -> String {
 }
 
 /// Whole token units only. Rejects signs, spaces, leading zeros, and fractions.
-fn optional_token(id: &Value, amount: &Value) -> Result<Option<(canary_primitives::Hash, u64)>, String> {
+fn optional_token(
+    id: &Value,
+    amount: &Value,
+) -> Result<Option<(canary_primitives::Hash, u64)>, String> {
     let id_text = id.as_str().unwrap_or("").trim();
     if id_text.is_empty() || id_text == "CANARY" {
         return Ok(None);
@@ -1461,7 +1522,10 @@ fn parse_token_amount(value: &Value) -> Option<u64> {
         return Some(n);
     }
     let text = value.as_str()?;
-    if text.is_empty() || (text.len() > 1 && text.starts_with('0')) || !text.bytes().all(|b| b.is_ascii_digit()) {
+    if text.is_empty()
+        || (text.len() > 1 && text.starts_with('0'))
+        || !text.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     text.parse().ok()

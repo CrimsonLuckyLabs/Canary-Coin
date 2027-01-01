@@ -30,6 +30,20 @@ use zeroize::Zeroizing;
 /// Wallet secrets are dropped after this much time with no wallet RPC.
 pub const AUTOLOCK: Duration = Duration::from_secs(10 * 60);
 
+/// Result of one migrate call. `complete` is false when coins remain on a
+/// tripped or disabled scheme.
+#[derive(Clone, Debug)]
+pub struct MigrateReport {
+    pub txid: String,
+    pub address: String,
+    pub txids: Vec<String>,
+    pub moved_feathers: u64,
+    pub left_feathers: u64,
+    pub left: Vec<serde_json::Value>,
+    pub complete: bool,
+    pub note: String,
+}
+
 pub struct NodeConfig {
     pub datadir: PathBuf,
     /// Bind port. Zero picks a free port. The address is always 127.0.0.1.
@@ -409,6 +423,12 @@ impl Node {
         self.shared.set_mining(on)
     }
 
+    /// Stop hashing once the chain reaches `height`. Used by tests that need
+    /// an exact block count. Turning mining off clears the limit.
+    pub fn limit_mining_to(&self, height: u64) {
+        self.shared.mine_until.store(height, Ordering::Relaxed);
+    }
+
     pub fn set_payout_address(&self, address: &str) -> Result<(), String> {
         self.shared.set_payout_address(address)
     }
@@ -650,7 +670,9 @@ fn miner_loop(shared: Arc<Shared>) {
         }
         let until = shared.mine_until.load(Ordering::Relaxed);
         if until != 0 && shared.chain.lock().unwrap().height() >= until {
-            shared.mining.store(false, Ordering::Relaxed);
+            // Leave the mining flag alone. The caller clears it, and a late
+            // clear here can cancel the next mining request.
+            std::thread::sleep(Duration::from_millis(20));
             continue;
         }
         if shared.paused_for_peers() {
@@ -701,11 +723,10 @@ fn miner_loop(shared: Arc<Shared>) {
             cursor = 0;
             let until = shared.mine_until.load(Ordering::Relaxed);
             if until != 0 && shared.chain.lock().unwrap().height() >= until {
-                shared.mining.store(false, Ordering::Relaxed);
+                // A block found for the previous request must not extend the
+                // chain, and must not turn mining off after the next request.
             } else if let Err(err) = shared.accept_block(block) {
                 *shared.note.lock().unwrap() = format!("accept {err}");
-            } else if until != 0 && shared.chain.lock().unwrap().height() >= until {
-                shared.mining.store(false, Ordering::Relaxed);
             }
         }
     }
@@ -1018,29 +1039,118 @@ impl Shared {
         (seen, height)
     }
 
-    fn migrate(&self) -> Result<(String, String), String> {
+    fn migrate(&self, early: bool) -> Result<MigrateReport, String> {
         self.touch();
+        let mut txids = Vec::new();
+        let mut address = String::new();
+        let mut moved_feathers = 0u64;
+        let mut stopped = None;
+        // One migrate transaction is capped by `MAX_TX_BYTES`. Keep building
+        // batches until every sweepable output has been broadcast.
+        for step in 0..256 {
+            let skip = self.reserved();
+            let built = {
+                let mut slot = self.wallet.lock().unwrap();
+                let wallet = slot.as_mut().ok_or("no wallet")?;
+                let chain = self.chain.lock().unwrap();
+                let built = wallet.migrate(&chain, false, &skip, early);
+                drop(chain);
+                match built {
+                    Ok((tx, dest)) => {
+                        Self::save_wallet(wallet, &self.wallet_path)?;
+                        Ok((tx, dest))
+                    }
+                    Err(err) => Err(err.to_string()),
+                }
+            };
+            match built {
+                Ok((tx, dest)) => {
+                    let dest_script = canary_wallet::script_from_address(&dest).ok();
+                    if let Some(script) = dest_script {
+                        moved_feathers = moved_feathers.saturating_add(
+                            tx.outputs
+                                .iter()
+                                .filter(|output| output.script == script)
+                                .map(|output| output.value)
+                                .sum::<u64>(),
+                        );
+                    }
+                    let id = self.accept_tx(tx, true)?;
+                    txids.push(hex::encode(id.0));
+                    address = dest;
+                }
+                Err(err)
+                    if err.contains("nothing to migrate")
+                        || err.contains("no coins on the active scheme")
+                        || err.contains("cannot pay the migration fee")
+                        || err.contains("not enough feathers") =>
+                {
+                    stopped = Some(if txids.is_empty() {
+                        "nothing moved".to_string()
+                    } else {
+                        "fee".to_string()
+                    });
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
+            if step == 255 {
+                stopped = Some("batch limit".to_string());
+            }
+        }
         let skip = self.reserved();
-        let tx = {
-            let mut slot = self.wallet.lock().unwrap();
-            let wallet = slot.as_mut().ok_or("no wallet")?;
+        let left = {
+            let slot = self.wallet.lock().unwrap();
+            let wallet = slot.as_ref().ok_or("no wallet")?;
             let chain = self.chain.lock().unwrap();
-            let tx = wallet
-                .migrate(&chain, false, &skip)
-                .map_err(|e| e.to_string())?;
-            drop(chain);
-            Self::save_wallet(wallet, &self.wallet_path)?;
-            tx
+            wallet.migrate_left(&chain, &skip, early)
         };
-        let id = self.accept_tx(tx, true)?;
-        let address = self
-            .wallet
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|wallet| wallet.receive_address())
-            .unwrap_or_default();
-        Ok((hex::encode(id.0), address))
+        if txids.is_empty() && left.is_empty() {
+            return Err(if early {
+                "no coins on the active scheme to move".to_string()
+            } else {
+                "nothing to migrate".to_string()
+            });
+        }
+        let mut left_rows = Vec::new();
+        let mut left_feathers = 0u64;
+        for row in left {
+            let reason = if stopped.as_deref() == Some("batch limit") && row.reason == "fee" {
+                "batch limit"
+            } else {
+                row.reason
+            };
+            left_feathers = left_feathers.saturating_add(row.feathers);
+            left_rows.push(serde_json::json!({
+                "scheme": row.scheme.to_string(),
+                "feathers": row.feathers,
+                "reason": reason,
+            }));
+        }
+        let complete = left_rows.is_empty();
+        let note = if complete {
+            format!("moved {moved_feathers} feathers")
+        } else {
+            let reasons = left_rows
+                .iter()
+                .filter_map(|row| row["reason"].as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "moved {moved_feathers} feathers; {left_feathers} feathers left behind ({reasons})"
+            )
+        };
+        let txid = txids.last().cloned().unwrap_or_default();
+        Ok(MigrateReport {
+            txid,
+            address,
+            txids,
+            moved_feathers,
+            left_feathers,
+            left: left_rows,
+            complete,
+            note,
+        })
     }
 
     fn kdf(&self) -> KdfParams {
@@ -1732,8 +1842,12 @@ impl Shared {
     fn set_mining(&self, on: bool) -> Result<(), String> {
         if on {
             if self.payout.lock().unwrap().is_none() {
+                let scheme = self.chain.lock().unwrap().healthy_scheme();
                 let mut slot = self.wallet.lock().unwrap();
                 let wallet = slot.as_mut().ok_or("create a wallet before mining")?;
+                if wallet.receive_address().is_none() {
+                    wallet.ensure_receive(scheme).map_err(|e| e.to_string())?;
+                }
                 let script = wallet.mining_script().map_err(|e| e.to_string())?;
                 Self::save_wallet(wallet, &self.wallet_path)?;
                 *self.payout.lock().unwrap() = Some(script);
@@ -2452,6 +2566,7 @@ fn wait_until(label: &str, mut pred: impl FnMut() -> bool) -> Result<(), String>
 mod tests {
     use super::*;
     use canary_p2p::HeaderPlan;
+    use serde_json::json;
 
     #[test]
     fn future_blocks_use_the_wall_clock_only_on_wall_clock_networks() {
@@ -4253,7 +4368,7 @@ mod tests {
     fn mine_blocks(node: &Node, count: u64) {
         let start = node.height();
         let target = start + count;
-        node.shared.mine_until.store(target, Ordering::Relaxed);
+        node.limit_mining_to(target);
         node.set_mining(true).unwrap();
         wait_until("blocks mined", || {
             node.height() >= target && node.shared.mempool.lock().unwrap().is_empty()
@@ -5325,6 +5440,403 @@ mod tests {
             err.contains("different Canary network") || err.contains("address"),
             "{err}"
         );
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn trip_scheme_rpc(node: &Node, scheme: canary_primitives::SchemeId, payout: &str) {
+        use canary_consensus::{sighash, Script, Tx, TxIn, TxOut, Witness};
+        let pot = Script::Honeypot { scheme };
+        let (prev, entry) = {
+            let chain = node.shared.chain.lock().unwrap();
+            let coins = chain.unspent(&pot);
+            coins.into_iter().next().expect("honeypot output")
+        };
+        if entry.value == 0 {
+            panic!("empty honeypot");
+        }
+        let honeypot =
+            canary_crypto::honeypot_test_keypair(node.shared.params.network_id, scheme).unwrap();
+        let dest = canary_wallet::script_from_address(payout).unwrap();
+        let mut trip = Tx {
+            version: 1,
+            inputs: vec![TxIn {
+                prev,
+                sequence: 0,
+                witness: Witness::Empty,
+            }],
+            outputs: vec![TxOut {
+                value: entry.value.saturating_sub(8_000).max(1),
+                script: dest,
+            }],
+            lock_time: 0,
+            extra: 0,
+            output_tokens: Vec::new(),
+            token_op: canary_consensus::TokenOp::Transfer,
+        };
+        let genesis = node.shared.chain.lock().unwrap().genesis();
+        let msg = sighash(&genesis, &trip, 0, entry.value, &entry.script);
+        trip.inputs[0].witness = Witness::Standard {
+            scheme: honeypot.scheme,
+            public: honeypot.public.clone(),
+            signature: canary_crypto::sign(honeypot.scheme, &honeypot.secret, &msg.0).unwrap(),
+        };
+        ok_rpc(
+            node,
+            "sendrawtransaction",
+            json!([hex::encode(trip.encode())]),
+        );
+        mine_blocks(node, 1);
+    }
+
+    fn fund_later_honeypot(node: &Node, scheme: canary_primitives::SchemeId) {
+        use canary_consensus::{OutPoint, Script, Tx, TxIn, TxOut, Witness};
+        let pot = Script::Honeypot { scheme };
+        let funded = {
+            let chain = node.shared.chain.lock().unwrap();
+            chain.unspent(&pot).iter().any(|(_, entry)| entry.value > 0)
+        };
+        if funded {
+            return;
+        }
+        let coins = ok_rpc(node, "listunspent", json!([]));
+        let pay = 100_000_000u64;
+        let fee = 20_000u64;
+        let coin = coins
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["spendable"].as_bool() != Some(false))
+            .max_by_key(|row| {
+                row["amount_feathers"]
+                    .as_u64()
+                    .or_else(|| row["feathers"].as_u64())
+                    .unwrap_or(0)
+            })
+            .expect("spendable coin");
+        let txid = coin["txid"].as_str().unwrap();
+        let vout = coin["vout"].as_u64().unwrap() as u32;
+        let value = coin["amount_feathers"]
+            .as_u64()
+            .or_else(|| coin["feathers"].as_u64())
+            .expect("coin value");
+        assert!(
+            value > pay + fee,
+            "need a coin large enough to fund the honeypot"
+        );
+        let change_addr = ok_rpc(node, "getreceivingaddress", json!([]))
+            .as_str()
+            .unwrap()
+            .to_string();
+        let change_script = canary_wallet::script_from_address(&change_addr).unwrap();
+        let tx = Tx {
+            version: 1,
+            inputs: vec![TxIn {
+                prev: OutPoint {
+                    txid: canary_primitives::Hash(hex::decode(txid).unwrap().try_into().unwrap()),
+                    vout,
+                },
+                sequence: 0,
+                witness: Witness::Empty,
+            }],
+            outputs: vec![
+                TxOut {
+                    value: pay,
+                    script: pot,
+                },
+                TxOut {
+                    value: value - pay - fee,
+                    script: change_script,
+                },
+            ],
+            lock_time: 0,
+            extra: 0,
+            output_tokens: Vec::new(),
+            token_op: canary_consensus::TokenOp::Transfer,
+        };
+        let signed = ok_rpc(
+            node,
+            "signrawtransactionwithwallet",
+            json!([hex::encode(tx.encode())]),
+        );
+        assert_eq!(signed["complete"], true, "{signed}");
+        ok_rpc(
+            node,
+            "sendrawtransaction",
+            json!([signed["hex"].as_str().unwrap()]),
+        );
+        mine_blocks(node, 1);
+    }
+
+    #[test]
+    fn getbalance_skips_mempool_outputs_already_spent_by_another_pool_tx() {
+        let dir = std::env::temp_dir().join(format!(
+            "canary-pool-balance-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let node = Node::start(NodeConfig {
+            datadir: dir.clone(),
+            rpc_port: 0,
+            params: NetworkParams::devnet(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        })
+        .expect("devnet starts");
+        node.create_wallet("pw").unwrap();
+        mine_blocks(&node, 3);
+        let dest = node.new_address().unwrap();
+        let before = ok_rpc(&node, "getbalance", json!([]))["feathers"]
+            .as_u64()
+            .unwrap();
+        ok_rpc(&node, "sendtoaddress", json!([dest, "1"]));
+        let mid = ok_rpc(&node, "getbalance", json!([]))["feathers"]
+            .as_u64()
+            .unwrap();
+        assert!(mid < before, "first payment must leave the confirmed set");
+        let dest2 = node.new_address().unwrap();
+        ok_rpc(&node, "sendtoaddress", json!([dest2, "0.5"]));
+        let after = ok_rpc(&node, "getbalance", json!([]))["feathers"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            after <= mid,
+            "a second mempool spend must not count the first change twice: before {before} mid {mid} after {after}"
+        );
+        let listed = ok_rpc(&node, "listtransactions", json!([]));
+        let again = ok_rpc(&node, "listtransactions", json!([]));
+        assert_eq!(listed, again, "mempool rows must be deterministic");
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_rpc_sweeps_across_a_test_ladder_activation() {
+        let dir = std::env::temp_dir().join(format!(
+            "canary-migrate-rpc-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut params = NetworkParams::devnet();
+        // Setup mining can add several blocks per call. Keep activation far
+        // enough out that the pre-activation spend check still runs first.
+        params.ladder_activation_mtp_ms = Some(params.genesis_time + params.target_spacing_ms * 80);
+        let node = Node::start(NodeConfig {
+            datadir: dir.clone(),
+            rpc_port: 0,
+            params: params.clone(),
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        })
+        .expect("devnet starts");
+        node.create_wallet("pw").unwrap();
+        mine_blocks(&node, 4);
+        let mldsa = ok_rpc(&node, "getnewaddress", json!(["ml-dsa-65"]))
+            .as_str()
+            .unwrap()
+            .to_string();
+        ok_rpc(&node, "sendtoaddress", json!([mldsa, "1"]));
+        mine_blocks(&node, 1);
+        fund_later_honeypot(&node, canary_primitives::SchemeId::MlDsa65);
+        let payout = ok_rpc(&node, "getreceivingaddress", json!([]))
+            .as_str()
+            .unwrap()
+            .to_string();
+        trip_scheme_rpc(&node, canary_primitives::SchemeId::MlDsa65, &payout);
+        assert!(
+            node.shared.chain.lock().unwrap().canary().tripped
+                [canary_primitives::SchemeId::MlDsa65 as u8 as usize],
+            "ML-DSA honeypot spend must trip the scheme"
+        );
+        assert!(
+            !ok_rpc(&node, "getblockchaininfo", json!([]))["ladder_active"]
+                .as_bool()
+                .unwrap()
+        );
+        let refused = node
+            .rpc("sendtoaddress", json!([payout, "0.1", "ml-dsa-65"]))
+            .unwrap();
+        assert!(
+            refused.get("result").is_none(),
+            "backup spend of a tripped non-active scheme stays out before activation: {refused}"
+        );
+        while !node.shared.chain.lock().unwrap().ladder_active() {
+            mine_blocks(&node, 1);
+        }
+        let falcon_before = ok_rpc(&node, "getbalance", json!([]))["schemes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["scheme"] == "falcon-512")
+            .and_then(|row| row["feathers"].as_u64())
+            .unwrap_or(0);
+        let early_too_soon = node.rpc("migrate", json!([true])).unwrap();
+        assert!(
+            early_too_soon["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("sweep coins on a tripped or disabled scheme first"),
+            "early migrate must not hop Falcon while ML-DSA coins remain: {early_too_soon}"
+        );
+        let after = ok_rpc(&node, "migrate", json!([]));
+        assert!(after["txids"].as_array().unwrap().len() >= 1, "{after}");
+        assert!(after["moved_feathers"].as_u64().unwrap_or(0) > 0, "{after}");
+        let dest = after["address"].as_str().unwrap().to_string();
+        let listed = ok_rpc(&node, "listaddresses", json!([]));
+        assert!(
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["address"] == dest),
+            "migrate destination must be saved: {after} {listed}"
+        );
+        mine_blocks(&node, 1);
+        let schemes = ok_rpc(&node, "getbalance", json!([]));
+        let mldsa_left = schemes["schemes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["scheme"] == "ml-dsa-65")
+            .and_then(|row| row["feathers"].as_u64())
+            .unwrap_or(0);
+        let falcon_after = schemes["schemes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["scheme"] == "falcon-512")
+            .and_then(|row| row["feathers"].as_u64())
+            .unwrap_or(0);
+        assert_eq!(mldsa_left, 0, "{schemes}");
+        assert!(
+            falcon_after > 0 && falcon_before > 0,
+            "healthy Falcon coins stay on the active scheme: before {falcon_before} after {schemes}"
+        );
+        let again = node.rpc("migrate", json!([])).unwrap();
+        assert!(
+            again.get("result").is_none(),
+            "a second migrate must not move healthy Falcon coins: {again}"
+        );
+        assert!(
+            again["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("nothing to migrate"),
+            "{again}"
+        );
+        let early = ok_rpc(&node, "migrate", json!([true]));
+        assert!(early["moved_feathers"].as_u64().unwrap_or(0) > 0, "{early}");
+        let early_dest = early["address"].as_str().unwrap();
+        let early_script = canary_wallet::script_from_address(early_dest).unwrap();
+        assert!(
+            matches!(
+                early_script,
+                canary_consensus::Script::PayToKey {
+                    scheme: canary_primitives::SchemeId::Falcon1024,
+                    ..
+                }
+            ),
+            "early migrate skips tripped ML-DSA: {early}"
+        );
+        mine_blocks(&node, 1);
+        let schemes = ok_rpc(&node, "getbalance", json!([]));
+        let falcon_1024 = schemes["schemes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["scheme"] == "falcon-1024")
+            .and_then(|row| row["feathers"].as_u64())
+            .unwrap_or(0);
+        assert!(falcon_1024 > 0, "{schemes}");
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_rpc_early_moves_falcon_before_activation() {
+        let dir = std::env::temp_dir().join(format!(
+            "canary-migrate-early-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut params = NetworkParams::devnet();
+        params.ladder_activation_mtp_ms = Some(params.genesis_time + params.target_spacing_ms * 80);
+        let node = Node::start(NodeConfig {
+            datadir: dir.clone(),
+            rpc_port: 0,
+            params,
+            fast_kdf: true,
+            rpc_password: None,
+            seeds: Vec::new(),
+            listen_public: false,
+            threads: 1,
+            eco: false,
+            public_addr: None,
+            max_peers: 0,
+            max_peers_per_ip: 0,
+        })
+        .expect("devnet starts");
+        node.create_wallet("pw").unwrap();
+        let empty = node.rpc("migrate", json!([true])).unwrap();
+        assert!(
+            empty["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("no coins on the active scheme to move"),
+            "{empty}"
+        );
+        mine_blocks(&node, 3);
+        assert!(
+            !ok_rpc(&node, "getblockchaininfo", json!([]))["ladder_active"]
+                .as_bool()
+                .unwrap()
+        );
+        let refused = node.rpc("migrate", json!([])).unwrap();
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("nothing to migrate"),
+            "{refused}"
+        );
+        let moved = ok_rpc(&node, "migrate", json!([true]));
+        assert!(moved["moved_feathers"].as_u64().unwrap_or(0) > 0, "{moved}");
+        let dest = moved["address"].as_str().unwrap();
+        let dest_script = canary_wallet::script_from_address(dest).unwrap();
+        assert!(matches!(
+            dest_script,
+            canary_consensus::Script::PayToKey {
+                scheme: canary_primitives::SchemeId::MlDsa65,
+                ..
+            }
+        ));
+        mine_blocks(&node, 1);
+        let schemes = ok_rpc(&node, "getbalance", json!([]));
+        let mldsa = schemes["schemes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["scheme"] == "ml-dsa-65")
+            .and_then(|row| row["feathers"].as_u64())
+            .unwrap_or(0);
+        assert!(mldsa > 0, "{schemes}");
         drop(node);
         let _ = std::fs::remove_dir_all(&dir);
     }
