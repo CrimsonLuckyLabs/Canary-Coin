@@ -27,13 +27,32 @@ pub fn find_vector_mine(seed: &[u8], dimension: u16, f_millis: u32) -> Option<Ve
 
 /// Same search as [`find_vector_mine`] on a lattice that is already expanded.
 pub(crate) fn find_vector_on(lat: &Lattice, f_millis: u32) -> Option<Vec<i64>> {
+    find_vector_and_basis(lat, f_millis).map(|(vector, _)| vector)
+}
+
+/// Same search as [`find_vector_on`], plus a hash of the LLL-reduced basis.
+/// The hash is taken after integer LLL and before the later cleanup, so a
+/// caller can commit to that basis without changing which vector is returned.
+pub(crate) fn find_vector_and_basis(
+    lat: &Lattice,
+    f_millis: u32,
+) -> Option<(Vec<i64>, crate::Hash)> {
     let mut best = None;
-    lll_candidates(lat, f_millis, &mut best);
+    let basis = lll_candidates(lat, f_millis, &mut best)?;
     if best.is_none() {
         let limit = if lat.m() <= 4 { 2 } else { 1 };
         enumerate(lat, f_millis, limit, &mut best);
     }
-    best.map(|(_, v)| v)
+    let vector = best.map(|(_, v)| v)?;
+    Some((vector, basis_hash(&basis)))
+}
+
+fn basis_hash(basis: &[i64]) -> crate::Hash {
+    let mut bytes = Vec::with_capacity(basis.len().saturating_mul(8));
+    for coeff in basis {
+        bytes.extend_from_slice(&coeff.to_le_bytes());
+    }
+    crate::Hash::sha3(b"canary-lll-basis-v1", &[&bytes])
 }
 
 fn div_nearest(num: i128, den: i128) -> Option<i128> {
@@ -308,13 +327,18 @@ fn in_lattice_fast(lat: &Lattice, v: &[i64]) -> bool {
     in_lattice(lat, v)
 }
 
-fn lll_candidates(lat: &Lattice, f_millis: u32, best: &mut Option<(u128, Vec<i64>)>) {
+fn lll_candidates(
+    lat: &Lattice,
+    f_millis: u32,
+    best: &mut Option<(u128, Vec<i64>)>,
+) -> Option<Vec<i64>> {
     SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         fill_integer_basis(lat, &mut scratch);
         if lll(&mut scratch).is_none() {
-            return;
+            return None;
         }
+        let reduced = scratch.basis.clone();
         let n = scratch.dim;
         let m = lat.m();
         scratch.snapped_n = 0;
@@ -332,14 +356,15 @@ fn lll_candidates(lat: &Lattice, f_millis: u32, best: &mut Option<(u128, Vec<i64
             }
         }
         if scratch.snapped_n == 0 {
-            return;
+            return Some(reduced);
         }
         bkz2(lat, f_millis, &scratch, best);
         let wide = scratch.snapped_n.min(3);
         let narrow = scratch.snapped_n.min(5);
         combine(lat, f_millis, &scratch, wide, &[-2, -1, 0, 1, 2], best);
         combine(lat, f_millis, &scratch, narrow, &[-1, 0, 1], best);
-    });
+        Some(reduced)
+    })
 }
 
 fn bkz2(lat: &Lattice, f_millis: u32, scratch: &Scratch, best: &mut Option<(u128, Vec<i64>)>) {
@@ -377,9 +402,9 @@ fn bkz2(lat: &Lattice, f_millis: u32, scratch: &Scratch, best: &mut Option<(u128
                             continue;
                         }
                     }
-                    if in_lattice_fast(lat, &v) {
-                        consider(best, lat, &v, f_millis);
-                    }
+                    // `snapped` rows are lattice vectors, and an unsaturated
+                    // integer combination of lattice vectors stays in the lattice.
+                    consider(best, lat, &v, f_millis);
                 }
             }
         }

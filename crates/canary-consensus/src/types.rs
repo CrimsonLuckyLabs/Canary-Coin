@@ -234,25 +234,42 @@ impl Header {
     }
 
     pub fn lattice_seed(&self) -> Hash {
+        self.lattice_seed_for(false)
+    }
+
+    /// Lattice seed for this header.
+    ///
+    /// Before the upgrade the seed covers `aux`, which is zero. After the
+    /// upgrade `aux` holds the LLL basis hash, so the seed leaves `aux` out
+    /// and uses a separate domain. The miner can then fill `aux` after the
+    /// search without changing the lattice.
+    pub fn lattice_seed_for(&self, bind_reduction: bool) -> Hash {
         let mut buf = Vec::new();
-        encode_header(self, false, &mut buf);
-        Hash::sha3(b"canary-lattice-seed-v1", &[&buf])
+        if bind_reduction {
+            let mut bare = self.clone();
+            bare.aux = Hash::zero();
+            encode_header(&bare, false, &mut buf);
+            Hash::sha3(b"canary-lattice-seed-v2", &[&buf])
+        } else {
+            encode_header(self, false, &mut buf);
+            Hash::sha3(b"canary-lattice-seed-v1", &[&buf])
+        }
     }
 
     /// Try successive nonces. Each nonce is one lattice and at most one ticket.
     pub fn try_seal(&mut self, max_nonces: u64) -> bool {
+        self.try_seal_for(max_nonces, false)
+    }
+
+    pub fn try_seal_for(&mut self, max_nonces: u64, bind_reduction: bool) -> bool {
         let start = self.nonce;
         let end = start.saturating_add(max_nonces);
         let mut n = start;
         while n < end {
-            self.nonce = n;
-            self.vector.clear();
-            let seed = self.lattice_seed();
-            if let Some(v) = find_vector_mine(&seed.0, self.dimension, self.f_millis) {
-                self.vector = v;
-                if self.hash().below_target(&self.lottery_target) {
-                    return true;
-                }
+            if self.attempt_for(n, bind_reduction) != SealAttempt::Miss
+                && self.hash().below_target(&self.lottery_target)
+            {
+                return true;
             }
             n = n.saturating_add(1);
         }
@@ -261,12 +278,25 @@ impl Header {
 
     /// One nonce. A ticket is a short vector. Solved means the lottery also hit.
     pub fn attempt(&mut self, nonce: u64) -> SealAttempt {
+        self.attempt_for(nonce, false)
+    }
+
+    pub fn attempt_for(&mut self, nonce: u64, bind_reduction: bool) -> SealAttempt {
         self.nonce = nonce;
         self.vector.clear();
-        let seed = self.lattice_seed();
-        match find_vector_mine(&seed.0, self.dimension, self.f_millis) {
-            Some(v) => {
+        self.aux = Hash::zero();
+        let seed = self.lattice_seed_for(bind_reduction);
+        let found = if bind_reduction {
+            canary_pow::find_vector_commitment(&seed.0, self.dimension, self.f_millis)
+        } else {
+            find_vector_mine(&seed.0, self.dimension, self.f_millis).map(|v| (v, Hash::zero()))
+        };
+        match found {
+            Some((v, commitment)) => {
                 self.vector = v;
+                if bind_reduction {
+                    self.aux = commitment;
+                }
                 if self.hash().below_target(&self.lottery_target) {
                     SealAttempt::Solved
                 } else {

@@ -9,6 +9,7 @@
 //! <- {"id":2,"result":true,"error":null}
 //! <- {"id":null,"method":"mining.set_target","params":["<share target: 64 hex digits>"]}
 //! <- {"id":null,"method":"mining.notify","params":["<job>","<header hex>",<height>,<clean>]}
+//! An optional fifth parameter, when true, binds the lattice reduction into the header.
 //! -> {"id":3,"method":"mining.submit","params":["<address>[.<worker>]","<job>","<nonce: 16 hex digits>","<vector>"]}
 //! <- {"id":3,"result":true,"error":null}
 //! ```
@@ -39,6 +40,7 @@ struct Job {
     id: String,
     header: Header,
     height: u64,
+    bind_reduction: bool,
 }
 
 struct State {
@@ -246,6 +248,7 @@ fn handle(state: &Arc<State>, message: &Value) -> Result<(), String> {
                     .ok_or("notify: header hex")?;
                 let header = Block::decode_header(&header).map_err(|e| format!("notify: {e}"))?;
                 let height = params.get(2).and_then(Value::as_u64).unwrap_or(0);
+                let bind_reduction = params.get(4).and_then(Value::as_bool).unwrap_or(false);
                 let new = state
                     .job
                     .lock()
@@ -256,7 +259,12 @@ fn handle(state: &Arc<State>, message: &Value) -> Result<(), String> {
                 if new {
                     println!("job {id} height {height}");
                 }
-                *state.job.lock().unwrap() = Some(Arc::new(Job { id, header, height }));
+                *state.job.lock().unwrap() = Some(Arc::new(Job {
+                    id,
+                    header,
+                    height,
+                    bind_reduction,
+                }));
                 state.next.store(start_nonce(), Ordering::Relaxed);
                 state.generation.fetch_add(1, Ordering::Relaxed);
             }
@@ -325,7 +333,7 @@ fn work(state: &State, eco: bool) {
             let began = Instant::now();
             let nonce = prefix | (state.next.fetch_add(1, Ordering::Relaxed) & LOW_MASK);
             state.attempts.fetch_add(1, Ordering::Relaxed);
-            if header.attempt(nonce) != SealAttempt::Miss {
+            if header.attempt_for(nonce, job.bind_reduction) != SealAttempt::Miss {
                 state.tickets.fetch_add(1, Ordering::Relaxed);
                 let target = *state.target.lock().unwrap();
                 if header.hash().0 < target {

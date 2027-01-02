@@ -19,7 +19,7 @@
 //! Miners call [`find_vector_mine`]. Verification re-runs the same integer
 //! search. Tests compare that search with the previous implementation.
 
-use canary_primitives::Hash;
+pub use canary_primitives::Hash;
 use sha3::digest::{ExtendableOutput, Update, XofReader};
 use sha3::Shake256;
 
@@ -279,6 +279,17 @@ pub fn find_vector(seed: &[u8], dimension: u16, f_millis: u32) -> Option<Vec<i64
     find_vector_mine(seed, dimension, f_millis)
 }
 
+/// Vector from [`find_vector`], plus the hash of the integer LLL basis that
+/// search produced. `None` when the search finds no vector.
+pub fn find_vector_commitment(
+    seed: &[u8],
+    dimension: u16,
+    f_millis: u32,
+) -> Option<(Vec<i64>, Hash)> {
+    let lat = expand_lattice(seed, dimension).ok()?;
+    fast::find_vector_and_basis(&lat, f_millis)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,6 +515,20 @@ mod tests {
         other[0] = other[0].saturating_add(1);
         assert!(verify(&seed, 8, 1_600, &other, &hash, &easy).is_err());
         assert_eq!(find_vector(&seed, 8, 1_600).as_ref(), Some(&v));
+    }
+
+    #[test]
+    fn reduction_commitment_matches_the_found_vector() {
+        let seed = b"canary-pow-test";
+        let vector = find_vector(seed, 8, 2_000).expect("vector");
+        let (again, commitment) = find_vector_commitment(seed, 8, 2_000).expect("commitment");
+        assert_eq!(again, vector);
+        let (_, second) = find_vector_commitment(seed, 8, 2_000).expect("commitment");
+        assert_eq!(commitment, second);
+        let other = find_vector_commitment(b"canary-pow-other", 8, 2_000);
+        if let Some((_, other_commitment)) = other {
+            assert_ne!(commitment, other_commitment);
+        }
     }
 
     #[test]

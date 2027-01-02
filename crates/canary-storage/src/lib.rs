@@ -201,6 +201,22 @@ impl Store {
             for height in stale {
                 heights.remove(height)?;
             }
+            let mut keep = std::collections::HashSet::new();
+            for hash in chain.canon_hashes() {
+                keep.insert(hash.0);
+            }
+            for block in chain.resting_blocks() {
+                keep.insert(block.hash().0);
+            }
+            let drop: Vec<Vec<u8>> = blocks
+                .iter()?
+                .filter_map(|item| item.ok())
+                .map(|(hash, _)| hash.value().to_vec())
+                .filter(|hash| hash.len() != 32 || !keep.contains(hash.as_slice()))
+                .collect();
+            for hash in drop {
+                blocks.remove(hash.as_slice())?;
+            }
         }
         write.commit()?;
         Ok(())
@@ -736,6 +752,46 @@ mod tests {
         }
         assert_eq!(full.tip(), loaded.chain.tip());
         assert_eq!(full.tip_work(), loaded.chain.tip_work());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_drops_block_rows_the_chain_no_longer_keeps() {
+        let dir = std::env::temp_dir().join(format!("canary-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chain.redb");
+        let params = NetworkParams::devnet();
+        let payout = Script::PayToKey {
+            scheme: SchemeId::Falcon512,
+            pk_hash: canary_primitives::Hash::zero(),
+            backup_hash: canary_primitives::Hash::zero(),
+        };
+        let mut chain = Chain::open(params);
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        let block = chain.mine(payout, 1, time, vec![], 48).unwrap();
+        connect(&mut chain, block);
+        let store = Store::open(&path).unwrap();
+        store.write_canon(&chain).unwrap();
+        drop(store);
+
+        let junk = [0x11u8; 32];
+        let db = Database::create(&path).unwrap();
+        let write = db.begin_write().unwrap();
+        {
+            let mut blocks = write.open_table(BLOCKS).unwrap();
+            blocks.insert(junk.as_slice(), b"old".as_slice()).unwrap();
+        }
+        write.commit().unwrap();
+        drop(db);
+
+        let store = Store::open(&path).unwrap();
+        store.write_canon(&chain).unwrap();
+        drop(store);
+        let db = Database::create(&path).unwrap();
+        let read = db.begin_read().unwrap();
+        let blocks = read.open_table(BLOCKS).unwrap();
+        assert!(blocks.get(junk.as_slice()).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

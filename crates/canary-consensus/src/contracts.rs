@@ -393,6 +393,7 @@ pub fn party_auth_ok(
     canary: &CanaryState,
     params: &NetworkParams,
     ladder_on: bool,
+    strict_sigs: bool,
 ) -> bool {
     let status = canary.status(params);
     match party {
@@ -409,20 +410,25 @@ pub fn party_auth_ok(
                     && auth.scheme == SchemeId::SlhDsaShake128s
                     && !canary.tripped[SchemeId::SlhDsaShake128s as u8 as usize]
                     && canary_crypto::backup_hash(&auth.public) == *backup_hash
-                    && canary_crypto::verify(
+                    && sig_ok(
                         SchemeId::SlhDsaShake128s,
                         &auth.public,
                         &sighash.0,
                         &auth.signature,
+                        strict_sigs,
                     )
-                    .is_ok()
             } else {
                 auth.scheme == *scheme
                     && !canary.disabled[*scheme as u8 as usize]
                     && !canary.tripped[*scheme as u8 as usize]
                     && canary_crypto::pk_hash(*scheme, &auth.public) == *pk_hash
-                    && canary_crypto::verify(*scheme, &auth.public, &sighash.0, &auth.signature)
-                        .is_ok()
+                    && sig_ok(
+                        *scheme,
+                        &auth.public,
+                        &sighash.0,
+                        &auth.signature,
+                        strict_sigs,
+                    )
             }
         }
         Party::Vault { pk_hash } => {
@@ -430,13 +436,13 @@ pub fn party_auth_ok(
                 && auth.scheme == SchemeId::SlhDsaShake128s
                 && !canary.tripped[SchemeId::SlhDsaShake128s as u8 as usize]
                 && canary_crypto::pk_hash(SchemeId::SlhDsaShake128s, &auth.public) == *pk_hash
-                && canary_crypto::verify(
+                && sig_ok(
                     SchemeId::SlhDsaShake128s,
                     &auth.public,
                     &sighash.0,
                     &auth.signature,
+                    strict_sigs,
                 )
-                .is_ok()
         }
     }
 }
@@ -469,6 +475,20 @@ fn holds_match(entry_token: &Option<TokenHold>, offer_id: &Hash, offer_amount: u
     }
 }
 
+fn sig_ok(
+    scheme: SchemeId,
+    public: &[u8],
+    message: &[u8],
+    signature: &[u8],
+    strict: bool,
+) -> bool {
+    if strict {
+        canary_crypto::verify_canonical(scheme, public, message, signature).is_ok()
+    } else {
+        canary_crypto::verify(scheme, public, message, signature).is_ok()
+    }
+}
+
 /// Check one contract input. `index` is that input's position in `tx`.
 /// `height` is the block that would include `tx`.
 pub fn check_contract_input(
@@ -483,6 +503,7 @@ pub fn check_contract_input(
     canary: &CanaryState,
     params: &NetworkParams,
     ladder_on: bool,
+    strict_sigs: bool,
 ) -> Result<(), Error> {
     let Witness::Contract { action, auths } = witness else {
         return Err(Error::Witness);
@@ -512,7 +533,7 @@ pub fn check_contract_input(
                     3 => arbiter,
                     _ => return Err(Error::Witness),
                 };
-                if !party_auth_ok(party, auth, sighash, canary, params, ladder_on) {
+                if !party_auth_ok(party, auth, sighash, canary, params, ladder_on, strict_sigs) {
                     return Err(Error::Witness);
                 }
             }
@@ -549,7 +570,7 @@ pub fn check_contract_input(
                 let Some(party) = signers.get(auth.role as usize) else {
                     return Err(Error::Witness);
                 };
-                if !party_auth_ok(party, auth, sighash, canary, params, ladder_on) {
+                if !party_auth_ok(party, auth, sighash, canary, params, ladder_on, strict_sigs) {
                     return Err(Error::Witness);
                 }
             }
@@ -588,7 +609,7 @@ pub fn check_contract_input(
                     if auths.len() != 1 || auths[0].role != 1 {
                         return Err(Error::Witness);
                     }
-                    if !party_auth_ok(maker, &auths[0], sighash, canary, params, ladder_on) {
+                    if !party_auth_ok(maker, &auths[0], sighash, canary, params, ladder_on, strict_sigs) {
                         return Err(Error::Witness);
                     }
                     let (feathers, got) = paid_at(tx, index, maker)?;

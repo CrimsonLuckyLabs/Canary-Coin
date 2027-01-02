@@ -138,6 +138,8 @@ struct Shared {
     mempool_dirty: AtomicBool,
     /// Last time the wallet's unconfirmed transactions were announced again.
     resent_at: Mutex<Instant>,
+    /// Cached `/api/explorer` body for one tip hash.
+    explorer_cache: Mutex<Option<(Hash, String)>>,
 }
 
 /// File the mempool is kept in across restarts.
@@ -282,6 +284,7 @@ impl Node {
             locked: Mutex::new(HashMap::new()),
             mempool_dirty: AtomicBool::new(false),
             resent_at: Mutex::new(Instant::now() - RESEND_EVERY + RESEND_FIRST),
+            explorer_cache: Mutex::new(None),
         });
         shared.load_locks();
         let restored = shared.load_mempool();
@@ -701,7 +704,8 @@ fn miner_loop(shared: Arc<Shared>) {
         let threads = shared.threads.load(Ordering::Relaxed).max(1);
         let eco = shared.eco.load(Ordering::Relaxed);
         let batch = 64u64.saturating_mul(threads as u64);
-        let found = canary_miner::search(
+        let bind = shared.chain.lock().unwrap().reduction_bound();
+        let found = canary_miner::search_for(
             &template,
             threads,
             eco,
@@ -709,6 +713,7 @@ fn miner_loop(shared: Arc<Shared>) {
             batch,
             &shared.stop,
             &shared.mining,
+            bind,
         );
         cursor = cursor.saturating_add(found.nonces);
         let elapsed = started.elapsed().as_millis() as u64;
@@ -744,6 +749,7 @@ impl Shared {
         let hash = block.hash();
         let raw = block.encode();
         let mut chain = self.chain.lock().unwrap();
+        let previous = chain.tip();
         let apply = chain.consider(block, now).map_err(|e| e.to_string())?;
         let tip_changed = matches!(apply.result, ApplyResult::Extended | ApplyResult::Reorg);
         let persist = tip_changed || matches!(apply.result, ApplyResult::Side);
@@ -766,6 +772,23 @@ impl Shared {
                 .store
                 .prune_witnesses(&chain, chain.params().prune_witness_depth);
         }
+        if let Some(msg) = save_failed {
+            // Memory followed the block, but the file did not. Put the tip
+            // back so a restart and this process agree, and leave the mempool
+            // as it was.
+            match apply.result {
+                ApplyResult::Extended => {
+                    let _ = chain.drop_unsaved_tip(hash);
+                }
+                ApplyResult::Side => chain.forget_side(&hash),
+                ApplyResult::Reorg => {
+                    let _ = chain.restore_saved_tip(previous, now);
+                }
+                _ => {}
+            }
+            drop(chain);
+            return Err(msg);
+        }
         if tip_changed {
             let included = chain
                 .block(&hash)
@@ -781,14 +804,9 @@ impl Shared {
             self.mempool_dirty.store(true, Ordering::Relaxed);
             drop(chain);
             self.note_chain_grew();
-            // A block that is not on disk is not announced. Side blocks stay
-            // local: they are stored, and a later tip save writes them again.
-            if save_failed.is_none() {
-                self.announce(Cmd::AnnounceBlock(raw));
-            }
-        }
-        if let Some(msg) = save_failed {
-            return Err(msg);
+            // Side blocks stay local: they are stored, and a later tip save
+            // writes them again.
+            self.announce(Cmd::AnnounceBlock(raw));
         }
         Ok(apply.result)
     }
@@ -1941,6 +1959,11 @@ fn arg_u64(args: &serde_json::Value, index: usize) -> Result<u64, String> {
         .map_err(|_| format!("bad number at {index}"))
 }
 
+fn arg_u32(args: &serde_json::Value, index: usize) -> Result<u32, String> {
+    let value = arg_u64(args, index)?;
+    u32::try_from(value).map_err(|_| format!("bad number at {index}"))
+}
+
 fn prepare_kind(
     wallet: &mut Wallet,
     chain: &canary_consensus::Chain,
@@ -1993,8 +2016,8 @@ fn prepare_kind(
                 &arg_text(args, 2).map_err(fail)?,
                 arg_u64(args, 3).map_err(fail)?,
                 token,
-                arg_u64(args, 4).map_err(fail)? as u32,
-                arg_u64(args, 5).map_err(fail)? as u32,
+                arg_u32(args, 4).map_err(fail)?,
+                arg_u32(args, 5).map_err(fail)?,
                 skip,
             )
         }
@@ -2039,34 +2062,34 @@ fn prepare_kind(
                 arg_u64(args, 1).map_err(fail)?,
                 want_id,
                 arg_u64(args, 3).map_err(fail)?,
-                arg_u64(args, 4).map_err(fail)? as u32,
+                arg_u32(args, 4).map_err(fail)?,
                 skip,
             )
         }
         "spendescrow" => wallet.spend_escrow(
             chain,
             parse_token_id(&arg_text(args, 0).map_err(fail)?).map_err(fail)?,
-            arg_u64(args, 1).map_err(fail)? as u32,
+            arg_u32(args, 1).map_err(fail)?,
             &arg_text(args, 2).map_err(fail)?,
             skip,
         ),
         "spendmulti" => wallet.spend_multi(
             chain,
             parse_token_id(&arg_text(args, 0).map_err(fail)?).map_err(fail)?,
-            arg_u64(args, 1).map_err(fail)? as u32,
+            arg_u32(args, 1).map_err(fail)?,
             &arg_text(args, 2).map_err(fail)?,
             skip,
         ),
         "fillswap" => wallet.fill_swap(
             chain,
             parse_token_id(&arg_text(args, 0).map_err(fail)?).map_err(fail)?,
-            arg_u64(args, 1).map_err(fail)? as u32,
+            arg_u32(args, 1).map_err(fail)?,
             skip,
         ),
         "cancelswap" => wallet.cancel_swap(
             chain,
             parse_token_id(&arg_text(args, 0).map_err(fail)?).map_err(fail)?,
-            arg_u64(args, 1).map_err(fail)? as u32,
+            arg_u32(args, 1).map_err(fail)?,
             skip,
         ),
         _ => Err(fail("unknown prepare kind".into())),

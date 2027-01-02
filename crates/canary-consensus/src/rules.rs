@@ -544,6 +544,25 @@ impl NetworkParams {
         }
     }
 
+    /// Same median-time switch as the ladder rules. Mainnet and testnet set
+    /// that switch from [`TOKEN_CONTRACT_ACTIVATION_MTP_MS`].
+    pub fn upgrade_rules_after_mtp(&self, parent_mtp: u64) -> bool {
+        self.ladder_active_after_mtp(parent_mtp)
+    }
+
+    /// Easiest lottery target allowed for a child of this parent.
+    /// After the upgrade switch the easy end is the launch target, so a long
+    /// stall cannot open the lottery to every hash.
+    pub fn easy_target_cap(&self, parent_mtp: u64) -> Hash {
+        if self.upgrade_rules_after_mtp(parent_mtp)
+            && hash_int(&self.initial_target) < hash_int(&self.target_max)
+        {
+            self.initial_target
+        } else {
+            self.target_max
+        }
+    }
+
     /// True when every ladder scheme has a public key of the scheme's length.
     pub fn honeypot_keys_configured(&self) -> bool {
         SchemeId::all().iter().all(|scheme| {
@@ -938,6 +957,7 @@ pub fn required_work(params: &NetworkParams, ancestors: &[Header]) -> Result<Wor
         upgrade_anchor,
         retune_anchor,
         ancestors.last().expect("ancestors is not empty"),
+        median_time_past(ancestors),
     )
 }
 
@@ -971,7 +991,9 @@ pub fn required_work_for(
     upgrade_anchor: Option<(u64, &Header)>,
     retune_anchor: Option<(u64, &Header)>,
     parent: &Header,
+    parent_mtp: u64,
 ) -> Result<WorkParams, Error> {
+    let easy = params.easy_target_cap(parent_mtp);
     let fixed = WorkParams {
         dimension: params.initial_dimension,
         f_millis: params.initial_f_millis,
@@ -998,7 +1020,7 @@ pub fn required_work_for(
                 params.target_spacing_ms,
                 retune.half_life_ms,
                 &upgrade.target_min,
-                &params.target_max,
+                &easy,
             ),
             ..fixed
         });
@@ -1020,7 +1042,7 @@ pub fn required_work_for(
                 params.target_spacing_ms,
                 ASERT_HALF_LIFE_MS,
                 &upgrade.target_min,
-                &params.target_max,
+                &easy,
             ),
             ..fixed
         });
@@ -1036,7 +1058,7 @@ pub fn required_work_for(
             params.target_spacing_ms,
             ASERT_HALF_LIFE_MS,
             &params.target_min,
-            &params.target_max,
+            &easy,
         ),
         ..fixed
     })

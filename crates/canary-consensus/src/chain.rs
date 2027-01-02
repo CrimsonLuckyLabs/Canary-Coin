@@ -27,6 +27,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// Deepest reorg a node will apply. Checked before any tip is disconnected.
 pub const MAX_REORG_DEPTH: usize = 10_000;
 const MAX_ORPHANS: usize = 32;
+/// Side blocks kept in memory and written beside the canonical chain.
+const MAX_RESTING: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UtxoEntry {
@@ -108,6 +110,8 @@ pub struct Chain {
     orphan_order: VecDeque<Hash>,
     #[cfg(test)]
     reorg_limit: usize,
+    #[cfg(test)]
+    resting_cap: usize,
 }
 
 impl Chain {
@@ -134,6 +138,8 @@ impl Chain {
             orphan_order: VecDeque::new(),
             #[cfg(test)]
             reorg_limit: MAX_REORG_DEPTH,
+            #[cfg(test)]
+            resting_cap: MAX_RESTING,
         };
         chain.blocks.insert(hash, block);
         chain.work.insert(hash, BigUint::from(0u32));
@@ -183,6 +189,25 @@ impl Chain {
             .ladder_active_after_mtp(self.tip_median_time_past())
     }
 
+    /// True when the next block on the tip must carry the reduction commitment
+    /// and canonical Falcon signatures. Same median-time switch as the ladder.
+    pub fn upgrade_rules_active(&self) -> bool {
+        self.params
+            .upgrade_rules_after_mtp(self.tip_median_time_past())
+    }
+
+    /// True when a child of the current tip must bind the lattice reduction.
+    pub fn reduction_bound(&self) -> bool {
+        self.upgrade_rules_active()
+    }
+
+    fn reduction_bound_on(&self, parent: &Hash) -> Result<bool, Error> {
+        let view = self.parent_view(parent)?;
+        Ok(self
+            .params
+            .upgrade_rules_after_mtp(median_time_past(&view.recent)))
+    }
+
     /// Active scheme that is not tripped or disabled, or the last scheme.
     pub fn healthy_scheme(&self) -> canary_primitives::SchemeId {
         crate::rules::healthy_scheme(&self.canary)
@@ -214,6 +239,7 @@ impl Chain {
                 &self.canary,
                 &self.params,
                 self.ladder_active(),
+                self.upgrade_rules_active(),
             );
         }
         check_witness(
@@ -223,6 +249,7 @@ impl Chain {
             &self.canary,
             &self.params,
             self.ladder_active(),
+            self.upgrade_rules_active(),
         )
     }
 
@@ -339,6 +366,17 @@ impl Chain {
         }
     }
 
+    fn resting_cap(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.resting_cap
+        }
+        #[cfg(not(test))]
+        {
+            MAX_RESTING
+        }
+    }
+
     /// Cheap header checks that do not re-run the lattice search.
     /// Shape, norm bound, and lottery still run. Used when a peer sends
     /// headers ahead of the bodies.
@@ -346,10 +384,22 @@ impl Chain {
         if header.version != 1 || header.network_id != self.params.network_id {
             return false;
         }
-        if !header.aux.is_zero() {
+        let bound = match self.parent_view(&header.prev) {
+            Ok(view) => self
+                .params
+                .upgrade_rules_after_mtp(median_time_past(&view.recent)),
+            // The parent is not stored yet. Accept either aux rule; the full
+            // check runs once the parent is known.
+            Err(_) => !header.aux.is_zero(),
+        };
+        if bound {
+            if header.aux.is_zero() {
+                return false;
+            }
+        } else if !header.aux.is_zero() {
             return false;
         }
-        let seed = header.lattice_seed();
+        let seed = header.lattice_seed_for(bound);
         verify_stored(
             &seed.0,
             header.dimension,
@@ -409,6 +459,39 @@ impl Chain {
     #[cfg(test)]
     pub fn disable_scheme_for_tests(&mut self, scheme: SchemeId) {
         self.canary.disabled[scheme as u8 as usize] = true;
+    }
+
+    /// Undo the tip when its bytes never reached disk, and drop that block
+    /// from the index so memory matches the file.
+    pub fn drop_unsaved_tip(&mut self, hash: Hash) -> Result<(), Error> {
+        if self.tip != hash || self.height == 0 {
+            return Err(Error::BadParent);
+        }
+        self.disconnect_tip()?;
+        self.forget_side(&hash);
+        Ok(())
+    }
+
+    /// Move the tip back to a block that is still in the index. Used when a
+    /// reorg reached memory and the following save did not.
+    pub fn restore_saved_tip(&mut self, tip: Hash, now: u64) -> Result<(), Error> {
+        if self.tip == tip {
+            return Ok(());
+        }
+        if !self.blocks.contains_key(&tip) {
+            return Err(Error::BadParent);
+        }
+        self.reorg_to(tip, now, true, false, false)?;
+        Ok(())
+    }
+
+    /// Forget a side block that was never written.
+    pub fn forget_side(&mut self, hash: &Hash) {
+        if self.height_of.contains_key(hash) {
+            return;
+        }
+        self.blocks.remove(hash);
+        self.work.remove(hash);
     }
 
     pub fn block(&self, hash: &Hash) -> Option<&Block> {
@@ -487,7 +570,8 @@ impl Chain {
         max_nonces: u64,
     ) -> Result<Block, Error> {
         let mut block = self.assemble(parent, payout, extra, time, txs)?;
-        if !block.header.try_seal(max_nonces) {
+        let bind = self.reduction_bound_on(&block.header.prev)?;
+        if !block.header.try_seal_for(max_nonces, bind) {
             return Err(Error::NoProof);
         }
         Ok(block)
@@ -528,6 +612,7 @@ impl Chain {
                 .as_ref()
                 .map(|(height, header)| (*height, header)),
             &view.recent[view.recent.len() - 1],
+            median_time_past(&view.recent),
         )?;
         let height = view.parent_height + 1;
         if sigop_count(&txs) > MAX_SIGOPS {
@@ -691,16 +776,30 @@ impl Chain {
         self.blocks.insert(hash, block);
         self.work.insert(hash, new_work);
         if !better {
+            self.trim_resting();
             return Ok(Apply {
                 result: ApplyResult::Side,
                 disconnected: Vec::new(),
             });
         }
-        let disconnected = self.reorg_to(hash, now, check_sigs, search_pow)?;
-        Ok(Apply {
-            result: ApplyResult::Reorg,
-            disconnected,
-        })
+        match self.reorg_to(hash, now, check_sigs, search_pow, true) {
+            Ok(disconnected) => {
+                self.trim_resting();
+                Ok(Apply {
+                    result: ApplyResult::Reorg,
+                    disconnected,
+                })
+            }
+            Err(err) => {
+                // The candidate was stored so the fork walk could see it.
+                // A failed walk must not leave that block in the index.
+                if !self.height_of.contains_key(&hash) {
+                    self.blocks.remove(&hash);
+                    self.work.remove(&hash);
+                }
+                Err(err)
+            }
+        }
     }
 
     fn drain_orphans(&mut self, now: u64, check_sigs: bool, search_pow: bool) -> Vec<Tx> {
@@ -731,6 +830,7 @@ impl Chain {
         now: u64,
         check_sigs: bool,
         search_pow: bool,
+        already_checked: bool,
     ) -> Result<Vec<Tx>, Error> {
         let fork = self.collect_fork(new_tip)?;
         let ancestor = fork[0].header.prev;
@@ -752,7 +852,12 @@ impl Chain {
             }
         }
         for block in &fork {
-            if let Err(e) = self.connect_on_tip(block.clone(), now, check_sigs, search_pow) {
+            let connected = if already_checked {
+                self.connect_on_tip_checked(block.clone(), now, check_sigs)
+            } else {
+                self.connect_on_tip(block.clone(), now, check_sigs, search_pow)
+            };
+            if let Err(e) = connected {
                 let failed = block.hash();
                 while self.tip != ancestor {
                     let _ = self.disconnect_tip();
@@ -965,9 +1070,6 @@ impl Chain {
         if header.version != 1 || header.network_id != self.params.network_id {
             return Err(Error::Message("version or network"));
         }
-        if !header.aux.is_zero() {
-            return Err(Error::Message("aux is reserved and must be zero"));
-        }
         if block.encode().len() > self.params.max_block_bytes as usize {
             return Err(Error::Size);
         }
@@ -998,6 +1100,16 @@ impl Chain {
             return Err(Error::Message("witness commitment"));
         }
         let view = self.parent_view(&header.prev)?;
+        let bound = self
+            .params
+            .upgrade_rules_after_mtp(median_time_past(&view.recent));
+        if bound {
+            if header.aux.is_zero() {
+                return Err(Error::Message("reduction commitment"));
+            }
+        } else if !header.aux.is_zero() {
+            return Err(Error::Message("aux is reserved and must be zero"));
+        }
         let height = view.parent_height + 1;
         if !coinbase_extra_ok(self.params.coinbase_unique_from, height, block.txs[0].extra) {
             return Err(Error::Coinbase);
@@ -1025,6 +1137,7 @@ impl Chain {
                 .as_ref()
                 .map(|(height, header)| (*height, header)),
             parent,
+            median_time_past(&view.recent),
         )?;
         if header.dimension != expect.dimension
             || header.f_millis != expect.f_millis
@@ -1032,17 +1145,18 @@ impl Chain {
         {
             return Err(Error::Message("unexpected work parameters"));
         }
-        let seed = header.lattice_seed();
-        let checked = if search_pow {
-            verify(
-                &seed.0,
-                header.dimension,
-                header.f_millis,
-                &header.vector,
-                &header.hash(),
-                &header.lottery_target,
-            )
-        } else {
+        let seed = header.lattice_seed_for(bound);
+        if search_pow && bound {
+            match canary_pow::find_vector_commitment(&seed.0, header.dimension, header.f_millis) {
+                Some((canonical, commitment))
+                    if canonical == header.vector && commitment == header.aux => {}
+                _ => return Err(Error::Pow),
+            }
+            if !header.hash().below_target(&header.lottery_target) {
+                return Err(Error::Pow);
+            }
+            // Membership, norm, and sign are still required. The search above
+            // already fixed the vector, so the stored checks are enough here.
             verify_stored(
                 &seed.0,
                 header.dimension,
@@ -1051,8 +1165,29 @@ impl Chain {
                 &header.hash(),
                 &header.lottery_target,
             )
-        };
-        checked.map_err(|_| Error::Pow)?;
+            .map_err(|_| Error::Pow)?;
+        } else {
+            let checked = if search_pow {
+                verify(
+                    &seed.0,
+                    header.dimension,
+                    header.f_millis,
+                    &header.vector,
+                    &header.hash(),
+                    &header.lottery_target,
+                )
+            } else {
+                verify_stored(
+                    &seed.0,
+                    header.dimension,
+                    header.f_millis,
+                    &header.vector,
+                    &header.hash(),
+                    &header.lottery_target,
+                )
+            };
+            checked.map_err(|_| Error::Pow)?;
+        }
         Ok(())
     }
 
@@ -1185,6 +1320,7 @@ impl Chain {
                             &self.canary,
                             &self.params,
                             self.ladder_active(),
+                            self.upgrade_rules_active(),
                         )?;
                     } else {
                         check_witness(
@@ -1194,6 +1330,7 @@ impl Chain {
                             &self.canary,
                             &self.params,
                             self.ladder_active(),
+                            self.upgrade_rules_active(),
                         )?;
                     }
                     if let Script::Honeypot { scheme } = entry.script {
@@ -1595,6 +1732,37 @@ impl Chain {
         Ok(())
     }
 
+    /// Keep at most [`MAX_RESTING`] blocks that are not on the active chain.
+    /// Leaves with the least cumulative work go first, so a longer side branch
+    /// stays available for a later reorg.
+    fn trim_resting(&mut self) {
+        loop {
+            let resting: Vec<Hash> = self
+                .blocks
+                .keys()
+                .copied()
+                .filter(|hash| !self.height_of.contains_key(hash))
+                .collect();
+            if resting.len() <= self.resting_cap() {
+                return;
+            }
+            let parents: HashSet<Hash> = resting
+                .iter()
+                .filter_map(|hash| self.blocks.get(hash).map(|block| block.header.prev))
+                .collect();
+            let victim = resting
+                .iter()
+                .filter(|hash| !parents.contains(*hash))
+                .min_by_key(|hash| self.work.get(*hash).cloned().unwrap_or_default())
+                .copied();
+            let Some(victim) = victim else {
+                return;
+            };
+            self.blocks.remove(&victim);
+            self.work.remove(&victim);
+        }
+    }
+
     /// Drop `root` and every block that hangs off it. Used when a reorg fails
     /// so a rejected branch is not saved or relayed later.
     fn discard_branch(&mut self, root: Hash) {
@@ -1765,6 +1933,21 @@ impl Chain {
     }
 }
 
+fn signature_ok(
+    scheme: SchemeId,
+    public: &[u8],
+    message: &[u8],
+    signature: &[u8],
+    strict: bool,
+) -> Result<(), Error> {
+    let checked = if strict {
+        canary_crypto::verify_canonical(scheme, public, message, signature)
+    } else {
+        canary_crypto::verify(scheme, public, message, signature)
+    };
+    checked.map_err(|_| Error::Witness)
+}
+
 fn check_witness(
     script: &Script,
     witness: &Witness,
@@ -1772,6 +1955,7 @@ fn check_witness(
     canary: &CanaryState,
     params: &NetworkParams,
     ladder_on: bool,
+    strict_sigs: bool,
 ) -> Result<(), Error> {
     let status = canary.status(params);
     match (script, witness) {
@@ -1796,8 +1980,7 @@ fn check_witness(
             if canary_crypto::pk_hash(*scheme, public) != *pk_hash {
                 return Err(Error::Witness);
             }
-            canary_crypto::verify(*scheme, public, &sighash.0, signature)
-                .map_err(|_| Error::Witness)
+            signature_ok(*scheme, public, &sighash.0, signature, strict_sigs)
         }
         (
             Script::PayToKey {
@@ -1818,8 +2001,13 @@ fn check_witness(
             {
                 return Err(Error::Witness);
             }
-            canary_crypto::verify(SchemeId::SlhDsaShake128s, public, &sighash.0, signature)
-                .map_err(|_| Error::Witness)
+            signature_ok(
+                SchemeId::SlhDsaShake128s,
+                public,
+                &sighash.0,
+                signature,
+                strict_sigs,
+            )
         }
         (
             Script::Vault { pk_hash },
@@ -1837,8 +2025,7 @@ fn check_witness(
             if canary_crypto::pk_hash(SchemeId::SlhDsaShake128s, public) != *pk_hash {
                 return Err(Error::Witness);
             }
-            canary_crypto::verify(*scheme, public, &sighash.0, signature)
-                .map_err(|_| Error::Witness)
+            signature_ok(*scheme, public, &sighash.0, signature, strict_sigs)
         }
         (
             Script::Honeypot { scheme },
@@ -1851,8 +2038,7 @@ fn check_witness(
             if got != scheme || public.as_slice() != params.honeypot_key(*scheme) {
                 return Err(Error::Witness);
             }
-            canary_crypto::verify(*scheme, public, &sighash.0, signature)
-                .map_err(|_| Error::Witness)
+            signature_ok(*scheme, public, &sighash.0, signature, strict_sigs)
         }
         _ => Err(Error::Witness),
     }
@@ -1886,6 +2072,19 @@ impl Chain {
     }
 
     pub fn reorg_to_for_test(&mut self, new_tip: Hash, now: u64) -> Result<Vec<Tx>, Error> {
-        self.reorg_to(new_tip, now, true, true)
+        self.reorg_to(new_tip, now, true, true, false)
+    }
+
+    #[cfg(test)]
+    pub fn set_resting_cap_for_test(&mut self, cap: usize) {
+        self.resting_cap = cap;
+    }
+
+    #[cfg(test)]
+    pub fn resting_len(&self) -> usize {
+        self.blocks
+            .keys()
+            .filter(|hash| !self.height_of.contains_key(*hash))
+            .count()
     }
 }

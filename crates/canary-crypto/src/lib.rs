@@ -140,6 +140,21 @@ pub fn verify(
     }
 }
 
+/// Same check as [`verify`], and Falcon signatures must use the compressed
+/// length with no trailing padding. Other schemes are unchanged.
+pub fn verify_canonical(
+    scheme: SchemeId,
+    public: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), Error> {
+    match scheme {
+        SchemeId::Falcon512 if !falcon::canonical512(signature) => Err(Error::BadSignature),
+        SchemeId::Falcon1024 if !falcon::canonical1024(signature) => Err(Error::BadSignature),
+        _ => verify(scheme, public, message, signature),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,6 +177,23 @@ mod tests {
         bad[last] ^= 0x01;
         assert!(verify(scheme, &a.public, msg, &bad).is_err());
         assert!(verify(scheme, &a.public, b"other", &sig1).is_err());
+        verify_canonical(scheme, &a.public, msg, &sig1).unwrap();
+    }
+
+    #[test]
+    fn falcon_padding_is_accepted_only_by_the_legacy_check() {
+        for scheme in [SchemeId::Falcon512, SchemeId::Falcon1024] {
+            let keys = keygen(scheme, &[3u8; 32]).unwrap();
+            let msg = b"pad";
+            let sig = sign(scheme, &keys.secret, msg).unwrap();
+            let padded_len = if scheme == SchemeId::Falcon512 { 666 } else { 1280 };
+            assert!(sig.len() < padded_len, "{scheme} signature already padded");
+            let mut padded = sig.clone();
+            padded.resize(padded_len, 0);
+            verify(scheme, &keys.public, msg, &padded).unwrap();
+            assert!(verify_canonical(scheme, &keys.public, msg, &padded).is_err());
+            verify_canonical(scheme, &keys.public, msg, &sig).unwrap();
+        }
     }
 
     #[test]

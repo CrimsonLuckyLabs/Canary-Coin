@@ -1622,7 +1622,7 @@ impl Wallet {
         let mnemonic = mnemonic_from_phrase(&opened.phrase)
             .map_err(|e| WalletError::Message(e.to_string()))?;
         let master = mnemonic.to_seed(&opened.passphrase);
-        let master_bytes = *master;
+        let master_bytes = master.clone();
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(2)
@@ -1634,13 +1634,14 @@ impl Wallet {
             let mut handles = Vec::new();
             for part in missing.chunks(chunk) {
                 let part = part.to_vec();
+                let master_bytes = master_bytes.clone();
                 handles.push(scope.spawn(move || {
                     let mut out = Vec::with_capacity(part.len());
                     for (scheme, index) in part {
-                        let seed = match hd_chain {
+                        let seed = Zeroizing::new(match hd_chain {
                             Some(chain) => subseed_hd(&master_bytes, scheme, chain, index),
                             None => subseed(&master_bytes, scheme, index),
-                        };
+                        });
                         let kp = keygen(scheme, &seed)
                             .map_err(|e| WalletError::Message(e.to_string()))?;
                         out.push((scheme, index, kp));

@@ -439,9 +439,19 @@ fn verify_returned_signatures(
                             canary,
                             params,
                             chain.map(|chain| chain.ladder_active()).unwrap_or(false),
+                            chain
+                                .map(|chain| chain.upgrade_rules_active())
+                                .unwrap_or(false),
                         )
                     }
-                    _ => party_sig_matches(&party, auth, &msg),
+                    _ => party_sig_matches(
+                        &party,
+                        auth,
+                        &msg,
+                        chain
+                            .map(|chain| chain.upgrade_rules_active())
+                            .unwrap_or(false),
+                    ),
                 };
                 if !ok {
                     return Err(WalletError::Message(
@@ -463,7 +473,10 @@ fn verify_returned_signatures(
         if matches!(witness, Witness::Empty) {
             return Err(WalletError::Message("input is unsigned".into()));
         }
-        if !plain_sig_ok(&entry.script, witness, &msg) {
+        let strict = chain
+            .map(|chain| chain.upgrade_rules_active())
+            .unwrap_or(false);
+        if !plain_sig_ok(&entry.script, witness, &msg, strict) {
             return Err(WalletError::Message("signature failed verification".into()));
         }
         if let Some(chain) = chain {
@@ -706,7 +719,7 @@ fn party_for_role(script: &Script, role: u8) -> Option<canary_consensus::Party> 
     }
 }
 
-fn plain_sig_ok(script: &Script, witness: &Witness, msg: &Hash) -> bool {
+fn plain_sig_ok(script: &Script, witness: &Witness, msg: &Hash, strict: bool) -> bool {
     match (script, witness) {
         (
             Script::PayToKey {
@@ -722,15 +735,20 @@ fn plain_sig_ok(script: &Script, witness: &Witness, msg: &Hash) -> bool {
         ) => {
             got == scheme
                 && pk_hash(*scheme, public) == *expect
-                && canary_crypto::verify(*scheme, public, &msg.0, signature).is_ok()
+                && sig_bytes_ok(*scheme, public, &msg.0, signature, strict)
         }
         (
             Script::PayToKey { backup_hash: expect, .. },
             Witness::Emergency { public, signature },
         ) => {
             backup_hash(public) == *expect
-                && canary_crypto::verify(SchemeId::SlhDsaShake128s, public, &msg.0, signature)
-                    .is_ok()
+                && sig_bytes_ok(
+                    SchemeId::SlhDsaShake128s,
+                    public,
+                    &msg.0,
+                    signature,
+                    strict,
+                )
         }
         (
             Script::Vault { pk_hash: expect },
@@ -742,9 +760,23 @@ fn plain_sig_ok(script: &Script, witness: &Witness, msg: &Hash) -> bool {
         ) => {
             *scheme == SchemeId::SlhDsaShake128s
                 && pk_hash(SchemeId::SlhDsaShake128s, public) == *expect
-                && canary_crypto::verify(*scheme, public, &msg.0, signature).is_ok()
+                && sig_bytes_ok(*scheme, public, &msg.0, signature, strict)
         }
         _ => false,
+    }
+}
+
+fn sig_bytes_ok(
+    scheme: SchemeId,
+    public: &[u8],
+    message: &[u8],
+    signature: &[u8],
+    strict: bool,
+) -> bool {
+    if strict {
+        canary_crypto::verify_canonical(scheme, public, message, signature).is_ok()
+    } else {
+        canary_crypto::verify(scheme, public, message, signature).is_ok()
     }
 }
 
@@ -752,6 +784,7 @@ fn party_sig_matches(
     party: &canary_consensus::Party,
     auth: &canary_consensus::PartyAuth,
     msg: &Hash,
+    strict: bool,
 ) -> bool {
     match party {
         canary_consensus::Party::PayToKey {
@@ -762,30 +795,30 @@ fn party_sig_matches(
             if auth.emergency {
                 auth.scheme == SchemeId::SlhDsaShake128s
                     && backup_hash(&auth.public) == *backup
-                    && canary_crypto::verify(
+                    && sig_bytes_ok(
                         SchemeId::SlhDsaShake128s,
                         &auth.public,
                         &msg.0,
                         &auth.signature,
+                        strict,
                     )
-                    .is_ok()
             } else {
                 auth.scheme == *scheme
                     && pk_hash(*scheme, &auth.public) == *expect
-                    && canary_crypto::verify(*scheme, &auth.public, &msg.0, &auth.signature).is_ok()
+                    && sig_bytes_ok(*scheme, &auth.public, &msg.0, &auth.signature, strict)
             }
         }
         canary_consensus::Party::Vault { pk_hash: expect } => {
             !auth.emergency
                 && auth.scheme == SchemeId::SlhDsaShake128s
                 && pk_hash(SchemeId::SlhDsaShake128s, &auth.public) == *expect
-                && canary_crypto::verify(
+                && sig_bytes_ok(
                     SchemeId::SlhDsaShake128s,
                     &auth.public,
                     &msg.0,
                     &auth.signature,
+                    strict,
                 )
-                .is_ok()
         }
     }
 }

@@ -20,7 +20,7 @@ pub use explorer::{
     script_address, take_page, ActivityScan, AddressBalance, AddressFollow, AddressMove,
     AddressPage, AddressView, BlockRow, DifficultyPoint, ExplorerView, HashrateEstimate,
     HashrateSample, HoneypotRow, RankedAddress, Supply, ACTIVITY_PAGE, ACTIVITY_PAGE_MAX_OFFSET,
-    HASHRATE_WINDOW_BLOCKS,
+    ACTIVITY_SCAN_BUDGET, HASHRATE_WINDOW_BLOCKS,
 };
 pub use rules::{
     asert_target, block_work, bounty_script, canary_status, coinbase_extra_ok,

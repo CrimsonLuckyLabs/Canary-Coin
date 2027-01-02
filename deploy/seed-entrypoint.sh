@@ -8,19 +8,18 @@
 # Public seeds accept more peers than a desktop node. Override with
 # CANARY_MAX_PEERS and CANARY_MAX_PEERS_PER_IP. An older binary without
 # --max-peers still starts with its built-in cap.
-# The per-IP default is 32, below --max-peers. Desktop nodes still default
+# The per-IP default matches --max-peers. Desktop nodes still default
 # to 8 inbound connections from one remote IP.
 # A seed that sits behind a TCP proxy, including Railway's public proxy,
-# sees every inbound peer as the proxy's address. On those seeds set
-# CANARY_MAX_PEERS_PER_IP=256 so the per-IP cap matches --max-peers.
-# Leaving the default of 32 would stop the seed at 32 inbound peers.
+# sees every inbound peer as the proxy's address. The per-IP default of 256
+# matches --max-peers so that proxy address is not capped below the peer cap.
 set -eu
 mkdir -p /data
 chown canary:canary /data
 set -- canary node --network mainnet --datadir /data --listen-public --explorer '[::]:18622'
 help="$(canary node --help 2>/dev/null || true)"
 max_peers="${CANARY_MAX_PEERS:-256}"
-max_peers_per_ip="${CANARY_MAX_PEERS_PER_IP:-32}"
+max_peers_per_ip="${CANARY_MAX_PEERS_PER_IP:-256}"
 case "$help" in
   *--max-peers*)
     set -- "$@" --max-peers "$max_peers"

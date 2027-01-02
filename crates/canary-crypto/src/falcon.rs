@@ -89,6 +89,18 @@ extern "C" {
         mlen: usize,
         pk: *const u8,
     ) -> i32;
+    fn PQCLEAN_FALCON512_CLEAN_comp_decode(
+        x: *mut i16,
+        logn: u32,
+        input: *const u8,
+        in_len: usize,
+    ) -> usize;
+    fn PQCLEAN_FALCON1024_CLEAN_comp_decode(
+        x: *mut i16,
+        logn: u32,
+        input: *const u8,
+        in_len: usize,
+    ) -> usize;
     fn PQCLEAN_FALCON512_CLEAN_modq_decode(
         x: *mut u16,
         logn: u32,
@@ -251,6 +263,35 @@ pub fn sign1024(sk: &[u8], msg: &[u8]) -> Result<Vec<u8>, Error> {
         SIG1024,
         PQCLEAN_FALCON1024_CLEAN_crypto_sign_signature,
     )
+}
+
+/// True when the compressed body uses every byte. PQClean also accepts a
+/// shorter body followed by zero padding out to the padded length.
+pub fn canonical512(sig: &[u8]) -> bool {
+    canonical(sig, 9, 512, PQCLEAN_FALCON512_CLEAN_comp_decode)
+}
+
+pub fn canonical1024(sig: &[u8]) -> bool {
+    canonical(sig, 10, 1024, PQCLEAN_FALCON1024_CLEAN_comp_decode)
+}
+
+fn canonical(
+    sig: &[u8],
+    logn: u32,
+    n: usize,
+    decode: unsafe extern "C" fn(*mut i16, u32, *const u8, usize) -> usize,
+) -> bool {
+    const NONCE: usize = 40;
+    if sig.len() < 1 + NONCE {
+        return false;
+    }
+    let body = &sig[1 + NONCE..];
+    if body.is_empty() {
+        return false;
+    }
+    let mut coeffs = vec![0i16; n];
+    let used = unsafe { decode(coeffs.as_mut_ptr(), logn, body.as_ptr(), body.len()) };
+    used == body.len()
 }
 
 pub fn verify512(pk: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), Error> {
