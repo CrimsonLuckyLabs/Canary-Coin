@@ -71,7 +71,7 @@ pub unsafe extern "C" fn canary_ticket(
     let Ok(mut header) = Block::decode_header(bytes) else {
         return -1;
     };
-    match attempt(&mut header, nonce) {
+    match attempt(&mut header, nonce, false) {
         Some(hash) => {
             std::ptr::copy_nonoverlapping(hash.as_ptr(), out_hash, 32);
             1
@@ -103,7 +103,7 @@ pub unsafe extern "C" fn canary_seal(
     let Ok(mut parsed) = Block::decode(bytes) else {
         return -1;
     };
-    if attempt(&mut parsed.header, nonce).is_none() {
+    if attempt(&mut parsed.header, nonce, false).is_none() {
         return 0;
     }
     write(&parsed.encode(), out, out_cap, out_len)
@@ -160,7 +160,7 @@ pub unsafe extern "C" fn canary_precheck(
 fn precheck(header: &mut Header, nonce: u64, vector: &[i64], target: &Hash) -> Option<[u8; 32]> {
     header.nonce = nonce;
     header.vector.clear();
-    let seed = header.lattice_seed();
+    let seed = header.lattice_seed_for(!header.aux.is_zero());
     header.vector = vector.to_vec();
     let hash = header.hash();
     canary_pow::verify_stored(
@@ -175,11 +175,69 @@ fn precheck(header: &mut Header, nonce: u64, vector: &[i64], target: &Hash) -> O
     Some(hash.0)
 }
 
-fn attempt(header: &mut Header, nonce: u64) -> Option<[u8; 32]> {
-    match header.attempt(nonce) {
+fn attempt(header: &mut Header, nonce: u64, bind_reduction: bool) -> Option<[u8; 32]> {
+    match header.attempt_for(nonce, bind_reduction) {
         SealAttempt::Miss => None,
         SealAttempt::Ticket | SealAttempt::Solved => Some(header.hash().0),
     }
+}
+
+/// Same as [`canary_ticket`], with `bind_reduction` set when the template's
+/// parent median time past has reached the upgrade switch.
+///
+/// # Safety
+/// Same requirements as [`canary_ticket`].
+#[no_mangle]
+pub unsafe extern "C" fn canary_ticket_for(
+    header: *const u8,
+    header_len: usize,
+    nonce: u64,
+    bind_reduction: i32,
+    out_hash: *mut u8,
+) -> i32 {
+    let Some(bytes) = input(header, header_len) else {
+        return -1;
+    };
+    if out_hash.is_null() {
+        return -1;
+    }
+    let Ok(mut header) = Block::decode_header(bytes) else {
+        return -1;
+    };
+    match attempt(&mut header, nonce, bind_reduction != 0) {
+        Some(hash) => {
+            std::ptr::copy_nonoverlapping(hash.as_ptr(), out_hash, 32);
+            1
+        }
+        None => 0,
+    }
+}
+
+/// Same as [`canary_seal`], with `bind_reduction` set when the upgrade switch
+/// applies to this template.
+///
+/// # Safety
+/// Same requirements as [`canary_seal`].
+#[no_mangle]
+pub unsafe extern "C" fn canary_seal_for(
+    block: *const u8,
+    block_len: usize,
+    nonce: u64,
+    bind_reduction: i32,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    let Some(bytes) = input(block, block_len) else {
+        return -1;
+    };
+    let Ok(mut parsed) = Block::decode(bytes) else {
+        return -1;
+    };
+    if attempt(&mut parsed.header, nonce, bind_reduction != 0).is_none() {
+        return 0;
+    }
+    write(&parsed.encode(), out, out_cap, out_len)
 }
 
 unsafe fn input<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
@@ -373,6 +431,61 @@ mod tests {
             },
             -1
         );
+    }
+
+    #[test]
+    fn a_bound_seal_writes_the_reduction_commitment() {
+        let mut params = NetworkParams::devnet();
+        params.ladder_activation_mtp_ms = Some(0);
+        let chain = Chain::open(params);
+        let payout = Script::PayToKey {
+            scheme: SchemeId::Falcon512,
+            pk_hash: Hash::sha3(b"canary-ffi-test", &[b"bound"]),
+            backup_hash: Hash::zero(),
+        };
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        let block = chain.template(payout, 1, time, Vec::new()).unwrap();
+        let raw = block.encode();
+        let header = header_bytes(&block);
+        let mut nonce = 0u64;
+        let mut hash = [0u8; 32];
+        loop {
+            let code = unsafe {
+                canary_ticket_for(
+                    header.as_ptr(),
+                    header.len(),
+                    nonce,
+                    1,
+                    hash.as_mut_ptr(),
+                )
+            };
+            assert!(code == 0 || code == 1);
+            if code == 1 && hash < block.header.lottery_target.0 {
+                break;
+            }
+            nonce += 1;
+            assert!(nonce < 1_000_000, "devnet lottery not solved");
+        }
+        let mut sealed = vec![0u8; raw.len() + 4096];
+        let mut sealed_len = 0usize;
+        let code = unsafe {
+            canary_seal_for(
+                raw.as_ptr(),
+                raw.len(),
+                nonce,
+                1,
+                sealed.as_mut_ptr(),
+                sealed.len(),
+                &mut sealed_len,
+            )
+        };
+        assert_eq!(code, 1);
+        sealed.truncate(sealed_len);
+        let sealed = Block::decode(&sealed).unwrap();
+        assert!(!sealed.header.aux.is_zero());
+        let mut live = chain;
+        live.consider(sealed, time).unwrap();
+        assert_eq!(live.height(), 1);
     }
 
     #[test]

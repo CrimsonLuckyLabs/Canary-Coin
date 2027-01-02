@@ -31,7 +31,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 
 /// Default peer cap for a desktop or home node.
 pub const DEFAULT_MAX_PEERS: usize = 16;
@@ -48,6 +48,16 @@ const BAN_AT: i32 = -100;
 pub const STATUS_IDLE: Duration = Duration::from_secs(5);
 /// Status and catch-up work while syncing or after a block announcement.
 pub const STATUS_BUSY: Duration = Duration::from_millis(400);
+/// Block and transaction checks running at once. Extra requests wait for a slot.
+const VALIDATE_SLOTS: usize = 8;
+/// Requests waiting for a validation slot. Past this the peer is dropped.
+const VALIDATE_QUEUE: usize = 32;
+/// Minimum gap between block pulls started by a `b'B'` announcement.
+const BLOCK_PULL_GAP: Duration = Duration::from_secs(1);
+
+fn block_pull_due(last: Instant, now: Instant) -> bool {
+    now.duration_since(last) >= BLOCK_PULL_GAP
+}
 
 /// Connection caps for one node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,6 +248,7 @@ pub fn outbound_reserve(max_peers: usize) -> usize {
         .min(max_peers.saturating_sub(1).max(1))
 }
 
+#[derive(Clone)]
 pub struct Hooks {
     pub on_block: Arc<dyn Fn(Vec<u8>) -> BlockTake + Send + Sync>,
     pub on_tx: Arc<dyn Fn(Vec<u8>) -> TxTake + Send + Sync>,
@@ -625,8 +636,62 @@ async fn run(
         .checked_sub(STATUS_IDLE)
         .unwrap_or_else(Instant::now);
     let mut urgent_sync = true;
+    let mut last_block_pull = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+    let (validated_tx, mut validated_rx) = mpsc::unbounded_channel::<Validated>();
+    let validate_slots = Arc::new(Semaphore::new(VALIDATE_SLOTS));
+    let validate_waiting = Arc::new(AtomicU64::new(0));
     loop {
         tokio::select! {
+            done = validated_rx.recv() => {
+                let Some(done) = done else { break };
+                match done {
+                    Validated::Request { peer, channel, resp, bad } => {
+                        let _ = swarm.behaviour_mut().proto.send_response(channel, resp);
+                        if bad {
+                            book.punish(peer, 100, peer_ip(&links, peer));
+                            let _ = swarm.disconnect_peer_id(peer);
+                        }
+                    }
+                    Validated::Block { peer, take } => {
+                        let local = (hooks.tip)();
+                        let ip = peer_ip(&links, peer);
+                        match take {
+                            BlockTake::Saved => {
+                                if let Some(ask) = block_cursor.get(&peer).copied() {
+                                    let next = ask.height.saturating_add(1);
+                                    let remote = book.heights.get(&peer).copied().unwrap_or(0);
+                                    if remote >= next {
+                                        request_block(&mut swarm, &mut block_cursor, peer, next);
+                                    } else {
+                                        block_cursor.remove(&peer);
+                                    }
+                                }
+                            }
+                            BlockTake::NeedParent => {
+                                let height = block_cursor
+                                    .get(&peer)
+                                    .map(|ask| ask.height)
+                                    .unwrap_or(local.height.saturating_add(1));
+                                block_cursor.remove(&peer);
+                                if height > 1 {
+                                    request_headers(
+                                        &mut swarm,
+                                        &mut header_wait,
+                                        peer,
+                                        height.saturating_sub(32).max(1),
+                                    );
+                                }
+                            }
+                            BlockTake::Rejected => {
+                                book.punish(peer, 100, ip);
+                                let _ = swarm.disconnect_peer_id(peer);
+                            }
+                        }
+                    }
+                }
+            }
             event = swarm.select_next_some() => {
                 match event {
                     SwarmEvent::NewListenAddr { address, .. } => {
@@ -740,12 +805,72 @@ async fn run(
                                 } else {
                                     (None, None)
                                 };
-                                let (resp, bad) = answer(&hooks, request, seen, reach);
-                                let _ = swarm.behaviour_mut().proto.send_response(channel, resp);
-                                if bad {
-                                    book.punish(peer, 100, peer_ip(&links, peer));
-                                    let _ = swarm.disconnect_peer_id(peer);
+                                if matches!(request, Req::Block { .. } | Req::Tx { .. }) {
+                                    if validate_waiting.load(Ordering::Relaxed)
+                                        >= VALIDATE_QUEUE as u64
+                                    {
+                                        book.punish(peer, 100, peer_ip(&links, peer));
+                                        let _ = swarm.disconnect_peer_id(peer);
+                                    } else {
+                                        let hooks = hooks.clone();
+                                        let done = validated_tx.clone();
+                                        let slots = validate_slots.clone();
+                                        let waiting = validate_waiting.clone();
+                                        waiting.fetch_add(1, Ordering::Relaxed);
+                                        tokio::spawn(async move {
+                                            let permit = slots.acquire_owned().await;
+                                            let checked = tokio::task::spawn_blocking(move || {
+                                                answer(&hooks, request, seen, reach)
+                                            })
+                                            .await;
+                                            waiting.fetch_sub(1, Ordering::Relaxed);
+                                            drop(permit);
+                                            if let Ok((resp, bad)) = checked {
+                                                let _ = done.send(Validated::Request {
+                                                    peer,
+                                                    channel,
+                                                    resp,
+                                                    bad,
+                                                });
+                                            }
+                                        });
+                                    }
+                                } else {
+                                    let (resp, bad) = answer(&hooks, request, seen, reach);
+                                    let _ = swarm.behaviour_mut().proto.send_response(channel, resp);
+                                    if bad {
+                                        book.punish(peer, 100, peer_ip(&links, peer));
+                                        let _ = swarm.disconnect_peer_id(peer);
+                                    }
                                 }
+                            }
+                            request_response::Message::Response {
+                                response: Resp::Block { checksum, body },
+                                ..
+                            } => {
+                                let hooks = hooks.clone();
+                                let done = validated_tx.clone();
+                                let slots = validate_slots.clone();
+                                let waiting = validate_waiting.clone();
+                                waiting.fetch_add(1, Ordering::Relaxed);
+                                tokio::spawn(async move {
+                                    let permit = slots.acquire_owned().await;
+                                    let checked = tokio::task::spawn_blocking(move || {
+                                        if body.len() <= 4 * 1024 * 1024
+                                            && blake3_32(&body) == checksum
+                                        {
+                                            (hooks.on_block)(body)
+                                        } else {
+                                            BlockTake::Rejected
+                                        }
+                                    })
+                                    .await;
+                                    waiting.fetch_sub(1, Ordering::Relaxed);
+                                    drop(permit);
+                                    if let Ok(take) = checked {
+                                        let _ = done.send(Validated::Block { peer, take });
+                                    }
+                                });
                             }
                             request_response::Message::Response { response, .. } => {
                                 if !handle_response(
@@ -800,10 +925,16 @@ async fn run(
                                 &dns_tx,
                             );
                         } else {
-                            on_gossip(&hooks, &mut swarm, &message.data);
                             if message.data.first() == Some(&b'B') {
-                                urgent_sync = true;
-                                next_status = tokio::time::Instant::now();
+                                let now = Instant::now();
+                                if block_pull_due(last_block_pull, now) {
+                                    last_block_pull = now;
+                                    on_gossip(&hooks, &mut swarm, &message.data);
+                                    urgent_sync = true;
+                                    next_status = tokio::time::Instant::now();
+                                }
+                            } else {
+                                on_gossip(&hooks, &mut swarm, &message.data);
                             }
                         }
                     }
@@ -942,6 +1073,19 @@ async fn run(
         }
     }
     Ok(())
+}
+
+enum Validated {
+    Request {
+        peer: PeerId,
+        channel: request_response::ResponseChannel<Resp>,
+        resp: Resp,
+        bad: bool,
+    },
+    Block {
+        peer: PeerId,
+        take: BlockTake,
+    },
 }
 
 fn announce_id(body: &[u8]) -> Option<[u8; 32]> {
@@ -1935,41 +2079,7 @@ fn handle_response(
             }
             true
         }
-        Resp::Block { checksum, body } => {
-            let take = if body.len() <= 4 * 1024 * 1024 && blake3_32(&body) == checksum {
-                (hooks.on_block)(body)
-            } else {
-                BlockTake::Rejected
-            };
-            match take {
-                BlockTake::Saved => {
-                    if let Some(ask) = block_cursor.get(&peer).copied() {
-                        let next = ask.height.saturating_add(1);
-                        let remote = book.heights.get(&peer).copied().unwrap_or(0);
-                        if remote >= next {
-                            request_block(swarm, block_cursor, peer, next);
-                        } else {
-                            block_cursor.remove(&peer);
-                        }
-                    }
-                }
-                BlockTake::NeedParent => {
-                    let height = block_cursor
-                        .get(&peer)
-                        .map(|ask| ask.height)
-                        .unwrap_or(local.height.saturating_add(1));
-                    block_cursor.remove(&peer);
-                    if height > 1 {
-                        request_headers(swarm, header_wait, peer, height.saturating_sub(32).max(1));
-                    }
-                }
-                BlockTake::Rejected => {
-                    book.punish(peer, 100, ip);
-                    return false;
-                }
-            }
-            true
-        }
+        Resp::Block { .. } => true,
         Resp::Ack | Resp::Missing => {
             block_cursor.remove(&peer);
             true
@@ -2002,6 +2112,19 @@ fn push_all(swarm: &mut libp2p::Swarm<NetBehaviour>, block: bool, body: Vec<u8>)
 #[cfg(test)]
 mod tests {
     use super::load_or_create_keypair;
+
+    #[test]
+    fn a_block_announcement_pulls_at_most_once_a_second() {
+        let start = std::time::Instant::now();
+        assert!(!super::block_pull_due(
+            start,
+            start + std::time::Duration::from_millis(999)
+        ));
+        assert!(super::block_pull_due(
+            start,
+            start + std::time::Duration::from_secs(1)
+        ));
+    }
 
     #[test]
     fn rate_window_flags_only_the_first_message_past_the_budget() {

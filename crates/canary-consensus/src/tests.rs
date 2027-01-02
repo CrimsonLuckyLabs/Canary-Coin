@@ -2113,6 +2113,7 @@ fn an_over_depth_reorg_leaves_the_tip_untouched() {
         let block = mine_to(&rival, payout.clone(), extra, vec![]);
         apply(&mut rival, block);
     }
+    let rival_tip = rival.tip();
     for hash in rival.canon_hashes().iter().skip(1) {
         let block = rival.block(hash).unwrap().clone();
         let _ = chain.consider(block, rival.tip_time());
@@ -2120,6 +2121,10 @@ fn an_over_depth_reorg_leaves_the_tip_untouched() {
     assert_eq!(chain.tip(), tip);
     assert_eq!(chain.height(), height);
     assert_eq!(chain.tip_work(), work);
+    assert!(
+        chain.block(&rival_tip).is_none(),
+        "a rejected reorg candidate must not stay in the index"
+    );
 }
 
 #[test]
@@ -2385,6 +2390,176 @@ fn ladder_moves_the_bounty_off_a_tripped_scheme_and_skips_that_rung() {
     }
     assert!(chain.canary().disabled[SchemeId::Falcon512 as u8 as usize]);
     assert_eq!(chain.canary().active, SchemeId::Falcon1024);
+}
+
+#[test]
+fn upgrade_binds_the_reduction_and_caps_the_easy_target() {
+    let wallet = Wallet::new(31);
+    let mut params = NetworkParams::devnet();
+    params.ladder_activation_mtp_ms = Some(0);
+    let mut chain = Chain::open(params);
+    assert!(chain.reduction_bound());
+    let block = mine_to(&chain, wallet.script(), 0, vec![]);
+    assert!(!block.header.aux.is_zero());
+    let seed = block.header.lattice_seed_for(true);
+    let (vector, commitment) =
+        canary_pow::find_vector_commitment(&seed.0, block.header.dimension, block.header.f_millis)
+            .expect("bound search");
+    assert_eq!(vector, block.header.vector);
+    assert_eq!(commitment, block.header.aux);
+    let mut unbound = block.clone();
+    unbound.header.aux = Hash::zero();
+    assert!(unbound.header.try_seal(48));
+    assert!(chain.consider(unbound, block.header.time).is_err());
+    apply(&mut chain, block);
+
+    let mut before = NetworkParams::mainnet_draft();
+    before.ladder_activation_mtp_ms = Some(u64::MAX);
+    assert_eq!(before.easy_target_cap(0), before.target_max);
+    let mut after = NetworkParams::mainnet_draft();
+    after.ladder_activation_mtp_ms = Some(0);
+    assert_ne!(after.initial_target, after.target_max);
+    assert_eq!(after.easy_target_cap(0), after.initial_target);
+    let anchor_time = 1_000_000u64;
+    let parent_time = anchor_time + 10_000 * after.target_spacing_ms;
+    let open = asert_target(
+        &after.initial_target,
+        parent_time,
+        anchor_time,
+        8,
+        after.target_spacing_ms,
+        ASERT_HALF_LIFE_MS,
+        &after.target_min,
+        &before.easy_target_cap(0),
+    );
+    let capped = asert_target(
+        &after.initial_target,
+        parent_time,
+        anchor_time,
+        8,
+        after.target_spacing_ms,
+        ASERT_HALF_LIFE_MS,
+        &after.target_min,
+        &after.easy_target_cap(0),
+    );
+    assert_eq!(open, before.target_max);
+    assert_eq!(capped, after.initial_target);
+}
+
+#[test]
+fn upgrade_rejects_a_padded_falcon_signature() {
+    let wallet = Wallet::new(41);
+    let mut params = NetworkParams::devnet();
+    params.ladder_activation_mtp_ms = Some(0);
+    let mut chain = Chain::open(params);
+    let mined = mine_to(&chain, wallet.script(), 0, vec![]);
+    apply(&mut chain, mined);
+    let (prev, entry) = chain.unspent(&wallet.script())[0].clone();
+    let mut tx = pay(
+        &chain,
+        &wallet.falcon,
+        prev.clone(),
+        &entry,
+        vec![TxOut {
+            value: entry.value,
+            script: wallet.script(),
+        }],
+        false,
+    );
+    let Witness::Standard { signature, .. } = &mut tx.inputs[0].witness else {
+        panic!("standard witness");
+    };
+    assert!(signature.len() < 666);
+    signature.resize(666, 0);
+    let mut block = mine_to(
+        &chain,
+        wallet.script(),
+        1,
+        vec![pay(
+            &chain,
+            &wallet.falcon,
+            prev,
+            &entry,
+            vec![TxOut {
+                value: entry.value,
+                script: wallet.script(),
+            }],
+            false,
+        )],
+    );
+    block.txs[1] = tx;
+    let txids: Vec<Hash> = block.txs.iter().map(Tx::txid).collect();
+    block.header.merkle = merkle_root(&txids);
+    block.header.witness_root = witness_commitment(&block.txs);
+    block.header.vector.clear();
+    assert!(block.header.try_seal_for(48, true));
+    assert!(chain
+        .consider(block, chain.tip_time() + chain.params().target_spacing_ms)
+        .is_err());
+
+    let mut legacy = Chain::open(NetworkParams::devnet());
+    let mined = mine_to(&legacy, wallet.script(), 0, vec![]);
+    apply(&mut legacy, mined);
+    let (prev, entry) = legacy.unspent(&wallet.script())[0].clone();
+    let mut tx = pay(
+        &legacy,
+        &wallet.falcon,
+        prev,
+        &entry,
+        vec![TxOut {
+            value: entry.value,
+            script: wallet.script(),
+        }],
+        false,
+    );
+    let Witness::Standard { signature, .. } = &mut tx.inputs[0].witness else {
+        panic!("standard witness");
+    };
+    signature.resize(666, 0);
+    let block = mine_to(&legacy, wallet.script(), 1, vec![tx]);
+    apply(&mut legacy, block);
+}
+
+#[test]
+fn resting_blocks_stop_at_the_cap() {
+    let payout = Script::PayToKey {
+        scheme: SchemeId::Falcon512,
+        pk_hash: Hash::zero(),
+        backup_hash: Hash::zero(),
+    };
+    let mut chain = Chain::open(NetworkParams::devnet());
+    chain.set_resting_cap_for_test(2);
+    for extra in 1..=4 {
+        let block = mine_to(&chain, payout.clone(), extra, vec![]);
+        apply(&mut chain, block);
+    }
+    let mut side = Chain::open(NetworkParams::devnet());
+    for extra in 20..23 {
+        let block = mine_to(&side, payout.clone(), extra, vec![]);
+        let hash = block.hash();
+        apply(&mut side, block);
+        let kept = side.block(&hash).unwrap().clone();
+        let result = chain.consider(kept, side.tip_time()).unwrap();
+        assert_eq!(result.result, ApplyResult::Side);
+    }
+    assert!(chain.resting_len() <= 2, "{}", chain.resting_len());
+    assert_eq!(chain.height(), 4);
+}
+
+#[test]
+fn an_unsaved_tip_leaves_the_index() {
+    let payout = Script::PayToKey {
+        scheme: SchemeId::Falcon512,
+        pk_hash: Hash::zero(),
+        backup_hash: Hash::zero(),
+    };
+    let mut chain = Chain::open(NetworkParams::devnet());
+    let block = mine_to(&chain, payout, 1, vec![]);
+    let hash = block.hash();
+    apply(&mut chain, block);
+    chain.drop_unsaved_tip(hash).unwrap();
+    assert_eq!(chain.height(), 0);
+    assert!(chain.block(&hash).is_none());
 }
 
 #[test]

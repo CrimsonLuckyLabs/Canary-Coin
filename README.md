@@ -91,10 +91,10 @@ RPC stays on `127.0.0.1`. The node writes `datadir/rpc.cookie`. CLI commands rea
 A desktop or home node keeps at most 16 peers, and at most 8 inbound connections from one remote IP. Raise those caps on a public seed:
 
 ```bash
-canary node --network mainnet --datadir .canary --listen-public --max-peers 256 --max-peers-per-ip 32
+canary node --network mainnet --datadir .canary --listen-public --max-peers 256 --max-peers-per-ip 256
 ```
 
-`--max-peers-per-ip` defaults to 8. The seed image in `deploy/seed-entrypoint.sh` passes `--max-peers 256` and `--max-peers-per-ip 32` when the binary supports those flags. A seed behind a TCP proxy, including Railway's public proxy, sees every inbound peer as one address. Those seeds must set `CANARY_MAX_PEERS_PER_IP=256` so the per-IP cap matches the peer cap. `CANARY_MAX_PEERS` and `CANARY_MAX_PEERS_PER_IP` override the seed defaults. An older binary without those flags still starts. A node keeps some outbound slots free so inbound peers cannot fill every connection.
+`--max-peers-per-ip` defaults to 8. The seed image in `deploy/seed-entrypoint.sh` passes `--max-peers 256` and `--max-peers-per-ip 256` when the binary supports those flags. A seed behind a TCP proxy, including Railway's public proxy, sees every inbound peer as one address. The seed default keeps the per-IP cap at 256 so it matches the peer cap. `CANARY_MAX_PEERS` and `CANARY_MAX_PEERS_PER_IP` override the seed defaults. An older binary without those flags still starts. A node keeps some outbound slots free so inbound peers cannot fill every connection.
 
 While the node is synced, it asks peers for Status every 5 seconds. Catch-up, and a new block announcement, keep the faster 400 ms loop so sync still starts promptly. Status replies may include cumulative work. A peer that omits work is still asked for headers when its tip differs, including when that peer is shorter. After the bodies arrive, fork choice uses cumulative work. Mainnet pins settled header hashes at heights 1, 10000, 20000, and 29000.
 

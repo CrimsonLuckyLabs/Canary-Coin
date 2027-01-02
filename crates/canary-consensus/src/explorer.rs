@@ -39,6 +39,10 @@ pub const ACTIVITY_PAGE: usize = 20;
 /// page without scanning the chain.
 pub const ACTIVITY_PAGE_MAX_OFFSET: usize = 400;
 
+/// Transactions one activity scan will visit. An unused address stops here
+/// instead of walking the chain back to genesis.
+pub const ACTIVITY_SCAN_BUDGET: usize = 20_000;
+
 /// A coinbase output can be spent in a block at `next_height` once this many
 /// blocks have been built on top of it. `next_height` is the height of the
 /// block that would include the spend.
@@ -596,6 +600,9 @@ impl Chain {
             height: self.height(),
             remaining: None,
             done: false,
+            visited: 0,
+            budget: ACTIVITY_SCAN_BUDGET,
+            budget_hit: false,
         })
     }
 
@@ -617,11 +624,12 @@ impl Chain {
         let scan = self.open_activity(raw)?;
         let balance = scan.balance.clone();
         let limit = limit.min(ACTIVITY_PAGE);
-        let (moves, has_more) = take_page(scan, offset, limit);
+        let mut scan = scan;
+        let (moves, has_more) = take_page(&mut scan, offset, limit);
         Ok(AddressPage {
             balance,
             moves,
-            has_more: has_more && offset < ACTIVITY_PAGE_MAX_OFFSET,
+            has_more: (has_more || scan.budget_hit()) && offset < ACTIVITY_PAGE_MAX_OFFSET,
         })
     }
 }
@@ -675,6 +683,9 @@ pub struct ActivityScan<'a> {
     /// Transactions not yet visited in the current block, counting from the end.
     remaining: Option<usize>,
     done: bool,
+    visited: usize,
+    budget: usize,
+    budget_hit: bool,
 }
 
 impl<'a> ActivityScan<'a> {
@@ -684,6 +695,11 @@ impl<'a> ActivityScan<'a> {
 
     pub fn hrp(&self) -> &str {
         &self.hrp
+    }
+
+    /// True when the scan stopped at [`ACTIVITY_SCAN_BUDGET`] before genesis.
+    pub fn budget_hit(&self) -> bool {
+        self.budget_hit
     }
 
     fn pull_face(&mut self) -> Option<(TxFace, u64, u64)> {
@@ -722,6 +738,12 @@ impl<'a> ActivityScan<'a> {
                     self.height -= 1;
                 }
                 Step::Row(face, time, index) => {
+                    if self.visited >= self.budget {
+                        self.done = true;
+                        self.budget_hit = true;
+                        return None;
+                    }
+                    self.visited += 1;
                     self.remaining = Some(index);
                     return Some((face, time, height));
                 }
@@ -1527,6 +1549,30 @@ mod tests {
             format_hashrate(&BigUint::from(1_230_000_000u64)),
             "1.23 GH/s"
         );
+    }
+
+    #[test]
+    fn an_activity_scan_stops_at_its_budget() {
+        let payout = Script::PayToKey {
+            scheme: SchemeId::Falcon512,
+            pk_hash: Hash([3; 32]),
+            backup_hash: Hash([4; 32]),
+        };
+        let mut chain = Chain::open(NetworkParams::devnet());
+        for extra in 1..=3 {
+            let time = chain.tip_time() + chain.params().target_spacing_ms;
+            let block = chain.mine(payout.clone(), extra, time, vec![], 48).unwrap();
+            chain.consider(block, time).unwrap();
+        }
+        let address = script_address(chain.params().hrp, &payout).unwrap();
+        let mut scan = chain.open_activity(&address).unwrap();
+        scan.budget = 1;
+        let mut seen = 0usize;
+        while scan.next().is_some() {
+            seen += 1;
+        }
+        assert_eq!(seen, 1);
+        assert!(scan.budget_hit());
     }
 
     #[test]

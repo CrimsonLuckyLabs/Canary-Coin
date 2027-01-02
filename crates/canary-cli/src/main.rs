@@ -1656,10 +1656,6 @@ fn restore_wallet_file(
     Ok(())
 }
 
-fn warn_cli_secret(flag: &str) {
-    eprintln!("warning: {flag} is visible in the process list; prefer a file, an environment variable, or the hidden prompt");
-}
-
 fn env_secret(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
@@ -1717,9 +1713,11 @@ fn wallet_password(
     if let Some(password) = env_secret("CANARY_WALLET_PASSWORD") {
         return Ok(password);
     }
-    if let Some(password) = password {
-        warn_cli_secret("--password");
-        return Ok(password);
+    if password.is_some() {
+        return Err(
+            "--password is visible in the process list; use --password-file, CANARY_WALLET_PASSWORD, or the hidden prompt"
+                .into(),
+        );
     }
     read_hidden("Wallet password: ")
 }
@@ -1733,9 +1731,11 @@ fn wallet_phrase(phrase: Option<String>, phrase_file: Option<PathBuf>) -> Result
     if let Some(phrase) = env_secret("CANARY_WALLET_PHRASE") {
         return Ok(phrase);
     }
-    if let Some(phrase) = phrase {
-        warn_cli_secret("--phrase");
-        return Ok(phrase);
+    if phrase.is_some() {
+        return Err(
+            "--phrase is visible in the process list; use --phrase-file, CANARY_WALLET_PHRASE, or the hidden prompt"
+                .into(),
+        );
     }
     let typed = read_hidden("Recovery phrase: ")?;
     if typed.is_empty() {
@@ -1756,9 +1756,11 @@ fn wallet_passphrase(
     if let Some(passphrase) = env_secret("CANARY_WALLET_PASSPHRASE") {
         return Ok(passphrase);
     }
-    if let Some(passphrase) = passphrase {
-        warn_cli_secret("--passphrase");
-        return Ok(passphrase);
+    if passphrase.is_some() {
+        return Err(
+            "--passphrase is visible in the process list; use --passphrase-file, CANARY_WALLET_PASSPHRASE, or the hidden prompt"
+                .into(),
+        );
     }
     Ok(String::new())
 }
@@ -1776,9 +1778,11 @@ fn resolve_rpc_password(
     if let Some(password) = env_secret("CANARY_RPC_PASSWORD") {
         return Ok(Some(password));
     }
-    if let Some(password) = password {
-        warn_cli_secret("--rpc-password");
-        return Ok(Some(password));
+    if password.is_some() {
+        return Err(
+            "--rpc-password is visible in the process list; use --rpc-password-file or CANARY_RPC_PASSWORD"
+                .into(),
+        );
     }
     Ok(None)
 }
@@ -1986,6 +1990,18 @@ pub fn parse_cli_for_tests(args: &[&str]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_flags_are_refused() {
+        let err = wallet_password(Some("secret".into()), None).unwrap_err();
+        assert!(err.contains("--password-file"), "{err}");
+        let err = wallet_phrase(Some("abandon".into()), None).unwrap_err();
+        assert!(err.contains("--phrase-file"), "{err}");
+        let err = wallet_passphrase(Some("pepper".into()), None).unwrap_err();
+        assert!(err.contains("--passphrase-file"), "{err}");
+        let err = resolve_rpc_password(Some("rpc".into()), None).unwrap_err();
+        assert!(err.contains("--rpc-password-file"), "{err}");
+    }
 
     #[test]
     fn cli_parses_node_mine_wallet_and_rpc_commands() {

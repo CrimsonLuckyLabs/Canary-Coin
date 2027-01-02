@@ -258,6 +258,13 @@ fn dispatch(shared: &Shared, req: &Value) -> Value {
     }
 }
 
+fn u32_arg(value: &Value, name: &str) -> Result<u32, String> {
+    value
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| name.to_string())
+}
+
 fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError> {
     // A `walletpassphrase` timeout holds to the second, not to the next
     // auto-lock tick.
@@ -771,6 +778,7 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError
                     .map(|tx| hex::encode(tx.txid().0))
                     .collect::<Vec<_>>(),
                 "block": hex::encode(block.encode()),
+                "reduction_bound": shared.chain.lock().unwrap().reduction_bound(),
             }))
         }
         "submitblock" => {
@@ -872,8 +880,8 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError
             let seller = text(1)?;
             let arbiter = text(2)?;
             let amount = parse_token_amount(&p(3)).ok_or("amount")?;
-            let timeout_blocks = p(4).as_u64().ok_or("timeout blocks")? as u32;
-            let claim_blocks = p(5).as_u64().ok_or("claim blocks")? as u32;
+            let timeout_blocks = u32_arg(&p(4), "timeout blocks")?;
+            let claim_blocks = u32_arg(&p(5), "claim blocks")?;
             let token = optional_token(&p(6), &p(7))?;
             Ok(json!(shared.create_escrow(
                 &buyer,
@@ -904,7 +912,7 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError
             let offer_amount = parse_token_amount(&p(1)).ok_or("offer amount")?;
             let want_id = text(2)?;
             let want_amount = parse_token_amount(&p(3)).ok_or("want amount")?;
-            let expiry_blocks = p(4).as_u64().ok_or("expiry blocks")? as u32;
+            let expiry_blocks = u32_arg(&p(4), "expiry blocks")?;
             Ok(json!(shared.create_swap(
                 Some(&offer_id),
                 offer_amount,
@@ -915,24 +923,24 @@ fn call(shared: &Shared, method: &str, params: &Value) -> Result<Value, RpcError
         }
         "spendescrow" => {
             let txid = text(0)?;
-            let vout = p(1).as_u64().ok_or("vout")? as u32;
+            let vout = u32_arg(&p(1), "vout")?;
             let action = text(2)?;
             Ok(json!(shared.spend_escrow(&txid, vout, &action)?))
         }
         "spendmulti" => {
             let txid = text(0)?;
-            let vout = p(1).as_u64().ok_or("vout")? as u32;
+            let vout = u32_arg(&p(1), "vout")?;
             let address = text(2)?;
             Ok(json!(shared.spend_multi(&txid, vout, &address)?))
         }
         "fillswap" => {
             let txid = text(0)?;
-            let vout = p(1).as_u64().ok_or("vout")? as u32;
+            let vout = u32_arg(&p(1), "vout")?;
             Ok(json!(shared.fill_swap(&txid, vout)?))
         }
         "cancelswap" => {
             let txid = text(0)?;
-            let vout = p(1).as_u64().ok_or("vout")? as u32;
+            let vout = u32_arg(&p(1), "vout")?;
             Ok(json!(shared.cancel_swap(&txid, vout)?))
         }
         "signcontract" => {
@@ -1537,6 +1545,18 @@ fn parse_hash(text: &str) -> Result<canary_primitives::Hash, String> {
         .try_into()
         .map_err(|_| "hash must be 32 bytes".to_string())?;
     Ok(canary_primitives::Hash(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::u32_arg;
+    use serde_json::json;
+
+    #[test]
+    fn an_output_index_past_u32_is_refused() {
+        assert_eq!(u32_arg(&json!(7), "vout").unwrap(), 7);
+        assert!(u32_arg(&json!(u64::from(u32::MAX) + 1), "vout").is_err());
+    }
 }
 
 fn parse_scheme(name: &str) -> Result<SchemeId, String> {

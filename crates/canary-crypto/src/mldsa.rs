@@ -3,7 +3,7 @@ use crate::{Error, SIGN_CONTEXT};
 use canary_primitives::shake256;
 use fips204::ml_dsa_65::{self, PrivateKey, PublicKey};
 use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const PK: usize = ml_dsa_65::PK_LEN;
 pub const SK: usize = ml_dsa_65::SK_LEN;
@@ -28,7 +28,9 @@ pub fn sign(secret: &[u8], message: &[u8]) -> Result<Vec<u8>, Error> {
     }
     let mut arr = [0u8; SK];
     arr.copy_from_slice(secret);
-    let sk = PrivateKey::try_from_bytes(arr).map_err(|_| Error::Keygen)?;
+    let sk = PrivateKey::try_from_bytes(arr).map_err(|_| Error::Keygen);
+    arr.zeroize();
+    let sk = sk?;
     let rnd = sign_seed(secret, message);
     let sig = sk
         .try_sign_with_seed(&rnd, message, SIGN_CONTEXT)

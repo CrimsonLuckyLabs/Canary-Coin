@@ -34,6 +34,21 @@ pub fn search(
     stop: &AtomicBool,
     mining: &AtomicBool,
 ) -> Search {
+    search_for(block, threads, eco, start_nonce, max_nonces, stop, mining, false)
+}
+
+/// Same search as [`search`]. `bind_reduction` selects the lattice seed and
+/// writes the reduction commitment into the header.
+pub fn search_for(
+    block: &Block,
+    threads: usize,
+    eco: bool,
+    start_nonce: u64,
+    max_nonces: u64,
+    stop: &AtomicBool,
+    mining: &AtomicBool,
+    bind_reduction: bool,
+) -> Search {
     let threads = threads.max(1);
     let next = AtomicU64::new(start_nonce);
     let end = start_nonce.saturating_add(max_nonces);
@@ -57,7 +72,7 @@ pub fn search(
                     }
                     let mut header = block.header.clone();
                     let began = std::time::Instant::now();
-                    let attempt = header.attempt(nonce);
+                    let attempt = header.attempt_for(nonce, bind_reduction);
                     attempts.fetch_add(1, Ordering::Relaxed);
                     if attempt != SealAttempt::Miss {
                         tickets.fetch_add(1, Ordering::Relaxed);

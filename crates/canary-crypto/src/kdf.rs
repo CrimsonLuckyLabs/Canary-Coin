@@ -5,7 +5,7 @@ use crate::Error;
 use bip39::{Mnemonic as BipMnemonic, WordCount};
 use canary_primitives::{shake256, SchemeId};
 use getrandom::getrandom;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub struct Mnemonic {
     inner: BipMnemonic,
@@ -25,7 +25,7 @@ pub fn new_mnemonic() -> Result<Mnemonic, Error> {
     let mut entropy = [0u8; 32];
     getrandom(&mut entropy).map_err(|_| Error::SeedUnavailable)?;
     let inner = BipMnemonic::from_entropy(&entropy).map_err(|_| Error::Message("mnemonic"))?;
-    entropy.iter_mut().for_each(|b| *b = 0);
+    entropy.zeroize();
     let _ = WordCount::Words24;
     if inner.word_count() != 24 {
         return Err(Error::Message("mnemonic entropy was not 256 bits"));

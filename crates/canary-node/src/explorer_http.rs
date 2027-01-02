@@ -93,6 +93,12 @@ fn handle(shared: Arc<Shared>, mut stream: TcpStream) -> Result<(), String> {
 }
 
 fn explorer_json(shared: &Shared) -> String {
+    let tip = shared.chain.lock().unwrap().tip();
+    if let Some((cached_tip, body)) = shared.explorer_cache.lock().unwrap().clone() {
+        if cached_tip == tip {
+            return body;
+        }
+    }
     let chain = shared.chain.lock().unwrap().clone();
     let view = chain.explorer();
     let mut value = view_json(&view);
@@ -101,7 +107,9 @@ fn explorer_json(shared: &Shared) -> String {
     value["tokens_activation_mtp_ms"] = json!(chain.params().tokens_activation_mtp_ms);
     value["contracts_activation_mtp_ms"] = json!(chain.params().contracts_activation_mtp_ms);
     value["mediantime"] = json!(chain.tip_median_time_past());
-    value.to_string()
+    let body = value.to_string();
+    *shared.explorer_cache.lock().unwrap() = Some((chain.tip(), body.clone()));
+    body
 }
 
 fn address_json(shared: &Shared, query: &str) -> (u16, String) {
@@ -143,8 +151,13 @@ fn address_json(shared: &Shared, query: &str) -> (u16, String) {
             }
         }
     }
-    let (moves, has_more) = take_page(pending_rows.into_iter().chain(scan), offset, ACTIVITY_PAGE);
-    let has_more = has_more && offset < ACTIVITY_PAGE_MAX_OFFSET;
+    let mut scan = scan;
+    let (moves, has_more) = take_page(
+        pending_rows.into_iter().chain(&mut scan),
+        offset,
+        ACTIVITY_PAGE,
+    );
+    let has_more = (has_more || scan.budget_hit()) && offset < ACTIVITY_PAGE_MAX_OFFSET;
     let tokens = chain.address_tokens(&script);
     let contracts = address_contracts(&chain, &script);
     let pool = shared.mempool.lock().unwrap();
@@ -164,7 +177,7 @@ fn address_json(shared: &Shared, query: &str) -> (u16, String) {
 }
 
 fn tokens_json(shared: &Shared) -> String {
-    let chain = shared.chain.lock().unwrap();
+    let chain = shared.chain.lock().unwrap().clone();
     let mut rows: Vec<_> = chain.tokens().values().cloned().collect();
     rows.sort_by(|a, b| b.issue_height.cmp(&a.issue_height).then(a.id.cmp(&b.id)));
     rows.truncate(50);
@@ -176,7 +189,7 @@ fn tokens_json(shared: &Shared) -> String {
 }
 
 fn contracts_json(shared: &Shared) -> String {
-    let chain = shared.chain.lock().unwrap();
+    let chain = shared.chain.lock().unwrap().clone();
     let mut open: Vec<_> = chain
         .utxos()
         .filter(|(_, entry)| contract_script_ok(&entry.script))
@@ -213,7 +226,7 @@ fn contract_json(shared: &Shared, query: &str) -> (u16, String) {
     let Ok(vout) = vout_raw.parse::<u32>() else {
         return (400, json!({"error": "That is not an output index."}).to_string());
     };
-    let chain = shared.chain.lock().unwrap();
+    let chain = shared.chain.lock().unwrap().clone();
     let Some(created) = find_output(&chain, &txid, vout) else {
         return (404, json!({"error": "Contract output was not found on this chain."}).to_string());
     };
@@ -242,7 +255,7 @@ fn token_json(shared: &Shared, query: &str) -> (u16, String) {
     let Ok(bytes) = hex_id(&raw) else {
         return (400, json!({"error": "Token id must be 64 hex characters."}).to_string());
     };
-    let chain = shared.chain.lock().unwrap();
+    let chain = shared.chain.lock().unwrap().clone();
     match chain.token(&bytes) {
         Some(record) => {
             let mut value = explorer_token(&chain, record);
@@ -391,7 +404,7 @@ impl Iterator for PendingActivity<'_> {
 
 fn mempool_json(shared: &Shared, query: &str) -> String {
     let offset = query_offset(query);
-    let chain = shared.chain.lock().unwrap();
+    let chain = shared.chain.lock().unwrap().clone();
     let pool = shared.mempool.lock().unwrap();
     if offset > ACTIVITY_PAGE_MAX_OFFSET {
         return json!({
@@ -525,7 +538,7 @@ fn tx_json(shared: &Shared, query: &str) -> (u16, String) {
         Ok(txid) => txid,
         Err(err) => return (400, json!({"error": err}).to_string()),
     };
-    let chain = shared.chain.lock().unwrap();
+    let chain = shared.chain.lock().unwrap().clone();
     if let Some(block_hash) = chain.tx_block(&txid) {
         let Some(block) = chain.block(&block_hash) else {
             return (
@@ -722,7 +735,7 @@ fn block_json(shared: &Shared, query: &str) -> (u16, String) {
             json!({"error": "Missing block height or hash."}).to_string(),
         );
     }
-    let chain = shared.chain.lock().unwrap();
+    let chain = shared.chain.lock().unwrap().clone();
     let hash = if raw.bytes().all(|b| b.is_ascii_digit()) {
         let Ok(height) = raw.parse::<u64>() else {
             return (

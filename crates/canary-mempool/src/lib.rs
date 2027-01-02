@@ -697,10 +697,11 @@ fn verify_entry(
     chain: &Chain,
 ) -> bool {
     use canary_consensus::{CanaryStatus, Script, Witness};
-    use canary_crypto::{backup_hash, pk_hash, verify};
+    use canary_crypto::{backup_hash, pk_hash};
     use canary_primitives::SchemeId;
     let canary = chain.canary();
     let status = canary.status(chain.params());
+    let strict = chain.upgrade_rules_active();
     match (&entry.script, witness) {
         (
             Script::PayToKey {
@@ -719,7 +720,7 @@ fn verify_entry(
                 && !canary.tripped[*scheme as u8 as usize]
                 && !pool_has_honeypot(pool, chain, *scheme)
                 && pk_hash(*scheme, public) == *want
-                && verify(*scheme, public, &msg.0, signature).is_ok()
+                && sig_ok(*scheme, public, &msg.0, signature, strict)
         }
         (
             Script::PayToKey {
@@ -741,7 +742,13 @@ fn verify_entry(
             };
             allowed
                 && backup_hash(public) == *want
-                && verify(SchemeId::SlhDsaShake128s, public, &msg.0, signature).is_ok()
+                && sig_ok(
+                    SchemeId::SlhDsaShake128s,
+                    public,
+                    &msg.0,
+                    signature,
+                    strict,
+                )
         }
         (
             Script::Vault { pk_hash: want },
@@ -754,7 +761,7 @@ fn verify_entry(
             *scheme == SchemeId::SlhDsaShake128s
                 && !canary.tripped[SchemeId::SlhDsaShake128s as u8 as usize]
                 && pk_hash(*scheme, public) == *want
-                && verify(*scheme, public, &msg.0, signature).is_ok()
+                && sig_ok(*scheme, public, &msg.0, signature, strict)
         }
         (
             Script::Honeypot { scheme },
@@ -766,9 +773,23 @@ fn verify_entry(
         ) => {
             got == scheme
                 && public.as_slice() == chain.params().honeypot_key(*scheme)
-                && verify(*scheme, public, &msg.0, signature).is_ok()
+                && sig_ok(*scheme, public, &msg.0, signature, strict)
         }
         _ => false,
+    }
+}
+
+fn sig_ok(
+    scheme: canary_primitives::SchemeId,
+    public: &[u8],
+    message: &[u8],
+    signature: &[u8],
+    strict: bool,
+) -> bool {
+    if strict {
+        canary_crypto::verify_canonical(scheme, public, message, signature).is_ok()
+    } else {
+        canary_crypto::verify(scheme, public, message, signature).is_ok()
     }
 }
 
@@ -867,6 +888,57 @@ mod tests {
         let mut pool = Mempool::new();
         assert_eq!(pool.insert(&chain, tx), Err(MempoolError::TooLarge));
         assert_eq!(pool.len(), 0);
+    }
+
+    #[test]
+    fn a_padded_falcon_signature_stays_out_after_the_upgrade() {
+        let user = keygen(SchemeId::Falcon512, &[5u8; 32]).unwrap();
+        let script = Script::PayToKey {
+            scheme: SchemeId::Falcon512,
+            pk_hash: canary_crypto::pk_hash(SchemeId::Falcon512, &user.public),
+            backup_hash: canary_primitives::Hash::zero(),
+        };
+        let mut params = NetworkParams::devnet();
+        params.ladder_activation_mtp_ms = Some(0);
+        let mut chain = Chain::open(params);
+        let time = chain.tip_time() + chain.params().target_spacing_ms;
+        let block = chain.mine(script.clone(), 1, time, vec![], 48).unwrap();
+        chain.consider(block, time).unwrap();
+        let (prev, entry) = chain.unspent(&script)[0].clone();
+        let mut tx = signed(
+            &chain,
+            &user,
+            prev,
+            &entry,
+            entry.value - 8_000,
+            script.clone(),
+        );
+        let Witness::Standard { signature, .. } = &mut tx.inputs[0].witness else {
+            panic!("standard witness");
+        };
+        signature.resize(666, 0);
+        let mut pool = Mempool::new();
+        assert_eq!(pool.insert(&chain, tx.clone()), Err(MempoolError::Consensus));
+
+        let mut legacy = Chain::open(NetworkParams::devnet());
+        let time = legacy.tip_time() + legacy.params().target_spacing_ms;
+        let block = legacy.mine(script.clone(), 1, time, vec![], 48).unwrap();
+        legacy.consider(block, time).unwrap();
+        let (prev, entry) = legacy.unspent(&script)[0].clone();
+        let mut tx = signed(
+            &legacy,
+            &user,
+            prev,
+            &entry,
+            entry.value - 8_000,
+            script,
+        );
+        let Witness::Standard { signature, .. } = &mut tx.inputs[0].witness else {
+            panic!("standard witness");
+        };
+        signature.resize(666, 0);
+        let mut pool = Mempool::new();
+        pool.insert(&legacy, tx).unwrap();
     }
 
     #[test]
