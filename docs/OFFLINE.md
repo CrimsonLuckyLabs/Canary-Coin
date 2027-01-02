@@ -52,4 +52,4 @@ Until a device does that, and until it has been tested on that hardware, Canary'
 
 ## Not built
 
-USB, Bluetooth, QR animation, PSBT, and any vendor protocol. This flow does not turn CHIRPS20 or contracts on. Mainnet and testnet activate both when a block's parent median time past reaches 12:00 UTC on 14 January 2027. Devnet leaves that switch off.
+USB, Bluetooth, QR animation, PSBT, and any vendor protocol. This flow does not turn CHIRPS20 or contracts on. Mainnet and testnet activate both when a block's parent median time past reaches 12:00 UTC on 6 January 2027. Devnet leaves that switch off.

@@ -1148,8 +1148,8 @@ fn run_wallet(command: WalletCommand) -> Result<(), String> {
         } => {
             let balance = rpc_wallet(&datadir, &network, rpc_port, "getbalance", json!([]))?;
             if balance["tokens_active"] != true {
-                if balance["tokens_activation_mtp_ms"].as_u64() == Some(1_799_928_000_000) {
-                    println!("CHIRPS20 activates when median time past reaches 12:00 UTC on 14 January 2027");
+                if balance["tokens_activation_mtp_ms"].as_u64() == Some(1_799_236_800_000) {
+                    println!("CHIRPS20 activates when median time past reaches 12:00 UTC on 6 January 2027");
                 } else {
                     println!("CHIRPS20 is not active on this network");
                 }
@@ -1230,8 +1230,8 @@ fn run_wallet(command: WalletCommand) -> Result<(), String> {
         } => {
             let listed = rpc_wallet(&datadir, &network, rpc_port, "listcontracts", json!([]))?;
             if listed["contracts_active"] != true {
-                if listed["contracts_activation_mtp_ms"].as_u64() == Some(1_799_928_000_000) {
-                    println!("built-in contracts activate when median time past reaches 12:00 UTC on 14 January 2027");
+                if listed["contracts_activation_mtp_ms"].as_u64() == Some(1_799_236_800_000) {
+                    println!("built-in contracts activate when median time past reaches 12:00 UTC on 6 January 2027");
                 } else {
                     println!("built-in contracts are not active on this network");
                 }

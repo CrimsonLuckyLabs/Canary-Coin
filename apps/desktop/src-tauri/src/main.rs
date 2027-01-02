@@ -391,6 +391,7 @@ mod tests {
         assert!(version_newer("0.2.2", "0.2.1"));
         assert!(version_newer("0.2.3", "0.2.2"));
         assert!(version_newer("0.2.4", "0.2.3"));
+        assert!(version_newer("0.2.5", "0.2.4"));
         assert!(!version_newer("0.2.0", "0.2.0"));
         assert!(!version_newer("0.1.9", "0.2.0"));
         assert_eq!(parse_version("v1.2.3"), (1, 2, 3));
