@@ -113,7 +113,7 @@ fn token_utxo(chain: &Chain, owner: &Script, id: Hash) -> (OutPoint, UtxoEntry) 
 
 #[test]
 fn mainnet_and_testnet_schedule_token_activation() {
-    assert_eq!(TOKEN_CONTRACT_ACTIVATION_MTP_MS, 1_799_928_000_000);
+    assert_eq!(TOKEN_CONTRACT_ACTIVATION_MTP_MS, 1_799_236_800_000);
     assert_eq!(
         NetworkParams::mainnet_draft().tokens_activation_mtp_ms,
         Some(TOKEN_CONTRACT_ACTIVATION_MTP_MS)

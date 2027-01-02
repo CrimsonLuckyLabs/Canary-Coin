@@ -1,6 +1,6 @@
 # Upgrade notice: CHIRPS20 and built-in contracts
 
-Mainnet and testnet activate CHIRPS20, the native fungible token standard, and the built-in contracts together. The scheduled time is **12:00:00 UTC on Thursday 14 January 2027**.
+Mainnet and testnet activate CHIRPS20, the native fungible token standard, and the built-in contracts together. The scheduled time is **12:00:00 UTC on Wednesday 6 January 2027**.
 
 This is a hard fork. Nodes, miners, pools, wallets, and the desktop app must run a build that includes this upgrade before the chain reaches the switch. Devnet does not schedule this upgrade.
 
@@ -8,7 +8,7 @@ Canary is experimental software. This upgrade has not had an external security a
 
 ## When the rules change
 
-The switch is not the wall clock. A block may carry token transactions and contract scripts only when the median time past of its parent is at least `1799928000000`, which is 2027-01-14 12:00:00 UTC.
+The switch is not the wall clock. A block may carry token transactions and contract scripts only when the median time past of its parent is at least `1799236800000`, which is 2027-01-06 12:00:00 UTC.
 
 Median time past is the median timestamp of the parent and up to ten ancestors. A new block must be later than that median. Along one valid chain the median never decreases, so once that chain is past the switch it stays past it. The first block whose parent has reached the scheduled median is the first block that may use the new rules. Blocks before that keep the previous rules.
 
@@ -29,7 +29,7 @@ CHIRPS20 rules are in [TOKENS.md](TOKENS.md). Contract rules are in [CONTRACTS.m
 
 ## Node operators
 
-1. Install a build that contains this upgrade before 14 January 2027. Confirm `getblockchaininfo` shows `tokens_activation_mtp_ms`, `contracts_activation_mtp_ms`, and `ladder_activation_mtp_ms` equal to `1799928000000`.
+1. Install a build that contains this upgrade before 6 January 2027. Confirm `getblockchaininfo` shows `tokens_activation_mtp_ms`, `contracts_activation_mtp_ms`, and `ladder_activation_mtp_ms` equal to `1799236800000`.
 2. Keep the node running across the switch. No manual flag turns the rules on.
 3. Watch `mediantime`. The new rules apply to the next block only after that median reaches the scheduled time.
 4. An old node will fall off the chain at the first block whose parent median time past is at least the scheduled time, because that block's UTXO root uses the new commitment.

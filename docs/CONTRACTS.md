@@ -2,7 +2,7 @@
 
 This is the first version of built-in contracts on Canary. There is no virtual machine and no general smart-contract language. Escrow, M-of-N payments, and atomic swaps are fixed output scripts, next to CHIRPS20 tokens.
 
-Mainnet and testnet activate these contracts at `TOKEN_CONTRACT_ACTIVATION_MTP_MS = 1_799_928_000_000` (2027-01-14 12:00:00 UTC), the same median-time-past switch as CHIRPS20. A block may carry contract outputs and contract spends when its parent's median time past is at least that value. Devnet leaves `contracts_activation_mtp_ms` unset. Tests set `Some(0)`. Until the switch, upgraded nodes reject contract outputs and contract spends. The operator steps are in [UPGRADE.md](UPGRADE.md).
+Mainnet and testnet activate these contracts at `TOKEN_CONTRACT_ACTIVATION_MTP_MS = 1_799_236_800_000` (2027-01-06 12:00:00 UTC), the same median-time-past switch as CHIRPS20. A block may carry contract outputs and contract spends when its parent's median time past is at least that value. Devnet leaves `contracts_activation_mtp_ms` unset. Tests set `Some(0)`. Until the switch, upgraded nodes reject contract outputs and contract spends. The operator steps are in [UPGRADE.md](UPGRADE.md).
 
 Tokens and contracts have separate activation flags, and this release sets both to the same time on mainnet and testnet. A contract can lock CANARY, and once CHIRPS20 is also active it can lock a CHIRPS20 token. Fees are paid in CANARY.
 

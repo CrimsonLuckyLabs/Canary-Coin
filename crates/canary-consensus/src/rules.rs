@@ -110,13 +110,13 @@ pub const DIFFICULTY_UPGRADE_MTP_MS: u64 = 1_798_102_800_000;
 
 /// Mainnet and testnet activate native tokens and built-in contracts when the
 /// median time of a block's parent and its ten ancestors reaches
-/// 2027-01-14 12:00:00 UTC. The wall clock is not the switch. A block may
+/// 2027-01-06 12:00:00 UTC. The wall clock is not the switch. A block may
 /// carry the new rules only when its parent's median time past is at least
 /// this value. Median time past never decreases along one valid chain, so
 /// once that chain is past the switch it stays past it. A reorg can still
 /// move the tip back to a branch whose median time past is below this value,
 /// and those rules turn off again on that tip.
-pub const TOKEN_CONTRACT_ACTIVATION_MTP_MS: u64 = 1_799_928_000_000;
+pub const TOKEN_CONTRACT_ACTIVATION_MTP_MS: u64 = 1_799_236_800_000;
 
 /// A one-time change to the difficulty rule, switched on by median time.
 ///

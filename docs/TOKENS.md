@@ -2,7 +2,7 @@
 
 CHIRPS20 is the native fungible token standard on Canary. This is its first version. Token-for-CANARY swaps are specified in [CONTRACTS.md](CONTRACTS.md) and stay inactive until contracts are activated.
 
-Mainnet and testnet activate CHIRPS20 at `TOKEN_CONTRACT_ACTIVATION_MTP_MS = 1_799_928_000_000` (2027-01-14 12:00:00 UTC). A block may carry tokens when its parent's median time past is at least that value. Devnet leaves `tokens_activation_mtp_ms` unset. Tests set `Some(0)` so the rules apply from the first block. Until the parent median time past reaches the scheduled time, upgraded nodes reject version 2 transactions and keep the old UTXO commitment, so existing history, transactions, and the CANARY supply stay valid. The operator steps are in [UPGRADE.md](UPGRADE.md).
+Mainnet and testnet activate CHIRPS20 at `TOKEN_CONTRACT_ACTIVATION_MTP_MS = 1_799_236_800_000` (2027-01-06 12:00:00 UTC). A block may carry tokens when its parent's median time past is at least that value. Devnet leaves `tokens_activation_mtp_ms` unset. Tests set `Some(0)` so the rules apply from the first block. Until the parent median time past reaches the scheduled time, upgraded nodes reject version 2 transactions and keep the old UTXO commitment, so existing history, transactions, and the CANARY supply stay valid. The operator steps are in [UPGRADE.md](UPGRADE.md).
 
 ## What a token is
 
@@ -51,7 +51,7 @@ Not taken from Ravencoin: unique user-chosen names as identity, reissuance, owne
 
 ## Operators
 
-Node, seed, pool, and miner operators must run this build before the parent median time past reaches 2027-01-14 12:00:00 UTC. An old node cannot decode a version 2 transaction and will reject those blocks. After activation, the UTXO root changes even if a block carries no token transaction, so an old node leaves the chain at that boundary. Pools that submit the node's `getblocktemplate` bytes do not need a new template format: the template already includes the transactions the node accepted. A pool that rebuilds transactions itself must preserve the version 2 encoding.
+Node, seed, pool, and miner operators must run this build before the parent median time past reaches 2027-01-06 12:00:00 UTC. An old node cannot decode a version 2 transaction and will reject those blocks. After activation, the UTXO root changes even if a block carries no token transaction, so an old node leaves the chain at that boundary. Pools that submit the node's `getblocktemplate` bytes do not need a new template format: the template already includes the transactions the node accepted. A pool that rebuilds transactions itself must preserve the version 2 encoding.
 
 ## Not built yet
 

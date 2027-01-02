@@ -1137,7 +1137,7 @@ export default function App() {
       {screen === "tokens" && (
         <section className="card stack">
           <button className="btn btn-quiet" type="button" onClick={() => go("home")}>Back</button>
-          {!balance?.tokens_active && <p className="hero-foot">{balance?.tokens_activation_mtp_ms ? "CHIRPS20 activates when median time past reaches 12:00 UTC on 14 January 2027." : "CHIRPS20 is not active on this network."}</p>}
+          {!balance?.tokens_active && <p className="hero-foot">{balance?.tokens_activation_mtp_ms ? "CHIRPS20 activates when median time past reaches 12:00 UTC on 6 January 2027." : "CHIRPS20 is not active on this network."}</p>}
           {(balance?.tokens ?? []).length === 0 && <p>No CHIRPS20 tokens in this wallet.</p>}
           {(balance?.tokens ?? []).map((row) => (
             <button
@@ -1283,7 +1283,7 @@ export default function App() {
       {screen === "contracts" && (
         <section className="card stack">
           <button className="btn btn-quiet" type="button" onClick={() => go("home")}>Back</button>
-          {!balance?.contracts_active && <p className="hero-foot">{balance?.contracts_activation_mtp_ms ? "Built-in contracts activate when median time past reaches 12:00 UTC on 14 January 2027." : "Built-in contracts are not active on this network."}</p>}
+          {!balance?.contracts_active && <p className="hero-foot">{balance?.contracts_activation_mtp_ms ? "Built-in contracts activate when median time past reaches 12:00 UTC on 6 January 2027." : "Built-in contracts are not active on this network."}</p>}
           {contracts.length === 0 && <p>No open contracts.</p>}
           {contracts.map((row) => (
             <div key={row.txid + row.vout} className="stack">
